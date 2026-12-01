@@ -1,3 +1,4 @@
+import gzip
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -746,6 +747,114 @@ class SeedTests(TempCase):
         self.assertIn('keys create', r.stderr)
 
 
+class BothTests(TempCase):
+    """KEY_OWNER=both: the owner's db key and Aurora's UKI keys in AURORA_DB."""
+
+    def aurora_cert(self, fx, name='aurora-uki.crt'):
+        import base64
+        d = fx.root / 'usr/share/aurora/secboot/aurora-db'
+        d.mkdir(parents=True, exist_ok=True)
+        der = b'0\x82FAKE-X509/CN=Aurora UKI ' + name.encode()
+        (d / name).write_text('-----BEGIN CERTIFICATE-----\n' + base64.b64encode(der).decode() +
+                              '\n-----END CERTIFICATE-----\n')
+        return d / name, der
+
+    def aurora_signed(self, fx, cert):
+        """This machine's unsigned UKI, signed as Aurora would sign it (with Aurora's certificate)."""
+        fx.run('uki', 'build', KVER, '--no-sign')
+        out = fx.root / 'aurora-signed.efi'
+        r = subprocess.run([str(fx.bin / 'sbsign'), '--key', '/dev/null', '--cert', str(cert), '--output', str(out),
+                            str(fx.uki())], env=fx.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return out
+
+    @staticmethod
+    def arg(path):
+        return '/' + path.name
+
+    def test_seed_db_holds_the_owner_key_then_aurora_keys(self):
+        fx = self.fixture(owner='both')
+        fx.run('keys', 'create')
+        _, aurora = self.aurora_cert(fx)
+        r = fx.run('seed', '-o', '/seed.var')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        v = sb.parse_seed((fx.root / 'seed.var').read_bytes())
+        owner = sb.pem_certs((fx.keys / 'db.crt').read_text())[0]
+        db, at, ders = v['db'][2], 0, []
+        while at < len(db):
+            _, lsize, _, ssize = struct.unpack_from('<16sIII', db, at)
+            ders.append(db[at + 44:at + lsize])
+            at += lsize
+        self.assertEqual(ders, [owner, aurora])
+        for k in ('PK', 'KEK'):
+            self.assertEqual(v[k][2][44:], sb.pem_certs((fx.keys / f'{k}.crt').read_text())[0])
+
+    def test_owner_mode_ignores_aurora_keys(self):
+        fx = self.fixture(owner='owner')
+        fx.run('keys', 'create')
+        cert, _ = self.aurora_cert(fx)
+        fx.run('seed', '-o', '/seed.var')
+        v = sb.parse_seed((fx.root / 'seed.var').read_bytes())
+        self.assertEqual(v['db'][2][44:], sb.pem_certs((fx.keys / 'db.crt').read_text())[0])
+        uki = self.aurora_signed(fx, cert)
+        r = fx.run('uki', 'verify', self.arg(uki))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('other-key', r.stdout)
+
+    def test_a_uki_signed_by_aurora_or_the_owner_verifies(self):
+        fx = self.fixture(owner='both')
+        fx.run('keys', 'create')
+        cert, _ = self.aurora_cert(fx)
+        uki = self.aurora_signed(fx, cert)
+        self.assertEqual(fx.run('uki', 'verify', self.arg(uki)).returncode, 0)
+        fx.run('uki', 'build', OLD)
+        r = fx.run('uki', 'verify', str(fx.uki(OLD)), self.arg(uki))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        fx.run('uki', 'build', OLD, '--no-sign')
+        r = fx.run('uki', 'verify', str(fx.uki(OLD)))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('unsigned', r.stdout)
+        r = fx.run('enable', '--uki', self.arg(uki))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((fx.esp / 'EFI/BOOT/BOOTAA64.EFI').read_bytes(), uki.read_bytes())
+
+    def test_a_stranger_signed_uki_is_refused(self):
+        fx = self.fixture(owner='both')
+        fx.run('keys', 'create')
+        self.aurora_cert(fx)
+        stranger = fx.base / 'stranger.crt'
+        stranger.write_text('-----BEGIN CERTIFICATE-----\nMIIstranger\n-----END CERTIFICATE-----\n')
+        uki = self.aurora_signed(fx, stranger)
+        r = fx.run('uki', 'verify', self.arg(uki))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('other-key', r.stdout)
+        r = fx.run('enable', '--uki', self.arg(uki))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('an Aurora key in', r.stderr)
+
+    def test_status_names_aurora_keys(self):
+        fx = self.fixture(owner='both')
+        fx.run('keys', 'create')
+        self.assertIn('none yet, so only UKIs signed with the owner key verify', fx.run('status').stdout)
+        self.aurora_cert(fx)
+        self.assertIn('Aurora UKI keys in /usr/share/aurora/secboot/aurora-db: aurora-uki.crt', fx.run('status').stdout)
+        st = json.loads(fx.run('status', '--json').stdout)
+        self.assertEqual([os.path.basename(p) for p in st['aurora_db']], ['aurora-uki.crt'])
+
+    def test_seed_refuses_a_microsoft_ca_among_aurora_keys(self):
+        import base64
+        fx = self.fixture(owner='both')
+        fx.run('keys', 'create')
+        d = fx.root / 'usr/share/aurora/secboot/aurora-db'
+        d.mkdir(parents=True)
+        der = b'0\x82' + b'CN=Microsoft Corporation UEFI CA 2011'
+        (d / 'ms.crt').write_text('-----BEGIN CERTIFICATE-----\n' + base64.b64encode(der).decode() +
+                                  '\n-----END CERTIFICATE-----\n')
+        r = fx.run('seed', '-o', '/seed.var')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('Microsoft Corporation UEFI CA', r.stderr)
+
+
 class HookTests(TempCase):
     def plugin(self, fx, *args, env=None):
         env = {**fx.env, 'AURORA_SECBOOT_ROOT': str(fx.root),
@@ -851,6 +960,9 @@ class HookTests(TempCase):
 # --- Stage 1 for an existing install, Stage 2 signing ---------------------------------------------
 
 AURA = os.environ.get('AURORA_TEST_AURA') or str(ROOT.parent / 'aura')
+# aurora-installer, whose macOS/scripts/stage1-execute-window.json defines the execute-window chips.
+INSTALLER = os.environ.get('AURORA_TEST_INSTALLER') or (
+    str(ROOT.parent / 'aurora-installer') if (ROOT.parent / 'aurora-installer/macOS/scripts').is_dir() else None)
 HAVE_AURA = all(os.path.exists(os.path.join(AURA, 'tools', n)) for n in
                 ('fill_stage1_config.py', 'secboot_sign.py', 'macho_boot_object.py', 'recovery/enroll-stage1.sh'))
 ESP_UUID = '5a3c8f1e-2b4d-4c6e-8f00-1234567890ab'
@@ -874,9 +986,18 @@ def raw_stage1(flavour='secure', keys=True):
     return bytes(raw)
 
 
-def stage2_image(old=False, lines=b'chosen.x=1\n'):
+def uboot_image(size=None):
+    """A U-Boot stand-in carrying the empty Secure Boot seed region (board/apple/mac/uefi-seed.var)."""
+    size = size or sb.UBOOT_SEED_SIZE
+    region = sb.EMPTY_SEED + bytes(size - 32 - len(sb.EMPTY_SEED)) + sb.UBOOT_SEED_MARKER + \
+        struct.pack('<II', size, 1) + bytes(8)
+    return b'u-boot code ' * 64 + region + b'u-boot data ' * 64
+
+
+def stage2_image(old=False, lines=b'chosen.x=1\n', uboot='gzip'):
     """An aura Stage 2 laid out like the build (footprint = image size, STACKBOT at its end); a
-    current one holds the measure line format string in its code, as aura's does."""
+    current one holds the measure line format string in its code, as aura's does. U-Boot follows
+    the DTBs gzipped, as update-m1n1 writes it."""
     head = bytearray(0x10000)
     head[0x808:0x810] = b'AURALOAD'
     struct.pack_into('<IIQ', head, 0x810, 1, 1, len(head))
@@ -885,7 +1006,22 @@ def stage2_image(old=False, lines=b'chosen.x=1\n'):
         head[0x9100:0x9117] = b'aurora,boot-security-v1'
         head[0x9200:0x9220] = b'chosen.aurora,measure-%d=%s;%s;\0'
     head[-8:] = b'STACKBOT'
-    return bytes(head) + b'\xd0\x0d\xfe\xed' + bytes(60) + b'\x1f\x8b' + bytes(30) + lines
+    payload = {'gzip': gzip.compress(uboot_image(), mtime=0), 'raw': uboot_image(),
+               'none': gzip.compress(b'an older u-boot' * 64, mtime=0),
+               'twice': gzip.compress(uboot_image(), mtime=0) * 2,
+               'malformed': gzip.compress(uboot_image(8192), mtime=0)}[uboot]
+    return bytes(head) + b'\xd0\x0d\xfe\xed' + bytes(60) + payload + lines
+
+
+def uboot_seed(stage2):
+    """The variables in a Stage 2's U-Boot seed region (sb.parse_seed form)."""
+    found, payload, members = sb.uboot_seed_regions(stage2)
+    assert len(found) == 1, found
+    idx, start = found[0]
+    blob = payload if idx is None else members[idx][2]
+    assert blob[start + sb.UBOOT_SEED_SIZE - 32:].startswith(sb.UBOOT_SEED_MARKER)
+    length = struct.unpack_from('<QQII', blob, start)[2]
+    return sb.parse_seed(blob[start:start + length])
 
 
 def key_block(obj):
@@ -1040,6 +1176,18 @@ class Stage1Tests(TempCase):
         (fx.esp / 'aura-try').write_bytes(b'armed\nm1n1/boot.bin.next\n')
         self.assertIn('trial is armed', fx.run('stage1', 'build', '--enforce').stderr)
         (fx.esp / 'aura-try').unlink()
+        # Signed without UEFI keys, the Stage 2's U-Boot has an empty Secure Boot seed.
+        r = fx.run('stage1', 'build', '--enforce', '--volume', 'Fedora')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('carries no Secure Boot keys', r.stderr)
+        self.assertEqual(fx.run('keys', 'create').returncode, 0)
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 0)
+        # Its keys don't verify shim, the only file U-Boot would boot.
+        r = fx.run('stage1', 'build', '--enforce', '--volume', 'Fedora')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('is not a UKI that the Secure Boot keys', r.stderr)
+        self.assertEqual(fx.run('uki', 'build', KVER).returncode, 0)
+        self.assertEqual(fx.run('enable').returncode, 0)
         r = fx.run('stage1', 'build', '--enforce', '--volume', 'Fedora')
         self.assertEqual(r.returncode, 0, r.stderr)
         obj = (self.objects(fx) / 'stage1-enforce.macho').read_bytes()
@@ -1047,6 +1195,33 @@ class Stage1Tests(TempCase):
         audit_md5 = hashlib.md5((self.objects(fx) / 'stage1-audit.macho').read_bytes()).hexdigest()
         self.assertIn(f'--keep stage1-audit.macho {audit_md5} Fedora stage1-enforce.macho', r.stdout)
         self.assertIn('REFUSES', r.stdout)
+
+    def test_enable_follows_the_keys_in_the_signed_stage2(self):
+        import base64
+        fx = self.ready(owner='both')
+        self.assertEqual(fx.run('keys', 'create').returncode, 0)
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 0)
+        self.assertEqual(fx.run('uki', 'build', KVER).returncode, 0)
+        self.assertEqual(fx.run('enable').returncode, 0)
+        # Aurora's key arrives after Stage 2 was signed: its U-Boot doesn't hold it yet.
+        d = fx.root / 'usr/share/aurora/secboot/aurora-db'
+        d.mkdir(parents=True)
+        cert = d / 'aurora.crt'
+        cert.write_text('-----BEGIN CERTIFICATE-----\n' + base64.encodebytes(b'0\x82FAKE-X509/CN=Aurora').decode() +
+                        '-----END CERTIFICATE-----\n')
+        fx.run('uki', 'build', OLD, '--no-sign')
+        uki = fx.root / 'aurora-signed.efi'
+        subprocess.run([str(fx.bin / 'sbsign'), '--key', '/dev/null', '--cert', str(cert), '--output', str(uki),
+                        str(fx.uki(OLD))], env=fx.env, check=True)
+        self.assertEqual(fx.run('uki', 'verify', '/aurora-signed.efi').returncode, 0)
+        r = fx.run('enable', '--uki', '/aurora-signed.efi')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('stage2 sign', r.stderr)
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 0)
+        r = fx.run('enable', '--uki', '/aurora-signed.efi')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        stage2 = (fx.esp / 'm1n1/boot.bin').read_bytes()
+        self.assertEqual(len(sb.seed_db_certs(stage2)), 2)
 
     def test_enforce_refused_while_stage2_signing_is_off(self):
         fx = self.ready(extra='STAGE2_SIGN=no\n')
@@ -1107,6 +1282,65 @@ class Stage1Tests(TempCase):
         self.assertEqual(st['stage2']['verdict'], 'verified')
         self.assertIn('Stage 1: policy audit, secure flavour', fx.run('status').stdout)
 
+    def test_signing_puts_the_owner_keys_in_u_boot(self):
+        # Under an enforcing aura U-Boot boots only what Secure Boot verifies with the keys in its
+        # seed region; filled before signing, they are covered by the signature Stage 1 checks.
+        fx = self.ready()
+        self.assertEqual(fx.run('keys', 'create').returncode, 0)
+        sysobj = sb.System(str(fx.root))
+        want = sb.parse_seed(sb.owner_seed(sysobj, sysobj.config()))
+        for uboot in ('gzip', 'raw'):
+            with self.subTest(uboot=uboot):
+                boot = fx.esp / 'm1n1/boot.bin'
+                boot.write_bytes(stage2_image(uboot=uboot))
+                r = fx.run('stage2', 'sign')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                data = boot.read_bytes()
+                self.assertEqual(uboot_seed(data[:sb.read_trailer(data)[0]]), want)
+                self.assertEqual(set(want), {'PK', 'KEK', 'db', 'dbx'})
+                v = fx.run('stage2', 'verify')
+                self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
+                self.assertIn('U-Boot Secure Boot seed: owner keys', v.stdout)
+        src, dst = fx.root / 'in.bin', fx.root / 'out.bin'
+        src.write_bytes(stage2_image())
+        fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+        first = dst.read_bytes()
+        self.assertEqual(uboot_seed(first[:sb.read_trailer(first)[0]]), want)
+        fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+        self.assertEqual(dst.read_bytes(), first, 'the hook stays deterministic')
+
+    def test_a_u_boot_without_exactly_one_seed_region_is_not_signed(self):
+        fx = self.ready()
+        fx.run('keys', 'create')
+        boot = fx.esp / 'm1n1/boot.bin'
+        for uboot, why in (('none', '0 U-Boot Secure Boot seed regions'),
+                           ('twice', '2 U-Boot Secure Boot seed regions'),
+                           ('malformed', 'without a 16384-byte version 1 region')):
+            with self.subTest(uboot=uboot):
+                boot.write_bytes(stage2_image(uboot=uboot))
+                before = boot.read_bytes()
+                r = fx.run('stage2', 'sign')
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(why, r.stderr)
+                self.assertEqual(boot.read_bytes(), before)
+                src, dst = fx.root / 'in.bin', fx.root / 'out.bin'
+                src.write_bytes(before)
+                dst.unlink(missing_ok=True)
+                r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+                self.assertEqual(r.returncode, 1)
+                self.assertFalse(dst.exists(), 'a refused hook writes nothing; the last Stage 2 stays')
+
+    def test_without_uefi_keys_u_boot_gets_an_empty_seed(self):
+        fx = self.ready()
+        boot = fx.esp / 'm1n1/boot.bin'
+        boot.write_bytes(stage2_image())
+        r = fx.run('stage2', 'sign')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('U-Boot gets no Secure Boot keys', r.stderr)
+        data = boot.read_bytes()
+        self.assertEqual(uboot_seed(data[:sb.read_trailer(data)[0]]), {})
+        self.assertIn('U-Boot Secure Boot seed: empty', fx.run('stage2', 'verify').stdout)
+
     def test_stage2_hook(self):
         fx = self.ready()
         src, dst = fx.root / 'in.bin', fx.root / 'out.bin'
@@ -1136,7 +1370,18 @@ class Stage1Tests(TempCase):
         (fx.keys / 'stage2.key').unlink()
         self.assertIn('no', fx.run('stage2', 'hook', '/in.bin', '/out.bin').stderr)
 
-    def test_execute_window_bounds_match_the_installer(self):
+
+class ExecuteWindowTests(unittest.TestCase):
+    @unittest.skipUnless(INSTALLER, 'needs an aurora-installer checkout next to this repo, or AURORA_TEST_INSTALLER')
+    def test_execute_window_chips_are_the_installers_definition(self):
+        doc = json.loads((Path(INSTALLER) / 'macOS/scripts/stage1-execute-window.json').read_text())
+        self.assertEqual(doc['schema_version'], 1)
+        ranges = tuple((int(e['first'], 16), int(e['last'], 16)) for e in doc['chip_id_ranges'])
+        self.assertEqual(ranges, sb.EXECUTE_WINDOW_CHIP_IDS)
+        for chip in range(0x10000):
+            self.assertEqual(sb.uses_execute_window(chip), any(a <= chip <= b for a, b in ranges), hex(chip))
+
+    def test_execute_window_splits_m1_to_m3_from_m4_and_later(self):
         for chip in (0x8103, 0x8112, 0x8122, 0x6000, 0x6020, 0x6031, 0x6034):
             self.assertFalse(sb.uses_execute_window(chip), hex(chip))
         for chip in (0x8132, 0x8140, 0x8142, 0x6040, 0x6041, 0x6050):
@@ -1178,6 +1423,7 @@ class InstallTests(unittest.TestCase):
                                      'usr/lib/kernel/install.d/92-aurora-secboot.install',
                                      'usr/lib/systemd/system/aurora-secboot-adopt.service',
                                      'usr/share/doc/aurora-secboot/README.md',
+                                     'usr/share/doc/aurora-secboot/own-keys.md',
                                      'usr/share/doc/aurora-secboot/stage1-existing-install.md'])
             self.assertEqual(stat.S_IMODE((Path(tmp) / 'var/lib/aurora/secboot').stat().st_mode), 0o700)
             self.assertTrue(os.access(Path(tmp) / 'usr/bin/aurora-secboot', os.X_OK))
