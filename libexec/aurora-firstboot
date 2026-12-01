@@ -14,6 +14,7 @@ set -euo pipefail
 umask 077
 state=${AURORA_FIRSTBOOT_STATE:-/var/lib/aurora/firstboot}
 boot_dir=${AURORA_BOOT_DIR:-/boot}
+esp_dir=${AURORA_ESP_DIR:-/boot/efi}
 console=${AURORA_FIRSTBOOT_TTY:-/dev/tty1}
 error_file=/run/aurora-firstboot.error
 
@@ -31,6 +32,20 @@ text_requested() { [[ " $(</proc/cmdline) " == *" aurora.firstboot=text "* ]]; }
 # other service accounts in that range use nologin).
 owner_exists() {
   getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ { found = 1 } END { exit !found }'
+}
+
+# A pre-provisioned wheel owner: a regular login account whose primary group
+# is wheel or whose username is listed in the wheel group.
+wheel_owner() {
+  local wheel_entry wheel_gid wheel_members
+  wheel_entry=$(getent group wheel 2>/dev/null) || return 1
+  IFS=':' read -r _ _ wheel_gid wheel_members <<< "$wheel_entry"
+  getent passwd | awk -F: -v gid="$wheel_gid" -v members=",$wheel_members," '
+    $3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ &&
+    ($4 == gid || index(members, "," $1 ",") > 0) {
+      print $1; found = 1; exit
+    }
+    END { exit !found }'
 }
 
 if [[ ${1:-} != --password-hook && ${1:-} != --rekey && ${1:-} != --sync-initrd-keymap && ! -f $state/pending ]]; then
@@ -149,9 +164,10 @@ fail() {
   exit 1
 }
 
-# Each mode desktop | text decides who creates the owner account.
+# Each mode preprovisioned | desktop | text decides who creates the owner account.
 choose_mode() {
   local target unit enabled directory
+  if wheel_owner >/dev/null; then echo preprovisioned; return; fi
   text_requested && { echo text; return; }
   target=$(systemctl show --property=Id --value default.target 2>/dev/null || true)
   [[ $target == graphical.target ]] && systemctl cat display-manager.service >/dev/null 2>&1 || { echo text; return; }
@@ -799,6 +815,7 @@ setup_text() {
   label /etc/hostname
   printf '%s\n' "$hostname" > /proc/sys/kernel/hostname
   allow_wheel
+  install_authorized_key "$username"
 
   if [[ -e /etc/NIXOS ]]; then
     [[ -f /etc/nixos/owner.nix ]] || fail 'The installed NixOS machine configuration is missing'
@@ -832,6 +849,126 @@ EOF
   printf '\nAurora setup is complete. Sign in as %s.\n' "$username"
 }
 
+# BEGIN authorized_key
+# Optional SSH public key handed over from install.conf on the target ESP.
+# Only plain single-line OpenSSH public keys (<type> <base64>[ <comment>])
+# without options prefixes are accepted; an invalid line is warned and skipped.
+install_conf=$esp_dir/omarchy/install.conf
+read_authorized_key() {
+  local key='' line
+  [[ -f $install_conf && ! -L $install_conf ]] || return 1
+  while IFS= read -r line || [[ -n $line ]]; do
+    case $line in
+      authorized_key=*) key=${line#authorized_key=} ;;
+    esac
+  done < "$install_conf"
+  [[ -n $key ]] || return 1
+  if ! python3 -I - "$key" <<'PY'
+import base64, re, struct, sys
+
+key = sys.argv[1]
+allowed = {
+    "ssh-ed25519",
+    "sk-ssh-ed25519@openssh.com",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+    "ssh-rsa",
+}
+raw_utf8 = key.encode("utf-8")
+if not key or len(raw_utf8) > 1024 or key[0] == " " or key[-1] == " ":
+    sys.exit(1)
+if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in key):
+    sys.exit(1)
+parts = key.split(" ", 2)
+if len(parts) < 2:
+    sys.exit(1)
+key_type, blob_text = parts[0], parts[1]
+if key_type not in allowed or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", blob_text):
+    sys.exit(1)
+try:
+    blob = base64.b64decode(blob_text.encode("ascii"), validate=True)
+except Exception:
+    sys.exit(1)
+if len(blob) <= 4:
+    sys.exit(1)
+type_len = struct.unpack(">I", blob[:4])[0]
+if type_len != len(key_type) or len(blob) <= 4 + type_len or blob[4:4 + type_len] != key_type.encode("ascii"):
+    sys.exit(1)
+if len(parts) == 3 and not parts[2]:
+    sys.exit(1)
+PY
+  then
+    warn "ignoring invalid authorized_key in $install_conf"
+    return 1
+  fi
+  printf '%s\n' "$key"
+}
+
+install_authorized_key() {
+  local user=$1 key entry uid gid home ssh_dir auth_keys
+  key=$(read_authorized_key) || return 0
+  entry=$(getent passwd "$user" 2>/dev/null) || return 0
+  IFS=':' read -r _ _ uid gid _ home _ <<< "$entry"
+  if [[ -z $home || ! -d $home || -L $home ]]; then
+    warn "cannot install authorized_key: home directory for $user is unavailable"
+    return 0
+  fi
+  ssh_dir=$home/.ssh
+  auth_keys=$ssh_dir/authorized_keys
+  if [[ -L $ssh_dir || ( -e $ssh_dir && ! -d $ssh_dir ) ]]; then
+    warn "cannot install authorized_key: $ssh_dir is not a directory"
+    return 0
+  fi
+  if [[ -L $auth_keys || ( -e $auth_keys && ! -f $auth_keys ) ]]; then
+    warn "cannot install authorized_key: $auth_keys is not a regular file"
+    return 0
+  fi
+  install -d -m 0700 "$ssh_dir"
+  if [[ ! -f $auth_keys ]] || ! grep -qxF -- "$key" "$auth_keys"; then
+    printf '%s\n' "$key" >> "$auth_keys"
+  fi
+  chmod 0600 "$auth_keys"
+  if [[ $(id -u) -eq 0 ]]; then
+    chown "$uid:$gid" "$ssh_dir" "$auth_keys"
+  fi
+  label "$ssh_dir" "$auth_keys"
+  sync "$auth_keys" "$ssh_dir"
+  log "installed authorized_key for $user from $install_conf"
+}
+# END authorized_key
+
+# Pre-provisioned wheel owner: accept the existing wheel account without
+# running the interactive account-creation wizard. An encrypted disk still
+# retires its temporary key through PAM hooks on a graphical desktop or a
+# disk-password prompt on the console.
+setup_preprovisioned() {
+  local follow=${1:-} owner='' password=''
+  prepare
+  read_journal
+  owner=$(wheel_owner) || fail 'Pre-provisioned wheel owner account is missing'
+  if disk_needs_password; then
+    if [[ $follow == account ]]; then
+      arm_password_hooks || fail 'The desktop sign-in cannot set the disk password'
+      printf 'desktop\n' > "$state/desktop"
+      label "$state/desktop"
+      sync "$state/desktop"
+    else
+      ask_disk_password
+      protect_disk "$password"
+      unset password
+    fi
+  fi
+  allow_wheel
+  install_authorized_key "$owner"
+  printf '%s\n' "$owner" > "$state/complete"
+  label "$state/complete"
+  sync "$state/complete"
+  rm -- "$state/pending"
+  sync "$state"
+}
+
 # Each attempt runs as its own process: errexit stays in force there, and a
 # failed attempt cannot leave secrets or half-set state in this one.
 if [[ ${1:-} == --attempt ]]; then
@@ -839,6 +976,8 @@ if [[ ${1:-} == --attempt ]]; then
   case ${2:-text} in
     account) setup_desktop account ;;
     desktop) setup_desktop ;;
+    preprovisioned-account) setup_preprovisioned account ;;
+    preprovisioned | preprovisioned-disk) setup_preprovisioned ;;
     *) setup_text ;;
   esac
   exit 0
@@ -853,6 +992,22 @@ mode=$(choose_mode)
 # The account password the desktop's setup sets also unlocks the disk, so
 # nothing is asked on the splash.
 [[ $mode != desktop ]] || ! password_hooks_available || mode=account
+if [[ $mode == preprovisioned ]]; then
+  # Peek at whether the disk still needs a password without failing before the
+  # retry loop; when it does, prefer PAM hooks on a graphical desktop.
+  pre_phase=$(setting "$journal" phase 2>/dev/null || true)
+  if [[ -n $pre_phase && $pre_phase != declined ]] &&
+     [[ $pre_phase != finished || -e $state/luks-key || -e $boot_key ]]; then
+    pre_target=$(systemctl show --property=Id --value default.target 2>/dev/null || true)
+    if ! text_requested && [[ $pre_target == graphical.target ]] &&
+       systemctl cat display-manager.service >/dev/null 2>&1 &&
+       password_hooks_available; then
+      mode=preprovisioned-account
+    else
+      mode=preprovisioned-disk
+    fi
+  fi
+fi
 log "first-boot mode: $mode"
 quiet_console
 trap restore_console EXIT
@@ -860,6 +1015,9 @@ trap restore_console EXIT
 # system has started, so nothing is ever asked on it: the text wizard and a
 # desktop that must ask for a disk password use the console.
 if [[ $mode == text || $mode == desktop ]]; then
+  release_splash
+  show_text_console
+elif [[ $mode == preprovisioned-disk ]]; then
   release_splash
   show_text_console
 fi
