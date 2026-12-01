@@ -133,7 +133,9 @@ class StepTests(unittest.TestCase):
             (fixtures / 'scratch/root/usr/lib/modules/7.3.0-1-aurora').mkdir(parents=True)
             (fixtures / 'output').mkdir()
             for path, text in (files or {}).items():
-                (fixtures / path).write_text(text)
+                target = fixtures / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text)
             script = (f'set -euo pipefail\nfixtures={fixtures}\nscratch=$fixtures/scratch\n'
                       f'output=$fixtures/output\nprofile={profile}\nboot_uuid=b-uuid\nefi_uuid=e-uuid\n'
                       + STUBS + block('profile') + (block(name) if name != 'profile' else ''))
@@ -162,6 +164,24 @@ class StepTests(unittest.TestCase):
                 result, log, _ = self.run_step('grub', profile)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f'--flavor {flavor} --boot-uuid b-uuid --efi-uuid e-uuid', log[0])
+
+    def test_limine_image_skips_grub_hardening(self):
+        result, log, _ = self.run_step(
+            'grub', 'arch-minimal', {'scratch/root/boot/efi/Aurora/limine/state': 'native\n'}
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log, [])
+
+    def test_mkinitcpio_refreshes_limine_esp_copies_after_initramfs_rebuild(self):
+        result, log, _ = self.run_step(
+            'mkinitcpio', 'arch-minimal', {'scratch/root/boot/efi/Aurora/limine/state': 'native\n'}
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log, ['mkinitcpio -P', '/usr/lib/aurora/aurora-limine-update --no-clean'])
+        # A GRUB image runs mkinitcpio without touching Limine.
+        result, log, _ = self.run_step('mkinitcpio', 'arch-minimal')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log, ['mkinitcpio -P'])
 
     def test_debian_checks_presets_as_its_first_boot_and_writes_its_initrd_name(self):
         result, log, _ = self.run_step('dracut', 'debian-minimal', {'wheel': '', 'unit-files': ''})
