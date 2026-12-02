@@ -2,7 +2,9 @@
 
 `aurora-power-budget` gives the desktop's **Power Saver** profile a real CPU
 power limit, the way macOS Low Power Mode does. Balanced and Performance are
-untouched: outside Power Saver the daemon waits on D-Bus and writes nothing.
+untouched: outside Power Saver the daemon waits on D-Bus and caps nothing.
+Where the kernel has its own power modes, the daemon hands the profile to
+them instead (see "When the kernel budgets Power Saver itself").
 
 ## What macOS Low Power Mode does
 
@@ -90,13 +92,35 @@ says so in the journal and stays idle.
 
 ### When the kernel budgets Power Saver itself
 
-On the M5 Pro and Max (T6050) the kernel's CLPC driver registers a platform
-profile (`/sys/class/platform-profile/*/name` reads `apple-clpc`) whose
-low-power profile holds the package to macOS Low Power Mode's measured power
-itself. With that handler present a second budget here would cap the CPU
-twice, so the daemon writes nothing, logs
-`kernel apple-clpc profile handler present; not capping`, and says so in
-`/run/aurora-power-budget/status.json`.
+On the M5 Pro and Max (T6050) and the M4 Max (T6041) the kernel's CLPC driver
+registers a platform profile: `/sys/class/platform-profile/*/name` reads
+`apple-clpc` and `choices` reads `low-power balanced performance`. Its
+low-power profile caps the CPU itself: on the T6050 at 2808 MHz and macOS Low
+Power Mode's measured package power, on the T6041 at 2808 MHz only. On the
+14-inch M5 Pro its performance profile sends macOS's High Power mode record
+to the SMC.
+
+The daemon hands that handler every profile, by the name its `choices` file
+lists (power-saver: `low-power`, else `quiet`, as power-profiles-daemon 0.30
+picks them). tuned-ppd, on Fedora, drives only ACPI's
+`/sys/firmware/acpi/platform_profile`, which a device tree boot never has, so
+without this the handler would stay at `balanced`. power-profiles-daemon,
+with Aurora's class-device patch on Arch Linux ARM and NixOS, writes the
+handler before it announces a profile; the daemon then finds the value there
+and writes nothing.
+
+In Power Saver the daemon does not cap the CPU while the handler reads back
+its power-saver value, since a second budget would cap the CPU twice. If the
+handler refuses the write, reads back something else, or offers no
+power-saver choice, the daemon's own budget applies, as on Macs without a
+handler. Each change is logged once, for example
+`apple-clpc (platform-profile-0): low-power for power-saver`, and
+`/run/aurora-power-budget/status.json` lists `kernel_profiles`. When the
+daemon stops, a handler it set goes back to `balanced`, the kernel's default,
+so a low-power ceiling never outlives it (under tuned-ppd nothing else writes
+the class). A handler that reads a value this daemon did not write, such as
+one power-profiles-daemon set, keeps it. aurora-power-modes leaves
+`apple-clpc` alone, so the handler has one writer.
 
 ## Games
 
@@ -114,17 +138,23 @@ and put back outside those profiles and when the service stops.
 | --- | --- | --- | --- |
 | `rt_floor` (`kernel.sched_util_clamp_min_rt_default`) | 0: realtime threads (threaded IRQs, PipeWire) no longer run their CPU at its top clock | as found | as found |
 | `aspm` (PCIe ASPM policy) | `powersupersave`: Wi-Fi, Bluetooth and SD reader links use L1.1/L1.2 | as found | as found |
-| `platform` (every `/sys/class/platform-profile` handler) | `low-power` | `balanced` | `performance`: on Macs whose kernel knows High Power mode, this tells the SMC to give the fans their full range |
+| `platform` (every `/sys/class/platform-profile` handler except `apple-clpc`) | `low-power` | `balanced` | `performance` |
 
 The `platform` leg is there because tuned-ppd drives only the ACPI
 `platform_profile` file, which Apple device tree boots do not have.
-power-profiles-daemon writes the class itself; the daemon then writes the same
-value.
+power-profiles-daemon writes the class itself when its `Profiles` property
+lists the `platform_profile` driver; the leg then writes nothing, not even at
+stop, so a restart of this daemon (every package upgrade) never puts its
+start-time value back over power-profiles-daemon's choice. `apple-clpc` is the exception: aurora-power-budget hands it the profile,
+because its own Power Saver cap depends on whether the handler holds it (see
+above). A leg here would also put back its start-time value when this daemon
+stops, under the profile aurora-power-budget had just given the handler.
 
 ### Low Power Mode on battery
 
 macOS lets the user run Low Power Mode never, always, only on battery or only
-on the power adapter. `/etc/aurora/power-modes.conf` has the same setting:
+on the power adapter. `/etc/aurora/power-modes.conf` (installed with every
+line commented out, so the defaults apply) has the same setting:
 
 ```
 # never (default, as on macOS) | always | battery | adapter
@@ -164,6 +194,96 @@ Mode lowers GPU power by a third (16.4 to 11.0 W on the same ALU load, -12.5 %
 throughput) and holds CPU plus GPU near 12 W. Linux has no GPU power control
 to drive yet.
 
+## Charge to Full Now: `aurora-charge-full-now`
+
+macOS offers "Charge to Full Now" in the battery menu while its charge limit
+holds the battery below full: the battery charges to 100 % once, then the
+limit applies again. On Linux the limit belongs to UPower 1.91: GNOME
+Settings > Power > Preserve Battery Health calls the battery's
+`EnableChargeThreshold` method, UPower writes `charge_control_*_threshold`
+(on Apple silicon `macsmc-battery`, 80 % from the udev `CHARGE_LIMIT`) and
+keeps the on/off state in `/var/lib/upower/charging-threshold-status`.
+
+```
+aurora-charge-full-now start           # charge to 100 % once
+aurora-charge-full-now start --by 07:30  # hold the limit, be full by the next 07:30
+aurora-charge-full-now cancel          # stop now and clear a schedule; the limit is back on
+aurora-charge-full-now status [--json]
+```
+
+`start` asks systemd for `aurora-charge-full-now.service`. The polkit rule
+`50-aurora-charge-full-now.rules` lets the active local user start and stop
+that one unit, start the planner `aurora-charge-full-now-schedule@HHMM.service`
+and stop the schedule timer without a password, as UPower's own
+`org.freedesktop.UPower.enable-charging-limit` action does
+(`allow_active=yes`); anyone else is asked for an administrator password.
+
+The service lifts the limit only through UPower, so GNOME always shows what
+the battery does (Settings shows "Maximize Charge" during the one-shot):
+
+1. It writes `/var/lib/aurora/charge-full-now/active`, then calls
+   `EnableChargeThreshold(false)`.
+2. It waits on D-Bus signals, not a timer: UPower's `PropertiesChanged` on the
+   battery and on UPower itself (`OnBattery`), UPower restarts, and logind's
+   `PrepareForSleep`, so a resume from s2idle is seen at once.
+3. It ends when the battery is full (`State` fully-charged or 100 %), when the
+   adapter goes away (macOS keeps the request until full; here a one-shot
+   never outlives the charge session it was asked for), on `cancel`, or after
+   12 hours counted on `CLOCK_BOOTTIME`, so time in suspend counts.
+   `RuntimeMaxSec=13h` is a backstop.
+4. It calls `EnableChargeThreshold(true)` and removes the marker. If the user
+   turns Preserve Battery Health back on during the one-shot, the one-shot
+   ends and UPower's limit is left as the user set it.
+
+While the marker exists, every way out restores the limit: `ExecStopPost`
+runs `aurora-charge-full-now restore` when the process ends however it ends
+(also on a crash or kill), and `aurora-charge-full-now-restore.service`
+(enable it) runs it at boot after a power loss or a hard reset, when UPower
+has come up with the limit off. `restore` waits up to 60 s for UPower to
+list the battery.
+
+Nothing happens, with a message and exit status 0, when there is no battery
+(desktop Macs), when UPower cannot limit the battery, when the limit is off,
+when the battery is already full, or on battery power. Nothing in it is
+specific to a Mac: it works on any laptop whose battery UPower reports with
+`ChargeThresholdSupported`.
+
+GNOME 51.1 has no equivalent: Settings offers only the persistent choice
+between Maximize Charge and Preserve Battery Health, and the Shell reads
+`ChargeThresholdEnabled` only to draw the plugged-in battery icon.
+[`gnome/`](../gnome/README.md) has an optional quick settings toggle that calls
+`aurora-charge-full-now start` and `cancel`; it is not installed by default.
+
+### Full by a time: `start --by HH:MM`
+
+Like macOS Optimised Battery Charging, the limit holds overnight and the
+battery reaches 100 % just before the usual unplug time. `start --by 07:30`
+starts the planner, which picks the next 07:30 in local time and starts
+the one-shot at
+
+    07:30 - (EnergyFull - Energy) / rate - 30 min
+
+The charge rate is conservative: the lower of 0.6 x the `input_power_limit`
+of the online adapter in `/sys/class/power_supply` and UPower's `EnergyRate`
+while charging, never below 10 W (also the value used with no adapter
+connected). If that start time has already passed, the one-shot starts at
+once. Otherwise the planner arms a transient timer,
+`aurora-charge-full-now-schedule.timer` (`systemd-run --on-calendar`,
+`AccuracySec=1min`), that starts `aurora-charge-full-now.service`. The plan is
+in the planner's journal and in `status`.
+
+- The planner never touches the limit. Only the one-shot lifts it, with the
+  restore paths above, and it repeats its own checks when the timer fires:
+  with the adapter unplugged, the limit off or the battery full at that
+  moment, nothing happens.
+- The timer does not wake the Mac. A start time that passes during suspend
+  fires at resume (systemd catches up calendar timers that elapsed while the
+  clock was suspended).
+- A schedule does not survive a reboot or power-off: the transient timer is
+  gone and the limit simply keeps holding (the battery stays at the limit,
+  which is the safe side). Set it again after a restart.
+- `start` without `--by` and `cancel` clear a pending schedule.
+
 ## Not covered yet
 
 - **GPU and ANE.** macOS also lowers the GPU's power target in Low Power Mode.
@@ -174,7 +294,7 @@ to drive yet.
   MacBook Pro M4 Pro, so the profiles do not change them either.
 - **Fans.** The SMC keeps its own fan policy. Where the kernel sends macOS's
   High Power mode record to the SMC (the performance profile), the SMC lets
-  the fans use their full range; the `platform` leg makes that reachable on
+  the fans use their full range; aurora-power-budget makes that reachable on
   Fedora.
 - **Measured feedback.** The model is feed-forward. A one-second correction
   from the SMC package power sensor, and a kernel coordinator (DTPM or a

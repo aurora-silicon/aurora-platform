@@ -14,10 +14,14 @@ clocks:
             that support L1.1/L1.2 (Wi-Fi, Bluetooth, the SD reader) enter
             them.
   platform  every kernel platform-profile handler (/sys/class/platform-profile)
-            follows the profile: low-power, balanced, performance.  On Macs
-            with High Power mode the kernel's performance profile is what
-            tells the SMC to give the fans their full range.  The profile
-            daemons that already drive the class write the same value.
+            follows the profile: low-power, balanced, performance.  Only
+            while the profile daemon does not drive the class itself:
+            tuned-ppd does not, power-profiles-daemon does when it lists its
+            platform_profile driver, and then this leg writes nothing, at
+            stop either.  apple-clpc is left to aurora-power-budget, which
+            hands it the profile (on Macs with High Power mode its
+            performance profile is what tells the SMC to give the fans their
+            full range).
 
 Each leg records the value it found at start and puts that value back outside
 the profiles that change it, and when the daemon stops.  Nothing is written
@@ -36,19 +40,26 @@ import json
 import os
 import select
 import signal
+import socket
 import subprocess
 import sys
 import time
 
 CONFIG = '/etc/aurora/power-modes.conf'
 STATUS = '/run/aurora-power-modes/status.json'
+# Each leg's value as found at the first start of this boot.  /run outlives a
+# restart of the daemon but not a reboot, so after a crash (Restart=on-failure)
+# the legs go back to these values, not to whatever power-saver had written.
+BASELINES = '/run/aurora-power-modes/baselines.json'
 POWER_SUPPLY = '/sys/class/power_supply'
 PPD = (
     ('org.freedesktop.UPower.PowerProfiles', '/org/freedesktop/UPower/PowerProfiles'),
     ('net.hadess.PowerProfiles', '/net/hadess/PowerProfiles'),
 )
 PROFILES = ('power-saver', 'balanced', 'performance')
-SOURCE_PERIOD = 5.0     # seconds between power source checks
+SOURCE_PERIOD = 5.0     # seconds between power source checks, only without uevents
+NETLINK_KOBJECT_UEVENT = 15
+UEVENT_KERNEL_GROUP = 1  # the kernel's own uevents, before udev
 LOW_POWER_MODES = ('never', 'always', 'battery', 'adapter')
 
 # Policy: the value of each leg per profile.  A profile without an entry gets
@@ -92,13 +103,17 @@ class Leg:
         self.baseline = None
         self.applied = None
 
-    def start(self):
+    def start(self, saved=None):
+        """Take the baseline: the value saved earlier this boot if there is one, else the file's."""
         try:
-            self.baseline = current_value(self.path)
+            found = current_value(self.path)
         except OSError:
-            self.baseline = None
-        # Nothing has been written: outside the profiles that change it the leg stays as found.
-        self.applied = self.baseline
+            found = None
+        self.baseline = saved if saved is not None and found is not None else found
+        # What the file holds now.  On a first start that is the baseline, and outside the
+        # profiles that change it the leg stays as found; after a crash it may still hold a
+        # profile's value, which apply() then puts back to the baseline.
+        self.applied = found
         return self.baseline is not None
 
     def want(self, profile):
@@ -117,6 +132,11 @@ class Leg:
         self.applied = value
         return True
 
+    def let_go(self):
+        """Another writer owns the file now: forget what was written here, so
+        neither a later apply() of the same value nor end() writes it."""
+        self.applied = None
+
     def end(self):
         if self.baseline is not None and self.applied not in (None, self.baseline):
             try:
@@ -129,10 +149,16 @@ class Leg:
 
 PLATFORM_PROFILE = '/sys/class/platform-profile'
 PLATFORM_NAMES = {'power-saver': 'low-power', 'balanced': 'balanced', 'performance': 'performance'}
+# Handlers whose power-saver profile is a CPU budget: aurora-power-budget
+# hands them the profile and caps the CPU itself while they do not hold it,
+# so it is their one writer.  A leg here would also put its start-time value
+# back when this daemon stops, under the profile the budget just gave them.
+BUDGET_HANDLERS = ('apple-clpc',)
 
 
 def platform_legs(root=PLATFORM_PROFILE):
-    """One leg per kernel platform-profile handler, with the choices it offers."""
+    """One leg per kernel platform-profile handler, with the choices it offers,
+    except the handlers aurora-power-budget drives."""
     out = []
     try:
         handlers = sorted(os.listdir(root))
@@ -146,6 +172,8 @@ def platform_legs(root=PLATFORM_PROFILE):
             with open(os.path.join(base, 'name')) as f:
                 name = f.read().strip()
         except OSError:
+            continue
+        if name in BUDGET_HANDLERS:
             continue
         values = {p: v for p, v in PLATFORM_NAMES.items() if v in choices}
         out.append(Leg('platform:%s' % name, os.path.join(base, 'profile'), values))
@@ -256,6 +284,55 @@ def active_profile():
     return None
 
 
+# The power-profiles-daemon driver that writes the kernel's platform profile.
+PPD_PLATFORM_DRIVER = 'platform_profile'
+
+
+def profiles_drive_class(data):
+    """Whether a profile daemon's Profiles property (busctl --json=short)
+    names its platform profile driver: power-profiles-daemon has it as Driver
+    (before 0.20) or PlatformDriver; tuned-ppd's Driver is tuned."""
+    try:
+        profiles = json.loads(data)['data']
+    except (ValueError, KeyError, TypeError):
+        return False
+    if not isinstance(profiles, list):
+        return False
+    for entry in profiles:
+        if not isinstance(entry, dict):
+            continue
+        for key in ('Driver', 'PlatformDriver'):
+            field = entry.get(key)
+            if isinstance(field, dict) and field.get('data') == PPD_PLATFORM_DRIVER:
+                return True
+    return False
+
+
+def daemon_drives_class():
+    """Whether the running profile daemon writes the platform profile itself."""
+    for name, path in PPD:
+        try:
+            out = subprocess.run(['busctl', '--system', '--json=short', 'get-property', name, path, name,
+                                  'Profiles'], capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if out.returncode == 0:
+            return profiles_drive_class(out.stdout)
+    return False
+
+
+def apply_legs(legs, profile, class_driven):
+    """Apply the profile to each leg; the platform legs let go while the
+    profile daemon drives the class.  Returns the names of the legs written."""
+    changed = []
+    for leg in legs:
+        if class_driven and leg.name.startswith('platform:'):
+            leg.let_go()
+        elif profile in PROFILES and leg.apply(profile):
+            changed.append(leg.name)
+    return changed
+
+
 def set_profile(profile):
     for name, path in PPD:
         try:
@@ -270,14 +347,84 @@ def set_profile(profile):
 
 
 def monitor():
+    """busctl printing a line for each profile change and each time a profile
+    daemon starts or stops, so a daemon that starts after us is noticed."""
     args = ['busctl', '--system', 'monitor', '--json=short']
-    for _, path in PPD:
+    for name, path in PPD:
         args.append("--match=type='signal',interface='org.freedesktop.DBus.Properties',"
                     "member='PropertiesChanged',path='%s'" % path)
+        args.append("--match=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
+                    "member='NameOwnerChanged',arg0='%s'" % name)
     try:
         return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         return None
+
+
+def uevents():
+    """A socket that receives the kernel's uevents, or None.
+
+    power_supply_changed() sends one for the adapter and the battery whenever
+    the charger or a USB-C power source comes or goes, so the power source is
+    read again on those events instead of on a timer.
+    """
+    try:
+        sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC,
+                             NETLINK_KOBJECT_UEVENT)
+        sock.bind((0, UEVENT_KERNEL_GROUP))
+    except OSError as e:
+        log('no kernel uevents (%s): checking the power source every %.0f s' % (e, SOURCE_PERIOD))
+        return None
+    sock.setblocking(False)
+    return sock
+
+
+def is_power_supply_event(data):
+    """Whether a kernel uevent (ACTION@DEVPATH, then KEY=VALUE fields) is a power supply's."""
+    return b'\0SUBSYSTEM=power_supply\0' in data + b'\0'
+
+
+def drain_power_supply_events(sock):
+    """Read every queued uevent; True when one of them is a power supply's."""
+    found = False
+    while True:
+        try:
+            data = sock.recv(16384)
+        except BlockingIOError:
+            return found
+        except OSError:     # ENOBUFS: events were dropped; read the source again
+            return True
+        found = found or is_power_supply_event(data)
+
+
+def load_baselines(path=BASELINES):
+    """Baselines saved by an earlier run in this boot, by sysfs path; empty if none."""
+    try:
+        with open(path) as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(saved, dict):
+        return {}
+    return {k: v for k, v in saved.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def save_baselines(legs, path=BASELINES):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump({leg.path: leg.baseline for leg in legs if leg.baseline is not None}, f)
+        os.replace(tmp, path)
+    except OSError as e:
+        log('cannot save the baselines to %s: %s' % (path, e))
+
+
+def drop_baselines(path=BASELINES):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 def write_status(state):
@@ -293,7 +440,9 @@ def write_status(state):
 
 def main():
     conf = load_config()
-    legs = [leg for leg in legs_from_config(conf) if leg.start()]
+    saved = load_baselines()
+    legs = [leg for leg in legs_from_config(conf) if leg.start(saved.get(leg.path))]
+    save_baselines(legs)
     mode = conf.get('low_power_mode', 'never').lower()
     if mode not in LOW_POWER_MODES:
         log('low_power_mode %r unknown; using never' % mode)
@@ -305,38 +454,59 @@ def main():
     def stop(*_):
         for leg in legs:
             leg.end()
+        # Clean stop: every leg is back at its baseline, so the next start reads the files again.
+        drop_baselines()
         write_status({'profile': None, 'legs': {}})
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     mon = monitor()
+    # Only these modes follow the power source.
+    follow_source = mode in ('battery', 'adapter')
+    events = uevents() if follow_source else None
     profile = active_profile()
+    driven = daemon_drives_class()
+    said_driven = False
     source = power_source()
     while True:
         target = sched.update(source, profile)
         if target and set_profile(target):
             log('low_power_mode=%s, power source %s: profile %s -> %s' % (mode, source, profile, target))
             profile = active_profile()
-        changed = [leg.name for leg in legs if profile in PROFILES and leg.apply(profile)]
+        if driven != said_driven and any(leg.name.startswith('platform:') for leg in legs):
+            log('the profile daemon %s the platform profile: platform legs %s' % (
+                ('drives', 'left to it') if driven else ('does not drive', 'follow the profile')))
+        said_driven = driven
+        changed = apply_legs(legs, profile, driven)
         if changed:
             log('profile %s: %s' % (profile, ', '.join('%s=%s' % (leg.name, leg.applied) for leg in legs)))
         write_status({'profile': profile, 'source': source, 'low_power_mode': mode,
                       'legs': {leg.name: leg.applied for leg in legs},
                       'restore': sched.previous})
-        ready = []
-        if mon and mon.stdout:
-            ready, _, _ = select.select([mon.stdout], [], [], SOURCE_PERIOD)
-        else:
-            time.sleep(SOURCE_PERIOD)
-        if ready:
+        # Wait for a profile change on D-Bus or a power supply uevent. Only
+        # when busctl, or the uevent socket a mode needs, is missing are the
+        # two read on a timer.
+        watched = [f for f in (mon.stdout if mon else None, events) if f is not None]
+        polling = mon is None or (follow_source and events is None)
+        timeout = SOURCE_PERIOD if polling else None
+        ready, _, _ = select.select(watched, [], [], timeout)
+        if not ready:
+            profile = active_profile()
+            driven = daemon_drives_class()
+            source = power_source()
+            continue
+        if mon and mon.stdout in ready:
             line = mon.stdout.readline()
-            if not line:
+            if not line:    # busctl exited (bus restart): reap it and start another
                 mon.wait()
+                # Rate limit: while the bus is down a new busctl exits at once.
                 time.sleep(1)
                 mon = monitor()
-        profile = active_profile()
-        source = power_source()
+            profile = active_profile()
+            driven = daemon_drives_class()
+        if events in ready and drain_power_supply_events(events):
+            source = power_source()
 
 
 if __name__ == '__main__':
