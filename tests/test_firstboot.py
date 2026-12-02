@@ -451,6 +451,17 @@ class UnitTests(unittest.TestCase):
             self.assertEqual((home / '.ssh').stat().st_mode & 0o777, 0o700)
             self.assertEqual(auth_keys.stat().st_mode & 0o777, 0o600)
 
+            # Appending to an existing authorized_keys lacking a trailing newline
+            # preserves the existing key on its own line rather than concatenating.
+            second_key = (
+                'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG5V0N3kC3vB1j4nC9J5vP5F8xX8oE8hH1gK7nM2pQ4r'
+                ' second@host'
+            )
+            auth_keys.write_text(valid_key)  # intentionally no trailing newline
+            run_install(f'format=1\nencrypt=0\nlane=edge\nauthorized_key={second_key}\n')
+            self.assertEqual(auth_keys.read_text(), f'{valid_key}\n{second_key}\n')
+            subprocess.run(['ssh-keygen', '-lf', str(auth_keys)], capture_output=True, check=True)
+
             # Invalid keys and symlinked install.conf are warned and ignored.
             auth_keys.unlink()
             for bad in (
