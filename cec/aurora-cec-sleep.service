@@ -8,8 +8,8 @@ StopWhenUnneeded=yes
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/libexec/aurora/aurora-cec suspend
-# After resume: run each adapter's wake again, without holding up resume.
+ExecStart=/usr/bin/aurora-cec suspend
+# After resume: restart each watcher so it wakes the TV again without holding up resume.
 ExecStop=/usr/bin/systemctl --no-block restart aurora-cec@*.service
 TimeoutStartSec=2
 NoNewPrivileges=yes

@@ -62,7 +62,7 @@ install-gnome-charge-full-now:
 # HDMI-CEC power, input and volume control for the built-in HDMI port (cec/README.md).
 # Packages add a preset that enables aurora-cec-sleep.service.
 install-cec:
-	install -Dm755 cec/aurora-cec $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-cec
+	install -Dm755 cec/aurora-cec $(DESTDIR)$(PREFIX)/bin/aurora-cec
 	install -Dm644 cec/aurora-cec@.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-cec@.service
 	install -Dm644 cec/aurora-cec-sleep.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-cec-sleep.service
 	install -Dm644 cec/70-aurora-cec.rules $(DESTDIR)$(LIBDIR)/udev/rules.d/70-aurora-cec.rules

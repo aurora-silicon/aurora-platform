@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: MIT
 # HDMI-CEC on the built-in HDMI port (aurora-platform cec/README.md).
-# systemd's 50-udev-default.rules gives /dev/cec* to group video only; let
-# the local seat's user run cec-ctl too, as for video4linux devices. This
-# must run before 73-seat-late.rules.
-SUBSYSTEM=="cec", KERNEL=="cec[0-9]*", TAG+="uaccess"
-# Turn the TV on and select this Mac once the adapter appears.
-SUBSYSTEM=="cec", KERNEL=="cec[0-9]*", DRIVERS=="apple-dcp", TAG+="systemd", ENV{SYSTEMD_WANTS}+="aurora-cec@%k.service"
+# systemd's 50-udev-default.rules gives /dev/cec* to group video only; grant
+# the active local seat uaccess on the built-in apple-dcp adapter (leaving USB
+# CEC dongles to systemd's defaults) and start its watcher unit. This must run
+# before 73-seat-late.rules.
+SUBSYSTEM=="cec", KERNEL=="cec[0-9]*", DRIVERS=="apple-dcp", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_WANTS}+="aurora-cec@%k.service"

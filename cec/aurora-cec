@@ -1,22 +1,30 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# HDMI-CEC power and input sync for the built-in HDMI port, as macOS does:
+# HDMI-CEC power, input, and volume control for the built-in HDMI port:
 #
-#   aurora-cec wake cecN   claim a Playback logical address, turn the TV on
-#                          (Image View On) and switch it to this Mac
-#                          (Active Source). Run at boot and after resume.
-#   aurora-cec suspend     put the TV in standby, unless another device is
-#                          the active source. Bounded to about 1 s in total.
+#   aurora-cec watch cecN      configure Playback, watch CEC_EVENT_STATE_CHANGE
+#                              events, and turn the TV on (Image View On) +
+#                              select this Mac (Active Source) at boot, resume,
+#                              and every hotplug/late-HPD attach.
+#   aurora-cec wake [cecN]     one-shot TV power on + input switch.
+#   aurora-cec suspend         sleep hook: put the TV in standby unless another
+#                              device is the active source. Bounded to ~1 s.
+#   aurora-cec standby [cecN]  put the TV in standby.
+#   aurora-cec input [cecN]    switch the TV input to this Mac (Active Source).
+#   aurora-cec volume-up|volume-down|mute [cecN]
+#                              send HDMI-CEC volume/mute key to Audio System
+#                              (LA 5, when System Audio Mode is on) or TV (LA 0).
+#   aurora-cec status [cecN]   print adapter state, TV power, and audio target.
 #
 # Only adapters of the Apple display coprocessor (driver apple-dcp) are
-# touched. No adapter, no TV, or a TV without CEC: nothing happens and the
-# exit status is 0.
+# touched. For watch/wake/suspend, no adapter, no TV, or a TV without CEC
+# leaves nothing logged and exits 0.
 set -uo pipefail
 
 SYSFS=${AURORA_CEC_SYSFS:-/sys}
 DEV=${AURORA_CEC_DEV:-/dev}
 CEC_CTL=${AURORA_CEC_CTL:-cec-ctl}
-WAKE_WAIT=${AURORA_CEC_WAKE_WAIT:-15}   # seconds to wait for the TV after boot or resume
+WAKE_WAIT=${AURORA_CEC_WAKE_WAIT:-0}    # 0 = wait on monitor; >0 = seconds bound for one-shot wake
 INVALID_PA=f.f.f.f
 
 log() { echo "$*"; }
@@ -25,6 +33,21 @@ ctl() {   # ctl <seconds> <cecN> <cec-ctl args...>
   local limit=$1 dev=$2
   shift 2
   timeout --kill-after=0.2 "$limit" "$CEC_CTL" -d "$DEV/$dev" -s "$@" 2>/dev/null
+}
+
+# Send a CEC message and fail if cec-ctl reports any transmit error.
+# cec-ctl exits 0 even on NACK and prints a "Tx, ..." status line on failure.
+tx() {    # tx <seconds> <cecN> <cec-ctl args...>
+  local out rc
+  out=$(ctl "$@")
+  rc=$?
+  (( rc == 0 )) || return "$rc"
+  [[ $out != *"Tx, Not Acknowledged"* &&
+     $out != *"Tx, Arbitration Lost"* &&
+     $out != *"Tx, Low Drive"* &&
+     $out != *"Tx, Error"* &&
+     $out != *"Tx, Max Retries"* &&
+     $out != *"Adapter is unconfigured"* ]]
 }
 
 is_apple() {
@@ -41,9 +64,19 @@ adapters() {
   done
 }
 
+resolve_dev() {
+  local dev=${1:-}
+  if [[ -n $dev ]]; then
+    dev=${dev#/dev/}
+    [[ -e $DEV/$dev ]] && is_apple "$dev" && echo "$dev" && return 0
+    return 1
+  fi
+  adapters | head -n 1 | grep .
+}
+
 phys_addr() { ctl 0.3 "$1" -x | tail -n 1; }
 
-# The first claimed logical address, or nothing (15 means still claiming).
+# The first claimed logical address, or nothing (15 means not yet allocated).
 log_addr() {
   local la
   la=$(ctl 0.3 "$1" -l | tail -n 1)
@@ -60,25 +93,74 @@ osd_name() {
   echo "${model:0:14}"
 }
 
-wake() {
-  local dev=${1:?cec adapter required} pa la deadline
-  [[ -e $DEV/$dev ]] && is_apple "$dev" || exit 0
-  # The kernel keeps the logical address and claims it again by itself
+ensure_configured() {
+  local dev=$1
+  # The kernel keeps the logical address configuration and claims it again
   # whenever the TV reappears; configure only an unconfigured adapter.
   if [[ -z $(ctl 0.3 "$dev" -L | tr -d ' \n') ]]; then
-    ctl 3 "$dev" --playback --osd-name "$(osd_name)" >/dev/null
+    ctl 3 "$dev" --playback --osd-name "$(osd_name)" >/dev/null || true
   fi
-  deadline=$((SECONDS + WAKE_WAIT))
-  while :; do
-    pa=$(phys_addr "$dev")
-    la=$(log_addr "$dev")
-    [[ -n $pa && $pa != "$INVALID_PA" && -n $la ]] && break
-    (( SECONDS < deadline )) || exit 0
-    sleep 0.5
-  done
-  ctl 2 "$dev" --to 0 --image-view-on >/dev/null || exit 0
-  ctl 2 "$dev" --to 15 --active-source phys-addr="$pa" >/dev/null || exit 0
+}
+
+wake_tv() {
+  local dev=$1 pa=$2
+  tx 2 "$dev" --to 0 --image-view-on || return 1
+  tx 2 "$dev" --to 15 --active-source phys-addr="$pa" || return 1
   log "$dev: TV on, input set to $pa"
+}
+
+# Event-driven loop: wait on kernel CEC_EVENT_STATE_CHANGE via cec-ctl --monitor
+# so cold boot, late HPD, hotplug, and resume all turn the TV on without polling.
+MON_PID=""
+
+cleanup_monitor() {
+  if [[ -n ${MON_PID:-} ]]; then
+    kill "$MON_PID" 2>/dev/null || true
+    wait "$MON_PID" 2>/dev/null || true
+    MON_PID=""
+  fi
+}
+
+watch_dev() {
+  local dev=${1:?cec adapter required} oneshot=${2:-0}
+  local line pa mask ready=0 mon_fd
+  local -a mon_cmd
+  dev=${dev#/dev/}
+  [[ -e $DEV/$dev ]] && is_apple "$dev" || exit 0
+  ensure_configured "$dev"
+
+  if (( oneshot )); then
+    pa=$(phys_addr "$dev")
+    if [[ -n $pa && $pa != "$INVALID_PA" && -n $(log_addr "$dev") ]]; then
+      wake_tv "$dev" "$pa" || true
+      exit 0
+    fi
+  fi
+
+  mon_cmd=("$CEC_CTL" -d "$DEV/$dev" -s --monitor)
+  if (( oneshot && WAKE_WAIT > 0 )); then
+    mon_cmd=(timeout --kill-after=0.2 "$WAKE_WAIT" "${mon_cmd[@]}")
+  fi
+
+  exec {mon_fd}< <("${mon_cmd[@]}" 2>/dev/null)
+  MON_PID=$!
+  trap cleanup_monitor EXIT TERM INT
+
+  while IFS= read -r -u "$mon_fd" line; do
+    if [[ $line =~ State\ Change:\ PA:\ ([0-9a-fA-F.]+),\ LA\ mask:\ 0x([0-9a-fA-F]+) ]]; then
+      pa=${BASH_REMATCH[1]}
+      mask=$((16#${BASH_REMATCH[2]}))
+      if [[ $pa == "$INVALID_PA" || $mask -eq 0 ]]; then
+        ready=0
+      elif (( !ready )); then
+        ready=1
+        wake_tv "$dev" "$pa" || true
+        (( oneshot )) && break
+      fi
+    fi
+  done
+  exec {mon_fd}<&-
+  cleanup_monitor
 }
 
 # The physical address another device reports as active source, if any.
@@ -96,7 +178,7 @@ suspend_one() {
     log "$dev: $active is the active source, TV left on"
     return 0
   fi
-  ctl 0.4 "$dev" --to 0 --standby >/dev/null && log "$dev: TV standby"
+  tx 0.4 "$dev" --to 0 --standby && log "$dev: TV standby"
   return 0
 }
 
@@ -108,9 +190,91 @@ suspend_all() {
   wait
 }
 
+require_ready() {
+  local dev=$1 pa
+  ensure_configured "$dev"
+  pa=$(phys_addr "$dev")
+  if [[ -z $pa || $pa == "$INVALID_PA" || -z $(log_addr "$dev") ]]; then
+    echo "aurora-cec: $dev has no active HDMI sink" >&2
+    exit 1
+  fi
+  echo "$pa"
+}
+
+# Target Audio System (LA 5) when System Audio Mode is active; otherwise TV (LA 0).
+audio_target() {
+  local out
+  out=$(ctl 0.5 "$1" --to 5 --timeout 300 --give-system-audio-mode-status)
+  if [[ $out == *"sys-aud-status: on"* ]]; then
+    echo 5
+  else
+    echo 0
+  fi
+}
+
+cmd_standby() {
+  local dev
+  dev=$(resolve_dev "${1:-}") || { echo "aurora-cec: no apple-dcp CEC adapter" >&2; exit 1; }
+  require_ready "$dev" >/dev/null
+  tx 2 "$dev" --to 0 --standby || { echo "aurora-cec: $dev: standby failed" >&2; exit 1; }
+  log "$dev: TV standby"
+}
+
+cmd_input() {
+  local dev pa
+  dev=$(resolve_dev "${1:-}") || { echo "aurora-cec: no apple-dcp CEC adapter" >&2; exit 1; }
+  pa=$(require_ready "$dev")
+  tx 2 "$dev" --to 15 --active-source phys-addr="$pa" || {
+    echo "aurora-cec: $dev: active-source failed" >&2
+    exit 1
+  }
+  log "$dev: input set to $pa"
+}
+
+cmd_volume() {
+  local key=$1 dev target
+  dev=$(resolve_dev "${2:-}") || { echo "aurora-cec: no apple-dcp CEC adapter" >&2; exit 1; }
+  require_ready "$dev" >/dev/null
+  target=$(audio_target "$dev")
+  tx 2 "$dev" --to "$target" --user-control-pressed "ui-cmd=$key" || {
+    echo "aurora-cec: $dev: $key to LA $target failed" >&2
+    exit 1
+  }
+  tx 2 "$dev" --to "$target" --user-control-released || true
+  log "$dev: $key (LA $target)"
+}
+
+cmd_status() {
+  local dev pa la target pwr
+  dev=$(resolve_dev "${1:-}") || { echo "aurora-cec: no apple-dcp CEC adapter" >&2; exit 1; }
+  pa=$(phys_addr "$dev")
+  la=$(log_addr "$dev")
+  if [[ -n $pa && $pa != "$INVALID_PA" && -n $la ]]; then
+    target=$(audio_target "$dev")
+    pwr=$(ctl 0.5 "$dev" --to 0 --timeout 300 --give-device-power-status |
+      awk -F': ' '/pwr-state:/ { print $2; exit }')
+    log "$dev: PA=${pa} LA=${la} tv_power=${pwr:-unknown} audio_la=${target}"
+  else
+    log "$dev: PA=${pa:-none} LA=${la:-unclaimed} (no active sink)"
+  fi
+}
+
 case ${1:-} in
-  wake) wake "${2:-}" ;;
+  watch) watch_dev "${2:-}" 0 ;;
+  wake|on)
+    if [[ -n ${2:-} ]]; then
+      watch_dev "$2" 1
+    else
+      dev=$(resolve_dev "") || exit 0
+      watch_dev "$dev" 1
+    fi ;;
   suspend) suspend_all ;;
-  *) echo "usage: aurora-cec wake cecN | suspend" >&2; exit 2 ;;
+  standby) cmd_standby "${2:-}" ;;
+  input) cmd_input "${2:-}" ;;
+  volume-up|volume-down|mute) cmd_volume "$1" "${2:-}" ;;
+  status) cmd_status "${2:-}" ;;
+  *)
+    echo "usage: aurora-cec watch cecN | wake [cecN] | suspend | standby [cecN] | input [cecN] | volume-up|volume-down|mute [cecN] | status [cecN]" >&2
+    exit 2 ;;
 esac
 exit 0
