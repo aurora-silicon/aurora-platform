@@ -17,6 +17,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / 'secboot/aurora-secboot'
+SECURE = ' module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0'
 loader = importlib.machinery.SourceFileLoader('aurora_secboot', str(CLI))
 spec = importlib.util.spec_from_loader('aurora_secboot', loader)
 sb = importlib.util.module_from_spec(spec)
@@ -167,7 +168,7 @@ class CmdlineTests(TempCase):
         fx = self.fixture()
         r = fx.run('cmdline')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout, 'root=UUID=x ro rhgb quiet lockdown=integrity\n')
+        self.assertEqual(r.stdout, 'root=UUID=x ro rhgb quiet lockdown=integrity' + SECURE + '\n')
         self.assertIn("removed 'systemd.debug_shell=1'", r.stderr)
         self.assertIn("removed 'panic=10'", r.stderr)
 
@@ -177,7 +178,7 @@ class CmdlineTests(TempCase):
             'root=UUID=x ro systemd.debug_shell=1 panic=10 systemd.watchdog_sec=60 init=/bin/sh\n')
         r = fx.run('cmdline', '--lab')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout, 'root=UUID=x ro panic=10 systemd.watchdog_sec=60 lockdown=integrity\n')
+        self.assertEqual(r.stdout, 'root=UUID=x ro panic=10 systemd.watchdog_sec=60 lockdown=integrity' + SECURE + '\n')
         self.assertIn('never ship', r.stderr)
 
     def test_refusal_table(self):
@@ -186,8 +187,10 @@ class CmdlineTests(TempCase):
                    'rd.shell', 'rd.shell=1', 'single', 'emergency', 'rescue', 's', 'S', '1', '-s', '-b',
                    'systemd.unit=rescue.target', 'rd.systemd.unit=emergency.target', 'lockdown=none',
                    'module.sig_enforce=0', 'module.sig-enforce=0', 'efi=novamap', 'panic=10',
-                   'systemd.watchdog_sec=60', 'systemd.watchdog-sec=60']
-        kept = ['root=UUID=x', 'ro', 'rhgb', 'quiet', 'rootflags=subvol=root', 'rd.luks.uuid=y',
+                   'systemd.watchdog_sec=60', 'systemd.watchdog-sec=60',
+                   'sysctl.kernel.kexec_load_disabled=0', 'sysctl.kernel/kexec_load_disabled=0',
+                   'sysctl.kernel.kexec-load-disabled=0', 'iommu.passthrough=1']
+        kept = ['root=UUID=x', 'sysctl.kernel.panic_on_oops=1', 'iommu.strict=1', 'ro', 'rhgb', 'quiet', 'rootflags=subvol=root', 'rd.luks.uuid=y',
                 'systemd.show_status=auto', 'initrd_extra=1', 'singleuser=0', 'apple_dcp.show_notch=1',
                 'foo="a b"', 'panicky=1']
         for token in refused:
@@ -196,8 +199,20 @@ class CmdlineTests(TempCase):
             self.assertIsNone(sb.refused(token, False), token)
         for token in ('panic=10', 'systemd.watchdog_sec=60'):
             self.assertIsNone(sb.refused(token, True), token)
-        for token in ('systemd.debug_shell=1', 'init=/bin/sh', 'lockdown=none', 'efi=novamap'):
+        for token in ('systemd.debug_shell=1', 'init=/bin/sh', 'lockdown=none', 'efi=novamap',
+                      'sysctl.kernel.kexec_load_disabled=0', 'iommu.passthrough=1'):
             self.assertIsNotNone(sb.refused(token, True), token)
+
+    def test_secure_tokens_follow_lockdown_and_replace_user_values(self):
+        cfg = {'LOCKDOWN': 'integrity'}
+
+        class Sys:
+            def read(self, path):
+                return ('root=UUID=x iommu.passthrough=1 sysctl.kernel.kexec_load_disabled=0 ro\n'
+                        if path == '/etc/kernel/cmdline' else None)
+        line, warnings = sb.secure_cmdline(Sys(), cfg)
+        self.assertEqual(line, 'root=UUID=x ro lockdown=integrity' + SECURE)
+        self.assertEqual(len(warnings), 2, warnings)
 
     def test_quoted_values_stay_one_token(self):
         self.assertEqual(sb.split_cmdline('a foo="x y" b\n'), ['a', 'foo="x y"', 'b'])
@@ -208,7 +223,7 @@ class CmdlineTests(TempCase):
         (fx.root / 'proc/cmdline').write_text(
             'BOOT_IMAGE=(hd0,gpt2)/vmlinuz-7 root=UUID=x ro initrd=\\initrd lockdown=none\n')
         r = fx.run('cmdline')
-        self.assertEqual(r.stdout, 'root=UUID=x ro lockdown=confidentiality\n')
+        self.assertEqual(r.stdout, 'root=UUID=x ro lockdown=confidentiality' + SECURE + '\n')
         self.assertEqual(r.stderr.count('removed'), 1)
 
     def test_bad_config_value_is_refused(self):
@@ -345,7 +360,7 @@ class UkiTests(TempCase):
         self.assertEqual(opt('--uname'), KVER)
         self.assertEqual(opt('--stub'), str(fx.root / 'usr/lib/systemd/boot/efi/linuxaa64.efi.stub'))
         self.assertEqual(opt('--os-release'), '@' + str(fx.root / 'etc/os-release'))
-        self.assertEqual(opt('--cmdline'), 'root=UUID=x ro rhgb quiet lockdown=integrity')
+        self.assertEqual(opt('--cmdline'), 'root=UUID=x ro rhgb quiet lockdown=integrity' + SECURE)
         self.assertNotIn('--devicetree', args)
         sign = fx.calls('sbsign')[0]
         self.assertEqual(sign[sign.index('--key') + 1], str(fx.keys / 'db.key'))
@@ -376,7 +391,7 @@ class UkiTests(TempCase):
                    '--no-sign')
         self.assertEqual(r.returncode, 0, r.stderr)
         args = fx.calls('ukify')[0]
-        self.assertEqual(args[args.index('--cmdline') + 1], 'root=/dev/x panic=5 lockdown=integrity')
+        self.assertEqual(args[args.index('--cmdline') + 1], 'root=/dev/x panic=5 lockdown=integrity' + SECURE)
         self.assertEqual([args[i + 1] for i, a in enumerate(args) if a == '--initrd'],
                          [str(fx.root / 'tmp/a.img'), str(fx.root / 'tmp/b.img')])
         self.assertEqual(args[args.index('--linux') + 1], str(fx.root / f'usr/lib/modules/{OLD}/vmlinuz'))
@@ -552,9 +567,9 @@ class ImageBuilderTests(TempCase):
         fx = self.fixture(conf=False)
         (fx.root / 'srv').mkdir()
         (fx.root / 'srv/sb.conf').write_text('LOCKDOWN=confidentiality\n')
-        self.assertTrue(fx.run('cmdline').stdout.strip().endswith('lockdown=integrity'))
+        self.assertTrue(fx.run('cmdline').stdout.strip().endswith('lockdown=integrity' + SECURE))
         r = fx.run('--config', '/srv/sb.conf', 'cmdline')
-        self.assertTrue(r.stdout.strip().endswith('lockdown=confidentiality'), r.stdout)
+        self.assertTrue(r.stdout.strip().endswith('lockdown=confidentiality' + SECURE), r.stdout)
         (fx.root / 'srv/sb.conf').write_text('LOCKDOWN=none\n')
         r = fx.run('--config', '/srv/sb.conf', 'cmdline')
         self.assertEqual(r.returncode, 1)
@@ -567,7 +582,7 @@ class ImageBuilderTests(TempCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         args = fx.calls('ukify')[0]
         self.assertEqual(args[args.index('--cmdline') + 1],
-                         f'root=fstab loglevel=4 init={gen}/init lockdown=integrity')
+                         f'root=fstab loglevel=4 init={gen}/init lockdown=integrity' + SECURE)
         self.assertIn("removed 'init=/old'", r.stderr)
         self.assertTrue((fx.root / 'boot/EFI/Linux/aurora-nixos-abc.efi').exists())
 
