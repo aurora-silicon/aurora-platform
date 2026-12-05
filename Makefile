@@ -5,7 +5,7 @@ SYSCONFDIR ?= /etc
 LOCALSTATEDIR ?= /var
 SELINUX_DEVEL ?= /usr/share/selinux/devel/Makefile
 
-install: install-common install-dracut install-mkinitcpio install-power install-charge-full-now install-gamemode install-secboot install-secboot-mkinitcpio
+install: install-common install-dracut install-mkinitcpio install-power install-charge-full-now install-gamemode install-secboot install-secboot-mkinitcpio install-cec
 
 install-common:
 	install -Dm755 libexec/aurora-initrd-root $(DESTDIR)$(LIBDIR)/aurora/aurora-initrd-root
@@ -61,6 +61,15 @@ GNOME_EXT = charge-full-now@aurorasilicon.org
 install-gnome-charge-full-now:
 	install -Dm644 gnome/$(GNOME_EXT)/metadata.json $(DESTDIR)$(PREFIX)/share/gnome-shell/extensions/$(GNOME_EXT)/metadata.json
 	install -Dm644 gnome/$(GNOME_EXT)/extension.js $(DESTDIR)$(PREFIX)/share/gnome-shell/extensions/$(GNOME_EXT)/extension.js
+
+# HDMI-CEC power, input and volume control for the built-in HDMI port (cec/README.md).
+# Packages add a preset that enables aurora-cec-sleep.service.
+install-cec:
+	install -Dm755 cec/aurora-cec $(DESTDIR)$(PREFIX)/bin/aurora-cec
+	install -Dm644 cec/aurora-cec@.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-cec@.service
+	install -Dm644 cec/aurora-cec-sleep.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-cec-sleep.service
+	install -Dm644 cec/70-aurora-cec.rules $(DESTDIR)$(LIBDIR)/udev/rules.d/70-aurora-cec.rules
+	install -Dm644 cec/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-cec/README.md
 
 # GameMode defaults (power/GAMEMODE.md): an administrator-level config that
 # GameMode merges over its shipped one. Packages ship it as a config file.
