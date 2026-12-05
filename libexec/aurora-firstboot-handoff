@@ -7,6 +7,8 @@ default_target=$(systemctl show --property=Id --value default.target 2>/dev/null
 if [[ $default_target == graphical.target ]] &&
    systemctl cat display-manager.service >/dev/null 2>&1; then
   systemctl start --no-block display-manager.service
+elif systemctl cat autovt@tty1.service >/dev/null 2>&1; then
+  systemctl start --no-block autovt@tty1.service
 else
   systemctl start --no-block getty@tty1.service
 fi
