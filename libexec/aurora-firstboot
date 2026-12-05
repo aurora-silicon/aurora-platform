@@ -464,6 +464,16 @@ sep_rebuild_initrd() {
   fi
 }
 
+# The owner whose session is shown the recovery key (aurora-recovery-key
+# --publish reads it).
+write_recovery_owner() {
+  printf '%s\n' "$1" > "$recovery_key-user.new"
+  sync "$recovery_key-user.new"
+  mv -f "$recovery_key-user.new" "$recovery_key-user"
+  label "$recovery_key-user"
+  sync "$state"
+}
+
 # Seal the disk to the owner's password and make the recovery key, then
 # retire the temporary key. Returns 1, with nothing removed, when the enclave
 # refuses the enrolment, so the caller can fall back to a passphrase. Every
@@ -495,13 +505,15 @@ seal_disk() {
     "$sep_fde" recovery "${replace[@]}" --quiet --unlock-key-file "$keyfile" --recovery-key-file "$recovery_key.new" "$device" ||
       fail 'Creating the recovery key failed'
     sync "$recovery_key.new"
+    # Whose session shows it, written before the key takes its final name:
+    # a key in place is a key ready to hand over.
+    write_recovery_owner "$user"
     mv -f "$recovery_key.new" "$recovery_key"
     label "$recovery_key"
-    # Whose session shows it.
-    printf '%s\n' "$user" > "$recovery_key-user"
-    label "$recovery_key-user"
     sync "$state"
   fi
+  # A key in place from an older interrupted run still gets its owner.
+  [[ ! -f $recovery_key || -f $recovery_key-user ]] || write_recovery_owner "$user"
   "$sep_fde" test --recovery-key-file "$recovery_key" "$device" >/dev/null ||
     [[ -e $recovery_shown ]] || fail 'The recovery key did not open the disk'
   # The temporary key's slot goes last; aurora-sep-fde refuses unless a
@@ -539,10 +551,7 @@ protect_disk_for() {
     return 0
   fi
   disk_sealed || protect_disk "$password"
-  if [[ -n $user && -f $recovery_key && ! -f $recovery_key-user ]]; then
-    printf '%s\n' "$user" > "$recovery_key-user"
-    label "$recovery_key-user"
-  fi
+  [[ -z $user || ! -f $recovery_key || -f $recovery_key-user ]] || write_recovery_owner "$user"
 }
 
 # Arch's sudoers does not enable the wheel group; the owner is created in it.
@@ -923,6 +932,7 @@ rekey_from_owner_password() {
   # owner's confirmation the cleanup. Until the owner has confirmed, every
   # start hands it over again; both units stop by themselves once it was shown.
   if [[ -f $recovery_key ]]; then
+    [[ -z $user || -f $recovery_key-user ]] || write_recovery_owner "$user"
     [[ -e /etc/NIXOS ]] || systemctl enable aurora-recovery-key.service aurora-recovery-key-done.path 2>/dev/null || true
     systemctl start --no-block aurora-recovery-key-done.path aurora-recovery-key.service 2>/dev/null || true
   fi

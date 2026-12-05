@@ -71,12 +71,21 @@ case ${1:-} in
   # Started by aurora-recovery-key-show.path once --publish has put the copy
   # in place, so it is there or this session is not the owner's.
   [[ -r $handoff/key ]] || exit 0
+  # The key never goes into a command line, which every local user can read
+  # in /proc/<pid>/cmdline while the dialog is open. zenity reads it from a
+  # pipe; kdialog reads it from an owner-only file in the owner-only handoff
+  # directory, removed as soon as the dialog closes.
   rk=$(<"$handoff/key")
-  text="$explain"$'\n\n'"$rk"$'\n\n'"$keep"
+  text="$explain"$'\n\n'"    $rk"$'\n\n'"$keep"$'\n'
   if command -v zenity >/dev/null 2>&1; then
-    zenity --info --title="$title" --no-wrap --ok-label='I wrote it down' --text="$text" || exit 0
+    printf '%s' "$text" | zenity --text-info --title="$title" --width=560 --height=320 \
+      --ok-label='I wrote it down' --cancel-label='Later' || exit 0
   elif command -v kdialog >/dev/null 2>&1; then
-    kdialog --title "$title" --msgbox "$text" || exit 0
+    page=$(mktemp "$handoff/show.XXXXXX")
+    trap 'rm -f -- "$page"' EXIT
+    printf '%s' "$text" > "$page"
+    kdialog --title "$title" --textbox "$page" 560 320 || exit 0
+    rm -f -- "$page"
   else
     command -v notify-send >/dev/null 2>&1 &&
       notify-send --urgency=critical "$title" 'Run "sudo /usr/lib/aurora/aurora-recovery-key --console" in a terminal to see it.'

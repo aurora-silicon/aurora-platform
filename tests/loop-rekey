@@ -253,6 +253,38 @@ sep_rekey
 [[ $(tokens) == 'recovery user' && $(slots) == '1 2' ]]
 printf 'PASS Secure Enclave seal, recovery key shown once, temporary key retired\n'
 
+# 4b. A seal stopped right after the recovery key took its final name (power
+#    loss, a killed service) resumes at the next hand-over with the key's
+#    owner recorded, so the key is still handed to that owner's session. The
+#    stand-in mv kills the rekey as soon as the final rename is done.
+new_fixture interrupted
+sep_fixture 0
+mkdir -p "$scratch/stop-after-key"
+printf '#!/bin/bash\n/usr/bin/mv "$@" || exit\n[[ ${@: -1} != */state/recovery-key ]] || kill -9 "$PPID"\n' \
+  > "$scratch/stop-after-key/mv"
+chmod 0755 "$scratch/stop-after-key/mv"
+if (PATH="$scratch/stop-after-key:$PATH" sep_rekey); then
+  echo 'The stand-in did not stop the seal' >&2
+  exit 1
+fi
+[[ -f $FIXTURE/state/recovery-key && ! -e $FIXTURE/state/disk-sealed && ! -e $FIXTURE/state/disk-rekeyed ]]
+# The owner is written before the key takes its final name.
+grep -qx alice "$FIXTURE/state/recovery-key-user"
+# A key left in place without its owner (as an older build could leave it)
+# gets one on resume.
+rm -f -- "$FIXTURE/state/recovery-key-user"
+first_key=$(cat "$FIXTURE/state/recovery-key")
+printf '%s' "$password" > "$FIXTURE/rekey/password"
+printf 'alice\n' > "$FIXTURE/rekey/user"
+sep_rekey
+[[ $(tokens) == 'recovery user' && $(slots) == '1 2' ]]
+[[ -f $FIXTURE/state/disk-sealed && -f $FIXTURE/state/disk-rekeyed ]]
+[[ $(cat "$FIXTURE/state/recovery-key") == "$first_key" ]]
+grep -qx alice "$FIXTURE/state/recovery-key-user"
+cryptsetup open --test-passphrase --key-file "$FIXTURE/state/recovery-key" "$ROOT_DEVICE"
+grep -qx 'systemctl start --no-block aurora-recovery-key-done.path aurora-recovery-key.service' "$scratch/calls"
+printf 'PASS a seal stopped after the recovery key was named resumes and keeps its owner\n'
+
 # 5. An enclave behind the xART guard cannot open a user's bag in the initrd:
 #    the password becomes a LUKS passphrase, as before.
 new_fixture guarded
@@ -271,7 +303,9 @@ printf 'PASS a guarded enclave keeps the passphrase path\n'
 #    it appears), --show offers it, and the confirmation retires every copy.
 #    The fixture's owner is this worker's root.
 printf '#!/bin/bash\n[[ $2 == alice ]] || exit 1\ncase $1 in -u|-g) echo 0 ;; *) exit 1 ;; esac\n' > "$scratch/bin/id"
-printf '#!/bin/bash\nprintf "%%s\\n" "$*" > %s/zenity-args\nexit "$(cat %s/zenity-answer)"\n' "$scratch" "$scratch" > "$scratch/bin/zenity"
+# The stand-in dialog records its command line and what it read on stdin.
+printf '#!/bin/bash\nprintf "%%s\\n" "$*" > %s/zenity-args\ncat > %s/zenity-stdin\nexit "$(cat %s/zenity-answer)"\n' \
+  "$scratch" "$scratch" "$scratch" > "$scratch/bin/zenity"
 chmod 0755 "$scratch/bin/id" "$scratch/bin/zenity"
 recovery_key() {
   env AURORA_FIRSTBOOT_STATE="$FIXTURE/state" AURORA_RECOVERY_HANDOFF="$FIXTURE/run/handoff" \
@@ -284,7 +318,9 @@ cmp "$FIXTURE/state/recovery-key" "$FIXTURE/run/handoff/key"
 # Dismissed: nothing is confirmed; the next session offers it again.
 echo 1 > "$scratch/zenity-answer"
 recovery_key --show
-grep -qF -- "$(cat "$FIXTURE/state/recovery-key")" "$scratch/zenity-args"
+# The key reaches the dialog on a pipe, never on its command line.
+grep -qF -- "$(cat "$FIXTURE/state/recovery-key")" "$scratch/zenity-stdin"
+! grep -qF -- "$(cat "$FIXTURE/state/recovery-key")" "$scratch/zenity-args"
 [[ ! -e $FIXTURE/run/handoff/acknowledged ]]
 recovery_key --acknowledged
 [[ -f $FIXTURE/state/recovery-key && ! -e $FIXTURE/state/recovery-key-shown ]]

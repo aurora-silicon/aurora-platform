@@ -3,6 +3,7 @@ recovery key's form. The enclave itself is qualified on hardware; the LUKS2
 side runs in tests/loop-rekey."""
 from pathlib import Path
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -145,6 +146,65 @@ class RecoveryKeyTests(unittest.TestCase):
         makefile = (ROOT / 'Makefile').read_text()
         self.assertIn('graphical-session.target.wants/aurora-recovery-key-show.path', makefile)
         self.assertFalse((ROOT / 'xdg/aurora-recovery-key.desktop').exists())
+
+
+class ShowTests(unittest.TestCase):
+    """--show keeps the key out of the dialog's command line, which any local
+    user can read in /proc/<pid>/cmdline while the dialog is open."""
+    KEY = 'ABCD-EFGH-JKMN-PQRS-TUVW-XYZ2'
+
+    def show(self, dialog, answer=0):
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary = Path(temporary)
+            handoff = temporary / 'handoff'
+            handoff.mkdir(mode=0o700)
+            (handoff / 'key').write_text(self.KEY)
+            bin_dir = temporary / 'bin'
+            bin_dir.mkdir()
+            # Only the tools the helper uses, so no installed dialog is found.
+            for tool in ('cat', 'mktemp', 'rm', 'touch', 'stat'):
+                (bin_dir / tool).symlink_to(shutil.which(tool))
+            record = temporary / 'record'
+            # The stand-in records its argv, its stdin, and any file it is
+            # given with that file's mode, as a dialog would read them.
+            (bin_dir / dialog).write_text(f"""#!/bin/bash
+printf '%s\\n' "$@" > {record}.argv
+cat > {record}.stdin
+for arg in "$@"; do
+  [[ -f $arg ]] && {{ cat -- "$arg" > {record}.file; stat -c %a -- "$arg" > {record}.mode; }}
+done
+exit {answer}
+""")
+            (bin_dir / dialog).chmod(0o755)
+            subprocess.run(['/bin/bash', str(ROOT / 'libexec/aurora-recovery-key'), '--show'], check=True,
+                           stdin=subprocess.DEVNULL,
+                           env={'PATH': str(bin_dir), 'AURORA_RECOVERY_HANDOFF': str(handoff),
+                                'AURORA_FIRSTBOOT_STATE': str(temporary / 'state')})
+            result = {name: (temporary / f'record.{name}').read_text()
+                      for name in ('argv', 'stdin', 'file', 'mode') if (temporary / f'record.{name}').exists()}
+            result['acknowledged'] = (handoff / 'acknowledged').exists()
+            result['left'] = sorted(p.name for p in handoff.iterdir())
+            return result
+
+    def test_zenity_reads_the_key_from_a_pipe(self):
+        seen = self.show('zenity')
+        self.assertNotIn(self.KEY, seen['argv'])
+        self.assertIn(self.KEY, seen['stdin'])
+        self.assertIn('--text-info', seen['argv'])
+        self.assertTrue(seen['acknowledged'])
+
+    def test_kdialog_reads_the_key_from_an_owner_only_file_that_is_removed(self):
+        seen = self.show('kdialog')
+        self.assertNotIn(self.KEY, seen['argv'])
+        self.assertIn(self.KEY, seen['file'])
+        self.assertEqual(seen['mode'].strip(), '600')
+        self.assertEqual(seen['left'], ['acknowledged', 'key'])
+
+    def test_a_dismissed_dialog_confirms_nothing_and_leaves_no_copy(self):
+        for dialog in ('zenity', 'kdialog'):
+            seen = self.show(dialog, answer=1)
+            self.assertFalse(seen['acknowledged'])
+            self.assertEqual(seen['left'], ['key'])
 
 
 class HeaderAndUnlockTests(unittest.TestCase):
