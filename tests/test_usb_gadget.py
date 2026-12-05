@@ -173,6 +173,22 @@ class UsbGadget(unittest.TestCase):
         self.run_gadget('down', 'a.usb')
         self.assertEqual(self.read('UDC'), 'b.usb')
 
+    def test_disabled_replacement_still_cleans_up(self):
+        self.udc('a.usb')
+        self.udc('b.usb')
+        (self.run_dir / 'NetworkManager').mkdir()
+        self.config('CONSOLE=yes\n')
+        self.run_gadget('up', 'a.usb')
+        profile = self.run_dir / 'NetworkManager/system-connections/aurora-usb-gadget.nmconnection'
+        self.assertTrue(profile.exists())
+        self.config('ENABLED=no\nCONSOLE=yes\n')
+        shutil.rmtree(self.sysfs / 'class/udc/a.usb')
+        r = self.run_gadget('down', 'a.usb')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read('UDC'), '')
+        self.assertFalse(profile.exists())
+        self.assertIn('systemctl --no-block stop serial-getty@ttyGS0.service', self.calls())
+
     def test_stale_binding_is_rebuilt(self):
         self.udc('a.usb')
         self.run_gadget('up', 'a.usb')
@@ -258,6 +274,28 @@ class UsbGadget(unittest.TestCase):
         # A disk that is still in stays untouched.
         r = self.run_gadget('up')
         self.assertNotIn('inserted again', r.stdout)
+
+    def test_storage_mode_change_waits_for_rebind(self):
+        self.udc('a.usb')
+        old_image = Path(self.tmp.name) / 'old.img'
+        new_image = Path(self.tmp.name) / 'new.img'
+        old_image.touch()
+        new_image.touch()
+        self.config(f'STORAGE_IMAGE={old_image}\nSTORAGE_READONLY=no\n')
+        self.run_gadget('up')
+        lun = 'functions/mass_storage.usb0/lun.0'
+        (self.g / lun / 'file').write_text('\n')
+        for options in ('STORAGE_READONLY=yes', 'STORAGE_READONLY=no\nSTORAGE_CDROM=yes'):
+            with self.subTest(options=options):
+                self.config(f'STORAGE_IMAGE={new_image}\n{options}\n')
+                r = self.run_gadget('up')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.read(f'{lun}/file'), '')
+        self.run_gadget('down', 'a.usb')
+        self.config(f'STORAGE_IMAGE={new_image}\nSTORAGE_READONLY=yes\n')
+        self.run_gadget('up')
+        self.assertEqual(self.read(f'{lun}/file'), str(new_image))
+        self.assertEqual(self.read(f'{lun}/ro'), '1')
 
     def test_storage_writable_and_cdrom(self):
         self.udc('a.usb')

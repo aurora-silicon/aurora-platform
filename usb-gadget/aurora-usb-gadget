@@ -242,8 +242,16 @@ teardown() {
 insert_storage() {
   local lun=$G/functions/mass_storage.usb0/lun.0 image=${CFG[STORAGE_IMAGE]}
   [[ -n $image && -f $image && -e $lun/file ]] || return 0
+  local readonly=0 cdrom=0
   in_home "$image" && return 0
   [[ -z $(get "$lun/file") ]] || return 0
+  truthy "${CFG[STORAGE_READONLY]}" && readonly=1
+  truthy "${CFG[STORAGE_CDROM]}" && cdrom=1
+  if [[ $(get "$lun/cdrom") != "$cdrom" ]] ||
+     [[ $cdrom == 0 && $(get "$lun/ro") != "$readonly" ]]; then
+    log "disk mode changed; reconnect the gadget to apply it"
+    return 0
+  fi
   put "$image" "$lun/file"
   if [[ $(get "$lun/file") == "$image" ]]; then
     log "disk inserted again (the host had ejected it)"
@@ -434,7 +442,7 @@ cmd_down() {
     other=$(udcs | grep -vxF -- "$udc" | head -n 1)
     if [[ -n $other ]]; then
       cmd_up "$other"
-      return 0
+      [[ $(bound_udc) == "$other" ]] && return 0
     fi
     # Nothing takes over: no network profile or login prompt is left behind.
     # The gadget stays in configfs, and the next plug-in builds it again.
