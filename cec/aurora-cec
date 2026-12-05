@@ -24,7 +24,7 @@ set -uo pipefail
 SYSFS=${AURORA_CEC_SYSFS:-/sys}
 DEV=${AURORA_CEC_DEV:-/dev}
 CEC_CTL=${AURORA_CEC_CTL:-cec-ctl}
-WAKE_WAIT=${AURORA_CEC_WAKE_WAIT:-0}    # 0 = wait on monitor; >0 = seconds bound for one-shot wake
+WAKE_WAIT=${AURORA_CEC_WAKE_WAIT:-0}    # Seconds for one-shot wake to wait for a sink. 0 = don't wait.
 INVALID_PA=f.f.f.f
 
 log() { echo "$*"; }
@@ -123,7 +123,7 @@ cleanup_monitor() {
 
 watch_dev() {
   local dev=${1:?cec adapter required} oneshot=${2:-0}
-  local line pa mask ready=0 mon_fd
+  local line pa mask ready=0 mon_fd rc
   local -a mon_cmd
   dev=${dev#/dev/}
   [[ -e $DEV/$dev ]] && is_apple "$dev" || exit 0
@@ -135,16 +135,19 @@ watch_dev() {
       wake_tv "$dev" "$pa" || true
       exit 0
     fi
+    (( WAKE_WAIT > 0 )) || return 0
   fi
 
   mon_cmd=("$CEC_CTL" -d "$DEV/$dev" -s --monitor)
-  if (( oneshot && WAKE_WAIT > 0 )); then
+  if (( oneshot )); then
     mon_cmd=(timeout --kill-after=0.2 "$WAKE_WAIT" "${mon_cmd[@]}")
   fi
 
-  exec {mon_fd}< <("${mon_cmd[@]}" 2>/dev/null)
+  exec {mon_fd}< <(exec "${mon_cmd[@]}" 2>/dev/null)
   MON_PID=$!
-  trap cleanup_monitor EXIT TERM INT
+  trap cleanup_monitor EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
 
   while IFS= read -r -u "$mon_fd" line; do
     if [[ $line =~ State\ Change:\ PA:\ ([0-9a-fA-F.]+),\ LA\ mask:\ 0x([0-9a-fA-F]+) ]]; then
@@ -160,7 +163,17 @@ watch_dev() {
     fi
   done
   exec {mon_fd}<&-
-  cleanup_monitor
+  if (( oneshot )); then
+    cleanup_monitor
+    return 0
+  fi
+
+  # The watcher is a systemd service. Preserve a monitor failure so its
+  # Restart=on-failure policy can reattach to the adapter.
+  wait "$MON_PID"
+  rc=$?
+  MON_PID=""
+  return "$rc"
 }
 
 # The physical address another device reports as active source, if any.
@@ -223,7 +236,7 @@ cmd_standby() {
 cmd_input() {
   local dev pa
   dev=$(resolve_dev "${1:-}") || { echo "aurora-cec: no apple-dcp CEC adapter" >&2; exit 1; }
-  pa=$(require_ready "$dev")
+  pa=$(require_ready "$dev") || exit 1
   tx 2 "$dev" --to 15 --active-source phys-addr="$pa" || {
     echo "aurora-cec: $dev: active-source failed" >&2
     exit 1
@@ -260,7 +273,7 @@ cmd_status() {
 }
 
 case ${1:-} in
-  watch) watch_dev "${2:-}" 0 ;;
+  watch) watch_dev "${2:-}" 0; exit $? ;;
   wake|on)
     if [[ -n ${2:-} ]]; then
       watch_dev "$2" 1

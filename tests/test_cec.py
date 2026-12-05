@@ -49,6 +49,7 @@ for arg in "$@"; do
   esac
 done
 if (( is_monitor )); then
+  [[ ! -f $state/monitor_fail ]] || exit 27
   if [[ -f $state/monitor ]]; then
     while IFS= read -r line; do
       echo "$line"
@@ -63,6 +64,7 @@ if (( is_monitor )); then
     fi
     echo "Initial Event: State Change: PA: $pa, LA mask: $mask"
   fi
+  [[ ! -f $state/monitor_block ]] || exec sleep 5
 fi
 exit 0
 '''
@@ -100,11 +102,15 @@ class AuroraCec(unittest.TestCase):
         (bus / name).symlink_to(parent / name)
         (self.dev / name).touch()
 
-    def run_cec(self, *args, wake_wait='1'):
+    def run_cec(self, *args, wake_wait='1', timeout=20):
         env = dict(os.environ, AURORA_CEC_SYSFS=str(self.sysfs), AURORA_CEC_DEV=str(self.dev),
-                   AURORA_CEC_CTL=str(self.ctl), AURORA_CEC_WAKE_WAIT=wake_wait,
-                   FAKE_CEC_STATE=str(self.state))
-        return subprocess.run(['bash', str(SCRIPT), *args], env=env, capture_output=True, text=True, timeout=20)
+                   AURORA_CEC_CTL=str(self.ctl), FAKE_CEC_STATE=str(self.state))
+        if wake_wait is None:
+            env.pop('AURORA_CEC_WAKE_WAIT', None)
+        else:
+            env['AURORA_CEC_WAKE_WAIT'] = wake_wait
+        return subprocess.run(['bash', str(SCRIPT), *args], env=env, capture_output=True,
+                              text=True, timeout=timeout)
 
     def calls(self):
         path = self.state / 'calls'
@@ -132,6 +138,31 @@ class AuroraCec(unittest.TestCase):
         r = self.run_cec('wake', 'cec0')
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
         self.assertFalse(any('--image-view-on' in c for c in self.calls()))
+
+    def test_wake_without_sink_returns_with_default_wait(self):
+        self.adapter('cec0', 'apple-dcp')
+        (self.state / 'pa').write_text('f.f.f.f\n')
+        (self.state / 'monitor_block').touch()
+        r = self.run_cec('wake', 'cec0', wake_wait=None, timeout=2)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
+        self.assertFalse(any('--monitor' in c for c in self.calls()))
+
+    def test_explicit_wake_wait_is_bounded(self):
+        self.adapter('cec0', 'apple-dcp')
+        (self.state / 'pa').write_text('f.f.f.f\n')
+        (self.state / 'monitor_block').touch()
+        r = self.run_cec('wake', 'cec0', wake_wait='1', timeout=3)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
+        self.assertTrue(any('--monitor' in c for c in self.calls()))
+
+    def test_explicit_wake_wait_stops_monitor_after_attach(self):
+        self.adapter('cec0', 'apple-dcp')
+        (self.state / 'pa').write_text('f.f.f.f\n')
+        (self.state / 'monitor').write_text('Event: State Change: PA: 2.0.0.0, LA mask: 0x0010\n')
+        (self.state / 'monitor_block').touch()
+        r = self.run_cec('wake', 'cec0', wake_wait='5', timeout=2)
+        self.assertEqual((r.returncode, r.stdout, r.stderr),
+                         (0, 'cec0: TV on, input set to 2.0.0.0\n', ''))
 
     def test_tv_without_cec_nack_exits_0_and_stays_quiet(self):
         # Stand-in exits 0 and prints "Tx, Not Acknowledged", matching real cec-ctl.
@@ -169,6 +200,12 @@ class AuroraCec(unittest.TestCase):
         self.assertEqual(self.run_cec('wake', 'cec0').returncode, 0)
         self.assertEqual(self.run_cec('suspend').returncode, 0)
         self.assertEqual(self.calls(), [])
+
+    def test_watch_propagates_monitor_failure(self):
+        self.adapter('cec0', 'apple-dcp')
+        (self.state / 'monitor_fail').touch()
+        r = self.run_cec('watch', 'cec0')
+        self.assertEqual(r.returncode, 27, r.stderr)
 
     def test_no_adapter(self):
         r = self.run_cec('suspend')
@@ -250,6 +287,14 @@ class AuroraCec(unittest.TestCase):
         r_sb = self.run_cec('standby')
         self.assertEqual(r_sb.returncode, 0, r_sb.stderr)
         self.assertIn('cec0: TV standby', r_sb.stdout)
+
+    def test_input_without_sink_fails_before_transmit(self):
+        self.adapter('cec0', 'apple-dcp')
+        (self.state / 'pa').write_text('f.f.f.f\n')
+        r = self.run_cec('input')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('no active HDMI sink', r.stderr)
+        self.assertFalse(any('--active-source' in c for c in self.calls()))
 
 
 if __name__ == '__main__':
