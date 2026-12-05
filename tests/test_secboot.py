@@ -214,6 +214,17 @@ class CmdlineTests(TempCase):
         self.assertEqual(line, 'root=UUID=x ro lockdown=integrity' + SECURE)
         self.assertEqual(len(warnings), 2, warnings)
 
+    def test_secure_cmdline_refuses_init_boundary_and_unclosed_quote(self):
+        fx = self.fixture()
+        for text in ('root=UUID=x -- argument', 'root=UUID=x "--" argument',
+                     'root=UUID=x foo="unterminated'):
+            with self.subTest(text=text):
+                (fx.root / 'etc/kernel/cmdline').write_text(text)
+                result = fx.run('cmdline')
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('secure-path command line', result.stderr)
+
     def test_quoted_values_stay_one_token(self):
         self.assertEqual(sb.split_cmdline('a foo="x y" b\n'), ['a', 'foo="x y"', 'b'])
 

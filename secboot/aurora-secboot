@@ -452,8 +452,12 @@ def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None):
         if text is None:
             text = sysobj.read('/proc/cmdline') or ''
             origin = '/proc/cmdline'
+    if '\0' in text or text.count('"') % 2:
+        raise Refusal('secure-path command line contains a NUL or an unclosed quote.')
     tokens, warnings = [], []
     for t in split_cmdline(text.replace('\n', ' ')):
+        if t in ('--', '"--"'):
+            raise Refusal('secure-path command line cannot include an init argument separator.')
         if origin == '/proc/cmdline' and t.split('=', 1)[0] in DROPPED_FROM_PROC:
             continue
         why = refused(t, lab)
