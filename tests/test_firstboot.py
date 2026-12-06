@@ -150,6 +150,21 @@ class UnitTests(unittest.TestCase):
         self.assertIn('ConditionPathExists=!/var/lib/aurora/firstboot/pending', dropin)
         self.assertIn('After=aurora-firstboot.service', dropin)
 
+    def test_console_logins_including_kmscon_wait_for_firstboot(self):
+        service = (ROOT / 'systemd/aurora-firstboot.service').read_text()
+        before = next(line for line in service.splitlines() if line.startswith('Before='))
+        for unit in ('display-manager.service', 'getty@tty1.service',
+                     'kmsconvt@tty1.service', 'kmscon.service', 'console-getty.service'):
+            self.assertIn(unit, before)
+        dropin = (ROOT / 'systemd/aurora-getty.conf').read_text()
+        self.assertIn('ConditionPathExists=!/var/lib/aurora/firstboot/pending', dropin)
+        self.assertIn('After=aurora-firstboot.service', dropin)
+        makefile = (ROOT / 'Makefile').read_text()
+        for target_dir in ('getty@.service.d', 'kmsconvt@.service.d',
+                           'kmscon.service.d', 'console-getty.service.d',
+                           'serial-getty@.service.d'):
+            self.assertIn(f'{target_dir}/aurora-firstboot.conf', makefile)
+
     def test_setup_releases_the_splash_with_a_bound(self):
         service = (ROOT / 'systemd/aurora-firstboot.service').read_text()
         # The stock quit waits for setup, never the other way round, so the
@@ -350,6 +365,188 @@ class UnitTests(unittest.TestCase):
             self.assertGreaterEqual(len(programs), 4)
             for path in programs:
                 self.assertRegex('/usr/lib/aurora/' + path.name, '^' + pattern + '$')
+
+    def test_wheel_owner_and_choose_mode_detect_preprovisioned_account(self):
+        script = (ROOT / 'libexec/aurora-firstboot').read_text()
+        wheel_fn = re.search(r'(?ms)^wheel_owner\(\) \{.*?^\}$', script).group(0)
+        choose_fn = re.search(r'(?ms)^choose_mode\(\) \{.*?^\}$', script).group(0)
+
+        def run_case(passwd_lines, wheel_line):
+            import shlex
+            result = subprocess.run(['bash', '-c', f"""
+                set -euo pipefail
+                text_requested() {{ return 1; }}
+                owner_exists() {{ return 1; }}
+                systemctl() {{ return 1; }}
+                getent() {{
+                  if [[ $1 == group && $2 == wheel ]]; then
+                    [[ -n {shlex.quote(wheel_line)} ]] && printf '%s\\n' {shlex.quote(wheel_line)}
+                  elif [[ $1 == passwd ]]; then
+                    printf '%s\\n' {shlex.quote(passwd_lines)}
+                  fi
+                }}
+                {wheel_fn}
+                {choose_fn}
+                owner=$(wheel_owner || true)
+                mode=$(choose_mode)
+                printf '%s|%s\\n' "$owner" "$mode"
+            """], capture_output=True, text=True, check=True)
+            return result.stdout.strip()
+
+        # Regular wheel member is detected as preprovisioned owner.
+        self.assertEqual(
+            run_case(
+                'root:x:0:0::/root:/bin/bash\n'
+                'svc:x:1000:10::/var/empty:/usr/sbin/nologin\n'
+                'bob:x:1001:1001::/home/bob:/bin/bash\n'
+                'alice:x:1002:1002::/home/alice:/bin/bash',
+                'wheel:x:10:root,svc,alice',
+            ),
+            'alice|preprovisioned',
+        )
+        # Primary GID matching wheel also qualifies.
+        self.assertEqual(
+            run_case(
+                'alice:x:1000:10::/home/alice:/bin/zsh',
+                'wheel:x:10:',
+            ),
+            'alice|preprovisioned',
+        )
+        # Non-wheel user does not qualify.
+        self.assertEqual(
+            run_case(
+                'bob:x:1000:1000::/home/bob:/bin/bash',
+                'wheel:x:10:',
+            ),
+            '|text',
+        )
+
+    def test_install_authorized_key_validates_and_installs_idempotently(self):
+        script = (ROOT / 'libexec/aurora-firstboot').read_text()
+        block = script[script.index('# BEGIN authorized_key'):script.index('# END authorized_key')]
+        valid_key = (
+            'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
+            ' owner@host'
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            esp = root / 'esp'
+            (esp / 'omarchy').mkdir(parents=True)
+            home = root / 'home/alice'
+            home.mkdir(parents=True)
+
+            def run_install(conf_text=None, symlink_conf=False):
+                conf = esp / 'omarchy/install.conf'
+                if conf.exists() or conf.is_symlink():
+                    conf.unlink()
+                if symlink_conf:
+                    target = root / 'other'
+                    target.write_text(conf_text)
+                    conf.symlink_to(target)
+                elif conf_text is not None:
+                    conf.write_text(conf_text)
+                return subprocess.run(['bash', '-c', f"""
+                    set -euo pipefail
+                    esp_dir={esp}
+                    log() {{ :; }}
+                    warn() {{ printf 'WARN: %s\\n' "$*" >&2; }}
+                    label() {{ :; }}
+                    getent() {{
+                      [[ $1 == passwd && $2 == alice ]] && printf 'alice:x:1000:1000::%s:/bin/bash\\n' {str(home)!r}
+                    }}
+                    {block}
+                    install_authorized_key alice
+                """], capture_output=True, text=True, check=True)
+
+            # Valid key is installed once with strict permissions.
+            run_install(f'format=1\nencrypt=0\nlane=edge\nauthorized_key={valid_key}\n')
+            run_install(f'format=1\nencrypt=0\nlane=edge\nauthorized_key={valid_key}\n')
+            auth_keys = home / '.ssh/authorized_keys'
+            self.assertEqual(auth_keys.read_text().splitlines(), [valid_key])
+            self.assertEqual((home / '.ssh').stat().st_mode & 0o777, 0o700)
+            self.assertEqual(auth_keys.stat().st_mode & 0o777, 0o600)
+
+            # Appending to an existing authorized_keys lacking a trailing newline
+            # preserves the existing key on its own line rather than concatenating.
+            second_key = (
+                'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG5V0N3kC3vB1j4nC9J5vP5F8xX8oE8hH1gK7nM2pQ4r'
+                ' second@host'
+            )
+            auth_keys.write_text(valid_key)  # intentionally no trailing newline
+            run_install(f'format=1\nencrypt=0\nlane=edge\nauthorized_key={second_key}\n')
+            self.assertEqual(auth_keys.read_text(), f'{valid_key}\n{second_key}\n')
+            subprocess.run(['ssh-keygen', '-lf', str(auth_keys)], capture_output=True, check=True)
+
+            # Invalid keys and symlinked install.conf are warned and ignored.
+            auth_keys.unlink()
+            for bad in (
+                'command="/bin/sh" ' + valid_key,
+                'ssh-dss AAAAB3NzaC1kc3MAAACBAAAA',
+                'ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl',
+            ):
+                res = run_install(f'format=1\nencrypt=0\nlane=edge\nauthorized_key={bad}\n')
+                self.assertIn('ignoring invalid authorized_key', res.stderr)
+                self.assertFalse(auth_keys.exists())
+            run_install(f'format=1\nencrypt=0\nlane=edge\nauthorized_key={valid_key}\n', symlink_conf=True)
+            self.assertFalse(auth_keys.exists())
+
+    def test_setup_preprovisioned_completes_without_interactive_wizard(self):
+        script = (ROOT / 'libexec/aurora-firstboot').read_text()
+        auth_block = script[script.index('# BEGIN authorized_key'):script.index('# END authorized_key')]
+        setup_fn = re.search(r'(?ms)^setup_preprovisioned\(\) \{.*?^\}$', script).group(0)
+        valid_key = (
+            'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
+        )
+        for scenario in ('declined', 'account'):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                state = root / 'state'
+                state.mkdir()
+                (state / 'pending').write_text('')
+                esp = root / 'esp'
+                (esp / 'omarchy').mkdir(parents=True)
+                (esp / 'omarchy/install.conf').write_text(
+                    f'format=1\nencrypt=0\nlane=edge\nauthorized_key={valid_key}\n'
+                )
+                home = root / 'home/alice'
+                home.mkdir(parents=True)
+                calls = root / 'calls'
+                needs_pw = 'return 1' if scenario == 'declined' else 'return 0'
+                arg = '' if scenario == 'declined' else 'account'
+                subprocess.run(['bash', '-c', f"""
+                    set -euo pipefail
+                    state={state}
+                    esp_dir={esp}
+                    log() {{ :; }}
+                    warn() {{ printf 'WARN: %s\\n' "$*" >&2; }}
+                    fail() {{ printf 'FAIL: %s\\n' "$*" >&2; exit 1; }}
+                    label() {{ :; }}
+                    prepare() {{ echo prepare >> {calls}; }}
+                    read_journal() {{ echo read_journal >> {calls}; }}
+                    disk_needs_password() {{ {needs_pw}; }}
+                    arm_password_hooks() {{ echo arm_password_hooks >> {calls}; }}
+                    ask_disk_password() {{ echo ask_disk_password >> {calls}; exit 99; }}
+                    protect_disk() {{ echo protect_disk >> {calls}; exit 99; }}
+                    allow_wheel() {{ echo allow_wheel >> {calls}; }}
+                    wheel_owner() {{ echo alice; }}
+                    getent() {{
+                      [[ $1 == passwd && $2 == alice ]] && printf 'alice:x:1000:1000::%s:/bin/bash\\n' {str(home)!r}
+                    }}
+                    {auth_block}
+                    {setup_fn}
+                    setup_preprovisioned {arg}
+                """], check=True)
+                self.assertFalse((state / 'pending').exists())
+                self.assertEqual((state / 'complete').read_text().strip(), 'alice')
+                self.assertEqual((home / '.ssh/authorized_keys').read_text().strip(), valid_key)
+                ran = calls.read_text().splitlines()
+                self.assertIn('allow_wheel', ran)
+                if scenario == 'account':
+                    self.assertIn('arm_password_hooks', ran)
+                    self.assertEqual((state / 'desktop').read_text().strip(), 'desktop')
+                else:
+                    self.assertNotIn('arm_password_hooks', ran)
+                    self.assertFalse((state / 'desktop').exists())
 
 
 if __name__ == '__main__':

@@ -43,7 +43,7 @@ import json, sys
 info = json.load(open(sys.argv[1]))
 sections = {k.lstrip('.'): v for k, v in info.items()}
 cmdline = sections['cmdline']['text'].strip()
-assert cmdline == f'root=UUID=x ro rhgb quiet aurora.vendorfw={sys.argv[3]} lockdown=integrity', cmdline
+assert cmdline == f'root=UUID=x ro rhgb quiet aurora.vendorfw={sys.argv[3]} lockdown=integrity module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0', cmdline
 assert sections['uname']['text'].strip() == sys.argv[2]
 assert 'dtb' not in sections, 'a devicetree was embedded'
 assert {'linux', 'initrd', 'osrel'} <= set(sections), sorted(sections)

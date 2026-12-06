@@ -17,6 +17,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / 'secboot/aurora-secboot'
+SECURE = ' module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0'
 loader = importlib.machinery.SourceFileLoader('aurora_secboot', str(CLI))
 spec = importlib.util.spec_from_loader('aurora_secboot', loader)
 sb = importlib.util.module_from_spec(spec)
@@ -167,7 +168,7 @@ class CmdlineTests(TempCase):
         fx = self.fixture()
         r = fx.run('cmdline')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout, 'root=UUID=x ro rhgb quiet aurora.vendorfw=none lockdown=integrity\n')
+        self.assertEqual(r.stdout, 'root=UUID=x ro rhgb quiet aurora.vendorfw=none lockdown=integrity' + SECURE + '\n')
         self.assertIn("removed 'systemd.debug_shell=1'", r.stderr)
         self.assertIn("removed 'panic=10'", r.stderr)
 
@@ -178,7 +179,7 @@ class CmdlineTests(TempCase):
         r = fx.run('cmdline', '--lab')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, 'root=UUID=x ro panic=10 systemd.watchdog_sec=60 aurora.vendorfw=none '
-                                    'lockdown=integrity\n')
+                                    'lockdown=integrity' + SECURE + '\n')
         self.assertIn('never ship', r.stderr)
 
     def test_refusal_table(self):
@@ -187,8 +188,10 @@ class CmdlineTests(TempCase):
                    'rd.shell', 'rd.shell=1', 'single', 'emergency', 'rescue', 's', 'S', '1', '-s', '-b',
                    'systemd.unit=rescue.target', 'rd.systemd.unit=emergency.target', 'lockdown=none',
                    'module.sig_enforce=0', 'module.sig-enforce=0', 'efi=novamap', 'panic=10',
-                   'systemd.watchdog_sec=60', 'systemd.watchdog-sec=60']
-        kept = ['root=UUID=x', 'ro', 'rhgb', 'quiet', 'rootflags=subvol=root', 'rd.luks.uuid=y',
+                   'systemd.watchdog_sec=60', 'systemd.watchdog-sec=60',
+                   'sysctl.kernel.kexec_load_disabled=0', 'sysctl.kernel/kexec_load_disabled=0',
+                   'sysctl.kernel.kexec-load-disabled=0', 'iommu.passthrough=1']
+        kept = ['root=UUID=x', 'sysctl.kernel.panic_on_oops=1', 'iommu.strict=1', 'ro', 'rhgb', 'quiet', 'rootflags=subvol=root', 'rd.luks.uuid=y',
                 'systemd.show_status=auto', 'initrd_extra=1', 'singleuser=0', 'apple_dcp.show_notch=1',
                 'foo="a b"', 'panicky=1']
         for token in refused:
@@ -197,8 +200,31 @@ class CmdlineTests(TempCase):
             self.assertIsNone(sb.refused(token, False), token)
         for token in ('panic=10', 'systemd.watchdog_sec=60'):
             self.assertIsNone(sb.refused(token, True), token)
-        for token in ('systemd.debug_shell=1', 'init=/bin/sh', 'lockdown=none', 'efi=novamap'):
+        for token in ('systemd.debug_shell=1', 'init=/bin/sh', 'lockdown=none', 'efi=novamap',
+                      'sysctl.kernel.kexec_load_disabled=0', 'iommu.passthrough=1'):
             self.assertIsNotNone(sb.refused(token, True), token)
+
+    def test_secure_tokens_follow_lockdown_and_replace_user_values(self):
+        cfg = {'LOCKDOWN': 'integrity'}
+
+        class Sys:
+            def read(self, path):
+                return ('root=UUID=x iommu.passthrough=1 sysctl.kernel.kexec_load_disabled=0 ro\n'
+                        if path == '/etc/kernel/cmdline' else None)
+        line, warnings = sb.secure_cmdline(Sys(), cfg)
+        self.assertEqual(line, 'root=UUID=x ro lockdown=integrity' + SECURE)
+        self.assertEqual(len(warnings), 2, warnings)
+
+    def test_secure_cmdline_refuses_init_boundary_and_unclosed_quote(self):
+        fx = self.fixture()
+        for text in ('root=UUID=x -- argument', 'root=UUID=x "--" argument',
+                     'root=UUID=x foo="unterminated'):
+            with self.subTest(text=text):
+                (fx.root / 'etc/kernel/cmdline').write_text(text)
+                result = fx.run('cmdline')
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('secure-path command line', result.stderr)
 
     def test_quoted_values_stay_one_token(self):
         self.assertEqual(sb.split_cmdline('a foo="x y" b\n'), ['a', 'foo="x y"', 'b'])
@@ -209,7 +235,7 @@ class CmdlineTests(TempCase):
         (fx.root / 'proc/cmdline').write_text(
             'BOOT_IMAGE=(hd0,gpt2)/vmlinuz-7 root=UUID=x ro initrd=\\initrd lockdown=none\n')
         r = fx.run('cmdline')
-        self.assertEqual(r.stdout, 'root=UUID=x ro aurora.vendorfw=none lockdown=confidentiality\n')
+        self.assertEqual(r.stdout, 'root=UUID=x ro aurora.vendorfw=none lockdown=confidentiality' + SECURE + '\n')
         self.assertEqual(r.stderr.count('removed'), 1)
 
     def test_bad_config_value_is_refused(self):
@@ -346,7 +372,7 @@ class UkiTests(TempCase):
         self.assertEqual(opt('--uname'), KVER)
         self.assertEqual(opt('--stub'), str(fx.root / 'usr/lib/systemd/boot/efi/linuxaa64.efi.stub'))
         self.assertEqual(opt('--os-release'), '@' + str(fx.root / 'etc/os-release'))
-        self.assertEqual(opt('--cmdline'), 'root=UUID=x ro rhgb quiet aurora.vendorfw=none lockdown=integrity')
+        self.assertEqual(opt('--cmdline'), 'root=UUID=x ro rhgb quiet aurora.vendorfw=none lockdown=integrity' + SECURE)
         self.assertNotIn('--devicetree', args)
         sign = fx.calls('sbsign')[0]
         self.assertEqual(sign[sign.index('--key') + 1], str(fx.keys / 'db.key'))
@@ -377,7 +403,8 @@ class UkiTests(TempCase):
                    '--no-sign')
         self.assertEqual(r.returncode, 0, r.stderr)
         args = fx.calls('ukify')[0]
-        self.assertEqual(args[args.index('--cmdline') + 1], 'root=/dev/x panic=5 aurora.vendorfw=none lockdown=integrity')
+        self.assertEqual(args[args.index('--cmdline') + 1],
+                         'root=/dev/x panic=5 aurora.vendorfw=none lockdown=integrity' + SECURE)
         self.assertEqual([args[i + 1] for i, a in enumerate(args) if a == '--initrd'],
                          [str(fx.root / 'tmp/a.img'), str(fx.root / 'tmp/b.img')])
         self.assertEqual(args[args.index('--linux') + 1], str(fx.root / f'usr/lib/modules/{OLD}/vmlinuz'))
@@ -675,9 +702,9 @@ class ImageBuilderTests(TempCase):
         fx = self.fixture(conf=False)
         (fx.root / 'srv').mkdir()
         (fx.root / 'srv/sb.conf').write_text('LOCKDOWN=confidentiality\n')
-        self.assertTrue(fx.run('cmdline').stdout.strip().endswith('lockdown=integrity'))
+        self.assertTrue(fx.run('cmdline').stdout.strip().endswith('lockdown=integrity' + SECURE))
         r = fx.run('--config', '/srv/sb.conf', 'cmdline')
-        self.assertTrue(r.stdout.strip().endswith('lockdown=confidentiality'), r.stdout)
+        self.assertTrue(r.stdout.strip().endswith('lockdown=confidentiality' + SECURE), r.stdout)
         (fx.root / 'srv/sb.conf').write_text('LOCKDOWN=none\n')
         r = fx.run('--config', '/srv/sb.conf', 'cmdline')
         self.assertEqual(r.returncode, 1)
@@ -690,7 +717,7 @@ class ImageBuilderTests(TempCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         args = fx.calls('ukify')[0]
         self.assertEqual(args[args.index('--cmdline') + 1],
-                         f'root=fstab loglevel=4 aurora.vendorfw=none init={gen}/init lockdown=integrity')
+                         f'root=fstab loglevel=4 aurora.vendorfw=none init={gen}/init lockdown=integrity' + SECURE)
         self.assertIn("removed 'init=/old'", r.stderr)
         self.assertTrue((fx.root / 'boot/EFI/Linux/aurora-nixos-abc.efi').exists())
 
@@ -1155,12 +1182,14 @@ def key_block(obj):
 
 @unittest.skipUnless(HAVE_AURA, 'needs aura tools (an aura checkout next to this repo, or AURORA_TEST_AURA)')
 class Stage1Tests(TempCase):
-    def ready(self, chip='t8112', board='j413', owner='owner', extra='', flavour='secure', stage2=True):
+    def ready(self, chip='t8112', board='j413', owner='owner', extra='', flavour='secure', stage2=True,
+              esp_props=('aurora,efi-system-partition',)):
         fx = Fixture(tempfile.mkdtemp(dir=self.tmp), owner=owner, extra_conf='ESP=/boot/efi\n' + extra)
         dt = fx.root / 'proc/device-tree'
         (dt / 'chosen').mkdir(parents=True)
         (dt / 'compatible').write_bytes(f'apple,{board}\0apple,{chip}\0apple,arm-platform\0'.encode())
-        (dt / 'chosen/asahi,efi-system-partition').write_bytes(ESP_UUID.encode() + b'\0')
+        for prop in esp_props:
+            (dt / 'chosen' / prop).write_bytes(ESP_UUID.encode() + b'\0')
         aura = fx.root / 'usr/share/aura'
         (aura / 'stage1').mkdir(parents=True)
         (aura / 'tools').mkdir()
@@ -1222,6 +1251,25 @@ class Stage1Tests(TempCase):
         self.assertEqual((m['object_md5'], m['esp_partuuid'], m['stage2_path'], m['padded']),
                          (md5, ESP_UUID, 'm1n1/boot.bin', False))
         self.assertEqual(stat.S_IMODE(manifests[0].stat().st_mode), 0o600)
+
+    def test_esp_from_the_legacy_property(self):
+        # LEGACY-ASAHI(2027-02-28): aura builds before the rename write only asahi,efi-system-partition.
+        fx = self.ready(esp_props=('asahi,efi-system-partition',))
+        r = fx.run('stage1', 'build', '--audit')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(ESP_UUID.encode(), (self.objects(fx) / 'stage1-audit.macho').read_bytes())
+        # The aurora, name wins over a different legacy value.
+        fx = self.ready()
+        (fx.root / 'proc/device-tree/chosen/asahi,efi-system-partition').write_bytes(
+            b'00000000-0000-0000-0000-000000000000\0')
+        r = fx.run('stage1', 'build', '--audit')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(ESP_UUID.encode(), (self.objects(fx) / 'stage1-audit.macho').read_bytes())
+        # Neither name: refused.
+        fx = self.ready(esp_props=())
+        r = fx.run('stage1', 'build', '--audit')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('named no ESP', r.stderr)
 
     def test_m4_object_is_padded_and_loads_the_confined_stage2(self):
         fx = self.ready(chip='t8132', board='j713')

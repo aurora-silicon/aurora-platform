@@ -37,6 +37,12 @@ class SourceTests(unittest.TestCase):
             self.assertIn('ExecStartPre=-/usr/bin/modprobe apple_wdt', service.read_text())
             self.assertFalse((staged / 'etc/aurora/image-layout').exists())
             self.assertFalse((staged / 'var/lib/aurora/firstboot/pending').exists())
+            cec = staged / 'usr/bin/aurora-cec'
+            self.assertTrue(cec.is_file() and os.access(cec, os.X_OK))
+            cec_unit = (staged / 'usr/lib/systemd/system/aurora-cec@.service').read_text()
+            self.assertIn('ExecStart=/usr/bin/aurora-cec watch %I', cec_unit)
+            cec_rules = (staged / 'usr/lib/udev/rules.d/70-aurora-cec.rules').read_text()
+            self.assertIn('DRIVERS=="apple-dcp"', cec_rules)
 
 if __name__ == '__main__':
     unittest.main()

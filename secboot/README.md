@@ -7,8 +7,10 @@ boot chain is verified. It is shared by Fedora, ALARM and NixOS. Python 3 standa
 The default boot path does not change: U-Boot starts `EFI/BOOT/BOOTAA64.EFI`, which is shim (Fedora) or GRUB, and GRUB
 starts the kernel. On the secure path `EFI/BOOT/BOOTAA64.EFI` is a signed UKI instead: kernel, initramfs and command line in
 one PE file, signed with the db key that U-Boot's Secure Boot variables trust. GRUB's configuration, the initramfs and the
-command line are then covered by the signature too. The command line inside the UKI always carries `lockdown=integrity` (or
-`lockdown=confidentiality`).
+command line are then covered by the signature too. The command line inside the UKI always ends in `lockdown=integrity` (or
+`lockdown=confidentiality`) followed by `module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0`:
+only signed modules load, kexec stays off for the whole boot, and every DMA goes through the IOMMU. Boot integrity checks
+such as Easy Anti-Cheat Linux v2 ask for each of these explicitly.
 
 Nothing refuses to boot because of this tool. It builds and signs UKIs and reports verdicts; enforcement comes from Stage 1
 and from U-Boot: under an enforcing Stage 1, U-Boot boots only `EFI/BOOT/BOOTAA64.EFI` and only when UEFI Secure Boot
@@ -26,7 +28,7 @@ Short guide for owners who chose their own keys at install: [own-keys.md](own-ke
 | `SECURE_PATH` | `no` (default), `yes` | `yes`: the newest verified UKI is `EFI/BOOT/BOOTAA64.EFI`. Set by `enable` and `disable`. |
 | `LOCKDOWN` | `integrity` (default), `confidentiality` | The `lockdown=` value in every UKI. |
 | `KEY_DIR` | `/var/lib/aurora/secboot/keys` | Owner keys. |
-| `ESP` | empty | Empty: the ESP named by the device tree's `/chosen/asahi,efi-system-partition`, else `/boot/efi`. |
+| `ESP` | empty | Empty: the ESP named by the device tree's `/chosen/aurora,efi-system-partition` (or, from aura builds before the rename, `asahi,efi-system-partition`), else `/boot/efi`. |
 | `UKI_BUILD` | `auto` (default), `yes`, `no` | When the distribution hooks build a UKI: `auto` when `db.key` exists or the secure path is on. |
 | `STAGE2_SIGN` | `auto` (default), `yes`, `no` | Whether `stage2 hook` signs the Stage 2 the updater wrote: `auto` when `stage2.key` exists and `KEY_OWNER` is `owner` or `both`. `yes` fails the update when it cannot sign. |
 | `STAGE2_SECVER` | `1` | Security version in Stage 2 signatures. Stage 1 refuses one below its floor. |
@@ -109,7 +111,7 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   a Stage 1 Mach-O object for this install that trusts `stage2.pub`, ready to enrol from 1TR. User steps:
   [stage1-existing-install.md](stage1-existing-install.md). It reads the chip from the device tree root
   `compatible` (T8132, T6040 and later get the object padded for the execute window and load
-  `m1n1/boot-ctxr.bin`, the others load `m1n1/boot.bin`), and the ESP from `/chosen/asahi,efi-system-partition`.
+  `m1n1/boot-ctxr.bin`, the others load `m1n1/boot.bin`), and the ESP from `/chosen/aurora,efi-system-partition` (`asahi,` from aura builds before the rename).
   It fills the image's configuration and key blocks (floor `--min-secver`, default 1; `--enforce` sets the
   enforce flag) and wraps it with aura's tools from `D/tools` (`--aura-dir`, else `$AURORA_SECBOOT_AURA_DIR`,
   else `/usr/share/aura`). The default image is `D/stage1/aura-secure-raw.bin`; a `dev`-flavour image is
@@ -141,7 +143,8 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
 
 Command line tokens the secure path removes (names compare with `-` and `_` alike):
 `systemd.debug_shell*`, `rd.systemd.debug_shell*`, `init=`, `rdinit=`, `rd.break*`, `rd.shell*`, `systemd.unit=`,
-`rd.systemd.unit=`, `lockdown=`, `module.sig_enforce=`, `efi=`, `panic=`, `systemd.watchdog_sec=`, and the bare words
+`rd.systemd.unit=`, `lockdown=`, `module.sig_enforce=`, `sysctl.kernel.kexec_load_disabled=`, `iommu.passthrough=`, `efi=`,
+`panic=`, `systemd.watchdog_sec=`, and the bare words
 `single`, `emergency`, `rescue`, `s`, `S`, `1`, `-s` and `-b`. `--lab` keeps `panic=` and `systemd.watchdog_sec=` for test
 machines; a UKI built with it must not ship.
 

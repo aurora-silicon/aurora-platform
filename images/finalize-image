@@ -71,10 +71,13 @@ chroot "$scratch/root" systemctl mask systemd-firstboot.service
 # BEGIN grub
 # GRUB must never probe other disks or NVMe namespaces; see harden-grub.py.
 # Debian's GRUB has Arch's layout: /boot/grub and /usr/lib/grub/arm64-efi.
-flavor=fedora
-[[ $distribution == fedora ]] || flavor=arch
-python3 "$(dirname -- "${BASH_SOURCE[0]}")/harden-grub.py" "$scratch/root" --flavor "$flavor" \
-  --boot-uuid "$boot_uuid" --efi-uuid "$efi_uuid"
+# Images that install Limine directly (ESP/Aurora/limine/state) have no GRUB to harden.
+if [[ ! -f $scratch/root/boot/efi/Aurora/limine/state ]]; then
+  flavor=fedora
+  [[ $distribution == fedora ]] || flavor=arch
+  python3 "$(dirname -- "${BASH_SOURCE[0]}")/harden-grub.py" "$scratch/root" --flavor "$flavor" \
+    --boot-uuid "$boot_uuid" --efi-uuid "$efi_uuid"
+fi
 # END grub
 if [[ $backend == dracut ]]; then
 # BEGIN dracut
@@ -131,9 +134,16 @@ if [[ $backend == dracut ]]; then
   fi
 # END dracut
 else
+# BEGIN mkinitcpio
   chroot "$scratch/root" mkinitcpio -P
+  if [[ -f $scratch/root/boot/efi/Aurora/limine/state ]]; then
+    # Limine boots kernel and initramfs copies from the ESP; refresh them
+    # after mkinitcpio -P embeds /etc/aurora/image-layout into the initramfs.
+    chroot "$scratch/root" /usr/lib/aurora/aurora-limine-update --no-clean
+  fi
   # Each installed Mac creates its own pacman master key; only public keyrings ship.
   rm -rf "$scratch/root/etc/pacman.d/gnupg"
+# END mkinitcpio
 fi
 # The ESP is formatted afresh by macOS; its volume_id is preserved in metadata.
 [[ -s $scratch/root/boot/efi/m1n1/boot.bin && -s $scratch/root/boot/efi/EFI/BOOT/BOOTAA64.EFI ]]
