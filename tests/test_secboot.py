@@ -1058,12 +1058,14 @@ def key_block(obj):
 
 @unittest.skipUnless(HAVE_AURA, 'needs aura tools (an aura checkout next to this repo, or AURORA_TEST_AURA)')
 class Stage1Tests(TempCase):
-    def ready(self, chip='t8112', board='j413', owner='owner', extra='', flavour='secure', stage2=True):
+    def ready(self, chip='t8112', board='j413', owner='owner', extra='', flavour='secure', stage2=True,
+              esp_props=('aurora,efi-system-partition',)):
         fx = Fixture(tempfile.mkdtemp(dir=self.tmp), owner=owner, extra_conf='ESP=/boot/efi\n' + extra)
         dt = fx.root / 'proc/device-tree'
         (dt / 'chosen').mkdir(parents=True)
         (dt / 'compatible').write_bytes(f'apple,{board}\0apple,{chip}\0apple,arm-platform\0'.encode())
-        (dt / 'chosen/asahi,efi-system-partition').write_bytes(ESP_UUID.encode() + b'\0')
+        for prop in esp_props:
+            (dt / 'chosen' / prop).write_bytes(ESP_UUID.encode() + b'\0')
         aura = fx.root / 'usr/share/aura'
         (aura / 'stage1').mkdir(parents=True)
         (aura / 'tools').mkdir()
@@ -1125,6 +1127,25 @@ class Stage1Tests(TempCase):
         self.assertEqual((m['object_md5'], m['esp_partuuid'], m['stage2_path'], m['padded']),
                          (md5, ESP_UUID, 'm1n1/boot.bin', False))
         self.assertEqual(stat.S_IMODE(manifests[0].stat().st_mode), 0o600)
+
+    def test_esp_from_the_legacy_property(self):
+        # LEGACY-ASAHI(2027-02-28): aura builds before the rename write only asahi,efi-system-partition.
+        fx = self.ready(esp_props=('asahi,efi-system-partition',))
+        r = fx.run('stage1', 'build', '--audit')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(ESP_UUID.encode(), (self.objects(fx) / 'stage1-audit.macho').read_bytes())
+        # The aurora, name wins over a different legacy value.
+        fx = self.ready()
+        (fx.root / 'proc/device-tree/chosen/asahi,efi-system-partition').write_bytes(
+            b'00000000-0000-0000-0000-000000000000\0')
+        r = fx.run('stage1', 'build', '--audit')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(ESP_UUID.encode(), (self.objects(fx) / 'stage1-audit.macho').read_bytes())
+        # Neither name: refused.
+        fx = self.ready(esp_props=())
+        r = fx.run('stage1', 'build', '--audit')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('named no ESP', r.stderr)
 
     def test_m4_object_is_padded_and_loads_the_confined_stage2(self):
         fx = self.ready(chip='t8132', board='j713')

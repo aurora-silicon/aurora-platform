@@ -44,8 +44,11 @@ CHOICES = {
     'STAGE2_SIGN': ('auto', 'yes', 'no'),
 }
 STUB = '/usr/lib/systemd/boot/efi/linuxaa64.efi.stub'
-DT_ESP = ('/proc/device-tree/chosen/asahi,efi-system-partition',
-          '/sys/firmware/devicetree/base/chosen/asahi,efi-system-partition')
+# aura names the ESP Stage 1 booted from in /chosen/aurora,efi-system-partition.
+# LEGACY-ASAHI(2027-02-28): aura builds before the rename write only the asahi, name.
+CHOSEN_ESP = ('aurora,efi-system-partition', 'asahi,efi-system-partition')
+DT_ESP = tuple(root + '/chosen/' + name for name in CHOSEN_ESP
+               for root in ('/proc/device-tree', '/sys/firmware/devicetree/base'))
 BOOT_SECURITY = '/sys/firmware/aurora/boot_security'
 EFIVARS = '/sys/firmware/efi/efivars'
 EFI_GLOBAL = '8be4df61-93ca-11d2-aa0d-00e098032b8c'
@@ -1532,13 +1535,13 @@ def cmd_stage1_build(sysobj, cfg, args):
         raise Refusal('the device tree names no Apple chip (apple,tNNNN), so the Stage 1 form is unknown.')
     padded = uses_execute_window(chip)
     stage2_rel = STAGE2_CONFINED if padded else STAGE2_STANDARD
-    esp_uuid = (dt_str(sysobj, '/chosen/asahi,efi-system-partition') or '').strip().lower()
+    esp_uuid = next(filter(None, (dt_str(sysobj, '/chosen/' + n) for n in CHOSEN_ESP)), '').strip().lower()
     if args.esp_partuuid:
         if esp_uuid and args.esp_partuuid.lower() != esp_uuid:
             raise Refusal(f'--esp-partuuid {args.esp_partuuid} is not the ESP this boot came from ({esp_uuid}).')
         esp_uuid = args.esp_partuuid.lower()
     if not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', esp_uuid):
-        raise Refusal('this boot\'s Stage 1 named no ESP (/chosen/asahi,efi-system-partition); pass --esp-partuuid.')
+        raise Refusal('this boot\'s Stage 1 named no ESP (/chosen/aurora,efi-system-partition); pass --esp-partuuid.')
     esp = sysobj.esp(cfg)
     if not cfg['ESP'] and sysobj.dt_esp_mount() is None:
         raise Refusal(f'the ESP {esp_uuid} is not mounted; mount it (e.g. at /boot/efi) and run this again.')
