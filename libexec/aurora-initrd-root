@@ -292,6 +292,7 @@ omarchy_mac_encrypt_open_continue() {
       omarchy_mac_encrypt_point_sysroot
       return
     fi
+    unset AURORA_RECOVERY_FORM
     unset answer
   done
   omarchy_mac_encrypt_fail 'The root passphrase did not unlock this installation'

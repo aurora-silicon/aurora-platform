@@ -8,6 +8,11 @@ ConditionPathExists=!/var/lib/aurora/firstboot/recovery-key-shown
 [Service]
 Type=oneshot
 ExecStart=/usr/lib/aurora/aurora-recovery-key --publish
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run
 
 [Install]
 WantedBy=multi-user.target

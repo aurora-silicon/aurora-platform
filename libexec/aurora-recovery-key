@@ -19,6 +19,7 @@ set -euo pipefail
 umask 077
 state=${AURORA_FIRSTBOOT_STATE:-/var/lib/aurora/firstboot}
 handoff=${AURORA_RECOVERY_HANDOFF:-/run/aurora-recovery-key}
+[[ -n $handoff && $handoff != / ]] || exit 1
 key=$state/recovery-key
 shown=$state/recovery-key-shown
 
@@ -36,7 +37,7 @@ retire() {
     rm -f -- "$key"
   fi
   rm -f -- "$key-user"
-  rm -rf -- "$handoff"
+  rm -rf -- "${handoff:?}"
   printf 'shown\n' > "$shown"
   label "$shown"
   sync "$state"
@@ -46,18 +47,29 @@ retire() {
 case ${1:-} in
 --publish)
   [[ -f $key && ! -L $key && ! -e $shown ]] || exit 0
+  [[ -f $key-user && ! -L $key-user ]] || exit 0
   user=$(<"$key-user")
-  uid=$(id -u "$user")
-  gid=$(id -g "$user")
-  install -d -m 0700 -o "$uid" -g "$gid" "$handoff"
-  # The owner's path unit starts the display when "key" appears: rename a
-  # complete, owner-readable copy into place so it never reads a partial one.
-  install -m 0400 -o "$uid" -g "$gid" "$key" "$handoff/key.new"
-  label -R "$handoff"
-  mv -f -- "$handoff/key.new" "$handoff/key"
+  [[ -n $user ]] || exit 0
+  uid=$(id -u -- "$user")
+  gid=$(id -g -- "$user")
+  [[ $uid =~ ^[0-9]+$ && $gid =~ ^[0-9]+$ ]] || exit 1
+  (( uid >= 1000 && uid < 60000 )) || exit 1
+  handoff_parent=$(dirname -- "$handoff")
+  [[ -d $handoff_parent && ! -L $handoff_parent ]] || exit 1
+  stage=$(mktemp -d -- "$handoff_parent/.aurora-recovery-key.XXXXXX")
+  trap '[[ -z ${stage:-} ]] || rm -rf -- "${stage:?}"' EXIT
+  chmod 0700 -- "$stage"
+  # Stage in a fresh root-owned 0700 directory so no symlink created by the
+  # unprivileged owner inside $handoff can redirect root writes outside it.
+  install -T -m 0400 -o "$uid" -g "$gid" -- "$key" "$stage/key"
+  label -R "$stage"
+  chown -- "$uid:$gid" "$stage"
+  rm -rf -- "${handoff:?}"
+  mv -T -- "$stage" "$handoff"
+  stage=''
   ;;
 --acknowledged)
-  [[ -e $handoff/acknowledged ]] || exit 0
+  [[ -f $handoff/acknowledged && ! -L $handoff/acknowledged ]] || exit 0
   retire
   ;;
 --console)
@@ -72,20 +84,17 @@ case ${1:-} in
   # in place, so it is there or this session is not the owner's.
   [[ -r $handoff/key ]] || exit 0
   # The key never goes into a command line, which every local user can read
-  # in /proc/<pid>/cmdline while the dialog is open. zenity reads it from a
-  # pipe; kdialog reads it from an owner-only file in the owner-only handoff
-  # directory, removed as soon as the dialog closes.
+  # in /proc/<pid>/cmdline while the dialog is open. Both zenity and kdialog
+  # read it from stdin.
   rk=$(<"$handoff/key")
   text="$explain"$'\n\n'"    $rk"$'\n\n'"$keep"$'\n'
   if command -v zenity >/dev/null 2>&1; then
     printf '%s' "$text" | zenity --text-info --title="$title" --width=560 --height=320 \
       --ok-label='I wrote it down' --cancel-label='Later' || exit 0
   elif command -v kdialog >/dev/null 2>&1; then
-    page=$(mktemp "$handoff/show.XXXXXX")
-    trap 'rm -f -- "$page"' EXIT
-    printf '%s' "$text" > "$page"
-    kdialog --title "$title" --textbox "$page" 560 320 || exit 0
-    rm -f -- "$page"
+    printf '%s' "$text" | kdialog --title "$title" --textbox - 560 320 || exit 0
+    kdialog --title "$title" --yesno 'Did you write down your recovery key? It will not be shown again once you confirm.' \
+      --yes-label 'I wrote it down' --no-label 'Later' || exit 0
   else
     command -v notify-send >/dev/null 2>&1 &&
       notify-send --urgency=critical "$title" 'Run "sudo /usr/lib/aurora/aurora-recovery-key --console" in a terminal to see it.'

@@ -229,6 +229,7 @@ sep_rekey
 [[ $(slots) == '1 2' ]]
 ! cryptsetup open --test-passphrase --key-file "$scratch/temporary-key" "$ROOT_DEVICE" 2>/dev/null
 [[ -f $FIXTURE/state/disk-sealed && -f $FIXTURE/state/disk-rekeyed ]]
+[[ $(stat -c %a "$FIXTURE/rekey") == 700 ]]
 [[ $(stat -c %a "$FIXTURE/state/recovery-key") == 600 && $(stat -c %s "$FIXTURE/state/recovery-key") == 24 ]]
 cryptsetup open --test-passphrase --key-file "$FIXTURE/state/recovery-key" "$ROOT_DEVICE"
 grep -qx alice "$FIXTURE/state/recovery-key-user"
@@ -285,6 +286,51 @@ cryptsetup open --test-passphrase --key-file "$FIXTURE/state/recovery-key" "$ROO
 grep -qx 'systemctl start --no-block aurora-recovery-key-done.path aurora-recovery-key.service' "$scratch/calls"
 printf 'PASS a seal stopped after the recovery key was named resumes and keeps its owner\n'
 
+# 4c. An initramfs rebuild failure keeps the temporary keyslot and key files
+#     intact so the disk is never locked out; retrying once dracut succeeds
+#     completes the seal with the same tokens and recovery key.
+new_fixture initrd-fail
+sep_fixture 0
+cp "$FIXTURE/boot/omarchy/luks-key" "$scratch/temporary-key"
+mv "$scratch/bin/dracut" "$scratch/bin/dracut.ok"
+printf '#!/bin/bash\nprintf "dracut %%s\\n" "$*" >> %s/calls\nexit 1\n' "$scratch" > "$scratch/bin/dracut"
+chmod 0755 "$scratch/bin/dracut"
+if sep_rekey; then
+  mv -f "$scratch/bin/dracut.ok" "$scratch/bin/dracut"
+  echo 'A seal with a failing initrd rebuild must fail before removing the temporary key' >&2
+  exit 1
+fi
+mv -f "$scratch/bin/dracut.ok" "$scratch/bin/dracut"
+grep -qx 'dracut --regenerate-all --force' "$scratch/calls"
+cryptsetup open --test-passphrase --key-file "$scratch/temporary-key" "$ROOT_DEVICE"
+[[ -f $FIXTURE/state/luks-key && -f $FIXTURE/boot/omarchy/luks-key ]]
+[[ ! -e $FIXTURE/state/disk-sealed && ! -e $FIXTURE/state/disk-rekeyed ]]
+grep -qx 'phase=configured' "$FIXTURE/boot/omarchy/encrypt.state"
+failed_key=$(cat "$FIXTURE/state/recovery-key")
+printf '%s' "$password" > "$FIXTURE/rekey/password"
+printf 'alice\n' > "$FIXTURE/rekey/user"
+sep_rekey
+[[ $(tokens) == 'recovery user' && $(slots) == '1 2' ]]
+[[ -f $FIXTURE/state/disk-sealed && -f $FIXTURE/state/disk-rekeyed ]]
+[[ $(cat "$FIXTURE/state/recovery-key") == "$failed_key" ]]
+! cryptsetup open --test-passphrase --key-file "$scratch/temporary-key" "$ROOT_DEVICE" 2>/dev/null
+printf 'PASS an initramfs rebuild failure keeps the temporary key and resumes cleanly\n'
+
+# 4d. A seal stopped after retiring the temporary key files (before writing
+#     disk-sealed) resumes without needing the temporary key file.
+new_fixture post-retire
+sep_fixture 0
+sep_rekey
+rm -f -- "$FIXTURE/state/disk-sealed" "$FIXTURE/state/disk-rekeyed"
+sed -i 's/^phase=finished$/phase=configured/' "$FIXTURE/boot/omarchy/encrypt.state"
+[[ ! -e $FIXTURE/state/luks-key && ! -e $FIXTURE/boot/omarchy/luks-key ]]
+printf '%s' "$password" > "$FIXTURE/rekey/password"
+printf 'alice\n' > "$FIXTURE/rekey/user"
+sep_rekey
+[[ -f $FIXTURE/state/disk-sealed && -f $FIXTURE/state/disk-rekeyed ]]
+grep -qx 'phase=finished' "$FIXTURE/boot/omarchy/encrypt.state"
+printf 'PASS a seal stopped after retiring key files resumes without needing them\n'
+
 # 5. An enclave behind the xART guard cannot open a user's bag in the initrd:
 #    the password becomes a LUKS passphrase, as before.
 new_fixture guarded
@@ -298,11 +344,11 @@ grep -qx 'systemctl enable aurora-recovery-key.service aurora-recovery-key-done.
 grep -qx 'systemctl start --no-block aurora-recovery-key-done.path aurora-recovery-key.service' "$scratch/calls"
 printf 'PASS a guarded enclave keeps the passphrase path\n'
 
-# 6. The desktop handoff: --publish renames a complete owner-only copy into
-#    place (the owner's aurora-recovery-key-show.path starts the display when
-#    it appears), --show offers it, and the confirmation retires every copy.
-#    The fixture's owner is this worker's root.
-printf '#!/bin/bash\n[[ $2 == alice ]] || exit 1\ncase $1 in -u|-g) echo 0 ;; *) exit 1 ;; esac\n' > "$scratch/bin/id"
+# 6. The desktop handoff: --publish stages an owner-only copy in a fresh
+#    root-owned directory and moves it into place (the owner's
+#    aurora-recovery-key-show.path starts the display when it appears),
+#    --show offers it, and the confirmation retires every copy.
+printf '#!/bin/bash\n[[ $2 == -- && $3 == alice ]] || exit 1\ncase $1 in -u|-g) echo 1000 ;; *) exit 1 ;; esac\n' > "$scratch/bin/id"
 # The stand-in dialog records its command line and what it read on stdin.
 printf '#!/bin/bash\nprintf "%%s\\n" "$*" > %s/zenity-args\ncat > %s/zenity-stdin\nexit "$(cat %s/zenity-answer)"\n' \
   "$scratch" "$scratch" "$scratch" > "$scratch/bin/zenity"
@@ -314,6 +360,7 @@ recovery_key() {
 recovery_key --publish
 cmp "$FIXTURE/state/recovery-key" "$FIXTURE/run/handoff/key"
 [[ $(stat -c %a "$FIXTURE/run/handoff") == 700 && $(stat -c %a "$FIXTURE/run/handoff/key") == 400 ]]
+[[ $(stat -c %u:%g "$FIXTURE/run/handoff") == 1000:1000 && $(stat -c %u:%g "$FIXTURE/run/handoff/key") == 1000:1000 ]]
 [[ ! -e $FIXTURE/run/handoff/key.new ]]
 # Dismissed: nothing is confirmed; the next session offers it again.
 echo 1 > "$scratch/zenity-answer"
