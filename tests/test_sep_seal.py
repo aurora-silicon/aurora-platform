@@ -1336,6 +1336,7 @@ done
                 console.stdin.write(b'\n')
                 console.stdin.flush()
                 console.stdin.close()
+                console.stdin = None
                 time.sleep(0.25)
                 release.write_text('go\n')
 
