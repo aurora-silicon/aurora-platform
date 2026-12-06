@@ -1,0 +1,13 @@
+[Unit]
+Description=Show the disk recovery key in the owner's session once it is handed over
+# aurora-recovery-key --publish renames the owner-only copy into place, at the
+# first sign-in once the background rekey has made the key, and at every later
+# start until the owner confirms it. Only the owner can see the file.
+PartOf=graphical-session.target
+
+[Path]
+PathExists=/run/aurora-recovery-key/key
+Unit=aurora-recovery-key-show.service
+
+[Install]
+WantedBy=graphical-session.target
