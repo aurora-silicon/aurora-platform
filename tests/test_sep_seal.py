@@ -574,6 +574,7 @@ esac
                     [[ -f {enrolled} ]] && cmp -s "$4" {enrolled}
                     return
                   elif [[ $1 == luksAddKey ]]; then
+                    cat >/dev/null
                     cat -- "$5" > {enrolled}
                     return 0
                   fi
@@ -607,6 +608,7 @@ esac
                     [[ -f {enrolled} ]] && cmp -s "$4" {enrolled}
                     return
                   elif [[ $1 == luksAddKey ]]; then
+                    cat >/dev/null
                     cat -- "$5" > {enrolled}
                     return 0
                   fi
@@ -1413,6 +1415,13 @@ class HeaderAndUnlockTests(unittest.TestCase):
         self.assertLess(seal.index('sep_initrd_config'), seal.index('sep_rebuild_initrd'))
         self.assertLess(seal.index('sep_rebuild_initrd'), seal.index('remove-passphrase'))
         self.assertLess(seal.index('remove-passphrase'), seal.index('retire_key_files'))
+
+    def test_rekey_finalizes_disk_rekeyed_before_disarming_pam_hooks(self):
+        rekey = section(FIRSTBOOT, 'rekey_from_owner_password() {', '# Ask twice for the disk password')
+        self.assertLess(rekey.index('enable_recovery_key_handoff "$user"'), rekey.index('mv -f "$state/disk-rekeyed.new" "$state/disk-rekeyed"'))
+        self.assertLess(rekey.index('mv -f "$state/disk-rekeyed.new" "$state/disk-rekeyed"'), rekey.index('rm -f -- "$state/rekey-in-progress"'))
+        self.assertLess(rekey.index('rm -f -- "$state/rekey-in-progress"'), rekey.index('disarm_password_hooks'))
+        self.assertLess(rekey.index('disarm_password_hooks'), rekey.index('retire_declared_hooks'))
 
 
 if __name__ == '__main__':

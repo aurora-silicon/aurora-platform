@@ -1046,8 +1046,8 @@ enable_recovery_key_handoff() {
 }
 
 # aurora-disk-rekey.service: enroll the owner's password, retire the
-# temporary key, enable recovery-key handoff, then remove the PAM hooks and
-# mark the rekey complete.
+# temporary key, enable recovery-key handoff, mark the rekey complete, then
+# remove the PAM hooks.
 rekey_from_owner_password() {
   local password='' user='' defer_rekeyed_marker=1
   trap 'cleanup_seal_secret' EXIT
@@ -1076,8 +1076,6 @@ rekey_from_owner_password() {
   fi
   enable_recovery_key_handoff "$user"
   unset password
-  disarm_password_hooks
-  retire_declared_hooks
   if [[ $phase != declined ]] && ! disk_needs_password && ! disk_rekeyed; then
     printf 'rekeyed\n' > "$state/disk-rekeyed.new" || fail 'Writing rekeyed marker failed'
     sync "$state/disk-rekeyed.new" || fail 'Syncing rekeyed marker failed'
@@ -1087,6 +1085,8 @@ rekey_from_owner_password() {
   fi
   rm -f -- "$state/rekey-in-progress"
   sync "$state"
+  disarm_password_hooks
+  retire_declared_hooks
   # Rebuilding an initrd takes a while; it runs on its own, and again
   # whenever vconsole.conf changes (aurora-initrd-keymap.path).
   # NixOS rebuilds its initrd with the system. Elsewhere a unit that cannot
