@@ -3,10 +3,13 @@ recovery key's form. The enclave itself is qualified on hardware; the LUKS2
 side runs in tests/loop-rekey."""
 from pathlib import Path
 import os
+import select
 import shutil
 import signal
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -451,7 +454,7 @@ key_file_slot() {{ [[ ! -e {temporary}/slot_removed ]] && echo 0 || true; }}
 
             bin_dir = temporary / 'bin'
             bin_dir.mkdir()
-            for tool in ('cat', 'chmod', 'chown', 'dirname', 'install', 'mktemp', 'mv', 'rm', 'stat'):
+            for tool in ('cat', 'chmod', 'chown', 'dirname', 'flock', 'install', 'mktemp', 'mv', 'rm', 'stat'):
                 (bin_dir / tool).symlink_to(shutil.which(tool))
             id_log = temporary / 'id.log'
             (bin_dir / 'id').write_text(f"""#!/bin/bash
@@ -715,6 +718,683 @@ esac
         readme = (ROOT / 'README.md').read_text()
         self.assertIn('systemd-cryptsetup', readme)
         self.assertIn('verbatim', readme)
+
+
+class ReviewFixRegressionTests(unittest.TestCase):
+    """Regression tests for the four review findings at fce9a7b8."""
+    KEY = 'ABCD-EFGH-JKMN-PQRS-TUVW-XYZ2'
+
+    def _run_finding1_interrupt(self, stop_point):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = root / 'state'
+            boot = root / 'boot'
+            (boot / 'omarchy').mkdir(parents=True)
+            state.mkdir()
+            run_dir = root / 'run'
+            run_dir.mkdir()
+            rekey_dir = root / 'rekey'
+            pam_dir = root / 'pam.d'
+            pam_dir.mkdir()
+            dracut_conf = root / 'dracut.conf.d'
+            dracut_conf.mkdir()
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+
+            (state / 'desktop').write_text('desktop\n')
+            (state / 'luks-key').write_bytes(b'k' * 64)
+            (boot / 'omarchy/luks-key').write_bytes(b'k' * 64)
+            (boot / 'omarchy/encrypt.state').write_text(
+                'format=1\nphase=configured\npartition=11111111-1111-1111-1111-111111111111\n'
+                'luks_uuid=22222222-2222-2222-2222-222222222222\n'
+            )
+            (pam_dir / 'sddm').write_text(
+                '#%PAM-1.0\n'
+                '# aurora-firstboot: the owner password also becomes the disk password\n'
+                'auth optional pam_exec.so quiet expose_authtok /usr/lib/aurora/aurora-password-hook\n'
+                'auth substack password-auth\n'
+            )
+
+            calls = root / 'systemctl.calls'
+            calls.write_text('')
+            kill_flag = root / 'kill_once'
+            kill_flag.write_text('1\n')
+            user_tokens_file = root / 'user_tokens'
+            user_tokens_file.write_text('0\n')
+            rec_tokens_file = root / 'rec_tokens'
+            rec_tokens_file.write_text('0\n')
+            slot_removed = root / 'slot_removed'
+
+            checker = bin_dir / 'unix_chkpwd'
+            checker.write_text('#!/bin/bash\nIFS= read -r -d "" p; [[ $1 == alice && $p == secretpw ]]\n')
+            checker.chmod(0o755)
+
+            fde = bin_dir / 'aurora-sep-fde'
+            fde.write_text(f"""#!/bin/bash
+cmd=$1; shift
+case $cmd in
+  enroll) echo 1 > {user_tokens_file}; exit 0 ;;
+  recovery)
+    echo 1 > {rec_tokens_file}
+    while (( $# > 0 )); do
+      if [[ $1 == --recovery-key-file ]]; then printf '%s' '{self.KEY}' > "$2"; exit 0; fi
+      shift
+    done
+    exit 1 ;;
+  test) exit 0 ;;
+  remove-passphrase) echo 1 > {slot_removed}; exit 0 ;;
+esac
+exit 0
+""")
+            fde.chmod(0o755)
+
+            dracut = bin_dir / 'dracut'
+            dracut.write_text('#!/bin/bash\nexit 0\n')
+            dracut.chmod(0o755)
+
+            sync_bin = shutil.which('sync')
+            sync_wrap = bin_dir / 'sync'
+            sync_wrap.write_text(f"""#!/bin/bash
+{sync_bin} "$@"
+if [[ {stop_point} == after_retire && $# -eq 2 && $1 == {state} && $2 == {boot}/omarchy && -f {kill_flag} ]]; then
+  rm -f -- {kill_flag}
+  kill -9 "$PPID"
+fi
+""")
+            sync_wrap.chmod(0o755)
+
+            systemctl = bin_dir / 'systemctl'
+            systemctl.write_text(f"""#!/bin/bash
+if [[ {stop_point} == before_handoff && $1 == enable && $2 == aurora-recovery-key.service && -f {kill_flag} ]]; then
+  rm -f -- {kill_flag}
+  kill -9 "$PPID"
+  exit 137
+fi
+printf '%s\\n' "$*" >> {calls}
+""")
+            systemctl.chmod(0o755)
+
+            functions = section(FIRSTBOOT, '# Read data, never source instructions', '# Ask twice for the disk password')
+            # Allow running the fce9a7b8 negative control as non-root without touching /run.
+            functions = functions.replace('/run/aurora-disk-rekey.lock', '"${run_dir}/aurora-disk-rekey.lock"')
+            preamble = f"""
+set -euo pipefail
+state={state}
+boot_dir={boot}
+esp_dir={root}/esp
+run_dir={run_dir}
+AURORA_RUN_DIR={run_dir}
+AURORA_REKEY_DIR={rekey_dir}
+AURORA_PAM_DIR={pam_dir}
+AURORA_PAM_VENDOR_DIR={root}/vendor
+AURORA_DECLARED_HOOKS={root}/no-declared
+AURORA_NIXOS_OWNER={root}/no-owner.nix
+AURORA_NIXOS_MARKER={root}/no-nixos
+AURORA_DECLARED_SEP_INITRD={root}/no-sep-initrd
+AURORA_SEP_FDE={fde}
+AURORA_DRACUT_CONF_DIR={dracut_conf}
+AURORA_MKINITCPIO_CONF={root}/no-mkinitcpio
+AURORA_VCONSOLE_CONF={root}/no-vconsole
+AURORA_X11_KEYBOARD_CONF={root}/no-x11
+AURORA_DECLARED_KEYBOARD={root}/no-kbd
+AURORA_UNIX_CHKPWD={checker}
+PATH={bin_dir}:$PATH
+log() {{ :; }}
+warn() {{ :; }}
+say() {{ :; }}
+label() {{ :; }}
+fail() {{ echo "FAIL: $*" >&2; exit 1; }}
+getent() {{ [[ $1 == passwd && $2 == alice ]] && echo 'alice:x:1000:1000::/home/alice:/bin/bash'; }}
+cryptsetup() {{ [[ $1 == luksUUID ]] && echo '22222222-2222-2222-2222-222222222222'; }}
+{functions}
+read_journal() {{
+  phase=$(sed -n 's/^phase=//p' "$journal")
+  partition=11111111-1111-1111-1111-111111111111
+  uuid=22222222-2222-2222-2222-222222222222
+  device=/dev/null
+}}
+sep_root_capable() {{ return 0; }}
+sep_tokens() {{
+  if [[ $1 == user ]]; then cat {user_tokens_file}
+  else cat {rec_tokens_file}
+  fi
+}}
+key_file_slot() {{ [[ ! -e {slot_removed} ]] && echo 0 || true; }}
+"""
+            # 1. Initial PAM sign-in queues the owner password and triggers the worker.
+            pam1 = subprocess.run(
+                ['bash', '-c', preamble + 'PAM_USER=alice PAM_TYPE=auth password_hook'],
+                input=b'secretpw\0', capture_output=True,
+            )
+            self.assertEqual(pam1.returncode, 0, pam1.stderr.decode())
+            self.assertTrue((rekey_dir / 'password').exists())
+
+            # 2. First worker run is killed at the chosen interval.
+            worker1 = subprocess.run(
+                ['bash', '-c', preamble + 'rekey_from_owner_password'],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(worker1.returncode, 0, 'Worker must be killed at the injected stop point')
+            self.assertFalse((rekey_dir / 'password').exists(), 'Worker consumed queued password early')
+            self.assertFalse((state / 'luks-key').exists(), 'Temporary key file already retired')
+            self.assertTrue((state / 'recovery-key').exists())
+            self.assertNotIn('enable aurora-recovery-key.service aurora-recovery-key-done.path',
+                             calls.read_text().splitlines())
+
+            # 3. Normal PAM retry gate MUST still gate autologin and re-queue the password!
+            gate = subprocess.run(
+                ['bash', '-c', preamble + 'PAM_USER=alice PAM_TYPE=auth password_hook --gate'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(gate.returncode, 1,
+                             f'{stop_point}: autologin gate must stay closed until seal and handoff finalize')
+
+            before_starts = calls.read_text().splitlines().count('start --no-block aurora-disk-rekey.service')
+            pam2 = subprocess.run(
+                ['bash', '-c', preamble + 'PAM_USER=alice PAM_TYPE=auth password_hook'],
+                input=b'secretpw\0', capture_output=True,
+            )
+            self.assertEqual(pam2.returncode, 0, pam2.stderr.decode())
+            self.assertTrue((rekey_dir / 'password').exists(),
+                            f'{stop_point}: normal PAM login must re-queue password to resume finalization')
+            after_starts = calls.read_text().splitlines().count('start --no-block aurora-disk-rekey.service')
+            self.assertEqual(after_starts, before_starts + 1)
+
+            # 4. Second worker run completes finalization and recovery-key handoff.
+            worker2 = subprocess.run(
+                ['bash', '-c', preamble + 'rekey_from_owner_password'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(worker2.returncode, 0, worker2.stderr)
+            self.assertTrue((state / 'disk-sealed').exists())
+            self.assertTrue((state / 'disk-rekeyed').exists())
+            self.assertFalse((state / 'rekey-in-progress').exists())
+            self.assertIn('phase=finished', (boot / 'omarchy/encrypt.state').read_text())
+            ran = calls.read_text().splitlines()
+            self.assertIn('enable aurora-recovery-key.service aurora-recovery-key-done.path', ran)
+            self.assertIn('start --no-block aurora-recovery-key-done.path aurora-recovery-key.service', ran)
+            self.assertNotIn('aurora-password-hook', (pam_dir / 'sddm').read_text())
+
+            # 5. Once finalized, PAM gate opens and login does nothing.
+            gate_after = subprocess.run(
+                ['bash', '-c', preamble + 'PAM_USER=alice PAM_TYPE=auth password_hook --gate'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(gate_after.returncode, 0)
+            pam3 = subprocess.run(
+                ['bash', '-c', preamble + 'PAM_USER=alice PAM_TYPE=auth password_hook'],
+                input=b'secretpw\0', capture_output=True,
+            )
+            self.assertEqual(pam3.returncode, 0)
+            self.assertFalse((rekey_dir / 'password').exists())
+
+    def test_finding1_normal_desktop_rekey_resumes_through_pam_gate(self):
+        for stop_point in ('after_retire', 'before_handoff'):
+            with self.subTest(stop_point=stop_point):
+                self._run_finding1_interrupt(stop_point)
+
+    def test_finding2_text_setup_restart_after_seal_resumes_text_and_sets_password(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = root / 'state'
+            boot = root / 'boot'
+            (boot / 'omarchy').mkdir(parents=True)
+            state.mkdir()
+            run_dir = root / 'run'
+            run_dir.mkdir()
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+
+            # Exact state left when setup_text stops right after seal_disk and before chpasswd:
+            # alice already exists in wheel (locked account), owner journal is present,
+            # pending is still set, disk journal is finished and sealed.
+            (state / 'pending').write_text('')
+            (state / 'owner').write_text('alice\naurora\n')
+            (state / 'disk-sealed').write_text('sealed\n')
+            (state / 'disk-rekeyed').write_text('rekeyed\n')
+            (state / 'recovery-key').write_text(self.KEY)
+            (boot / 'omarchy/encrypt.state').write_text(
+                'format=1\nphase=finished\npartition=11111111-1111-1111-1111-111111111111\n'
+                'luks_uuid=22222222-2222-2222-2222-222222222222\n'
+            )
+
+            mode_log = root / 'attempt_mode'
+            chpasswd_log = root / 'chpasswd.log'
+            for tool in ('awk', 'cat', 'chmod', 'cut', 'dirname', 'flock', 'grep', 'head', 'id',
+                         'install', 'mktemp', 'mv', 'python3', 'rm', 'sed', 'shred', 'sync', 'tail', 'tr'):
+                path = shutil.which(tool)
+                if path:
+                    (bin_dir / tool).symlink_to(path)
+            (bin_dir / 'getent').write_text(
+                '#!/bin/bash\n'
+                'if [[ $1 == group && $2 == wheel ]]; then echo "wheel:x:10:alice"\n'
+                'elif [[ $1 == passwd ]]; then echo "alice:x:1000:1000::/home/alice:/bin/bash"\n'
+                'else exit 2; fi\n'
+            )
+            (bin_dir / 'systemctl').write_text(
+                '#!/bin/bash\n'
+                'if [[ $1 == show ]]; then echo multi-user.target; exit 0; fi\n'
+                'exit 1\n'
+            )
+            (bin_dir / 'logger').write_text('#!/bin/bash\nexit 0\n')
+            (bin_dir / 'busctl').write_text('#!/bin/bash\nexit 0\n')
+            (bin_dir / 'plymouth').write_text('#!/bin/bash\nexit 1\n')
+            (bin_dir / 'stty').write_text('#!/bin/bash\nexit 0\n')
+            (bin_dir / 'kbd_mode').write_text('#!/bin/bash\nexit 0\n')
+            (bin_dir / 'chvt').write_text('#!/bin/bash\nexit 0\n')
+            for p in bin_dir.iterdir():
+                if not p.is_symlink():
+                    p.chmod(0o755)
+            # Copy aurora-firstboot verbatim with a line-2 --attempt hook so the real main
+            # dispatch runs unmodified and records the exact mode passed to --attempt.
+            libexec = root / 'libexec'
+            libexec.mkdir()
+            attempt_handler = root / 'record-attempt.sh'
+            attempt_handler.write_text(f"""#!/bin/bash
+printf '%s\\n' "${{2:-}}" > {mode_log}
+exit 0
+""")
+            attempt_handler.chmod(0o755)
+            fb_lines = FIRSTBOOT.splitlines(keepends=True)
+            (libexec / 'aurora-firstboot').write_text(
+                fb_lines[0]
+                + f'[[ ${{1:-}} != --attempt ]] || exec /bin/bash {attempt_handler} "$@"\n'
+                + ''.join(fb_lines[1:])
+            )
+            (libexec / 'aurora-firstboot').chmod(0o755)
+            (libexec / 'aurora-firstboot-handoff').write_text('#!/bin/bash\nexit 0\n')
+            (libexec / 'aurora-firstboot-handoff').chmod(0o755)
+
+            env = {
+                'PATH': str(bin_dir),
+                'AURORA_FIRSTBOOT_STATE': str(state),
+                'AURORA_BOOT_DIR': str(boot),
+                'AURORA_ESP_DIR': str(root / 'esp'),
+                'AURORA_RUN_DIR': str(run_dir),
+                'AURORA_FIRSTBOOT_TTY': str(root / 'no-tty'),
+            }
+            res = subprocess.run(
+                ['/bin/bash', str(libexec / 'aurora-firstboot')],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(mode_log.read_text().strip(), 'text',
+                             'Restarting interrupted text setup must choose text, never preprovisioned')
+
+            # Also verify the resumed setup_text path verifies the sealed password and runs chpasswd.
+            fde = bin_dir / 'aurora-sep-fde'
+            fde.write_text(
+                '#!/bin/bash\n'
+                '[[ $1 == test && $2 == --password-file ]] || exit 1\n'
+                '[[ $(<"$3") == secretpw ]]\n'
+            )
+            fde.chmod(0o755)
+            setup_text_fns = section(FIRSTBOOT, '# Read data, never source instructions', '# Arch\'s sudoers')
+            setup_text_body = section(FIRSTBOOT, 'setup_text() {', '# Each attempt runs as its own process')
+            # Avoid root-only /etc/hostname and /proc/sys/kernel/hostname writes in non-root test.
+            setup_text_body = (
+                setup_text_body
+                .replace('/etc/hostname.aurora-new', f'{root}/hostname.new')
+                .replace('/etc/hostname', f'{root}/hostname')
+                .replace('/proc/sys/kernel/hostname', f'{root}/proc-hostname')
+                .replace('/etc/NIXOS', f'{root}/no-nixos')
+            )
+            shutil.copy2(ROOT / 'libexec/aurora-recovery-key', libexec / 'aurora-recovery-key')
+            (libexec / 'run_text.sh').write_text(f"""#!/bin/bash
+set -euo pipefail
+state={state}
+boot_dir={boot}
+esp_dir={root}/esp
+run_dir={run_dir}
+export AURORA_RUN_DIR={run_dir}
+export AURORA_FIRSTBOOT_STATE={state}
+export AURORA_RECOVERY_HANDOFF={run_dir}/handoff
+export AURORA_SEP_FDE={fde}
+export PATH={bin_dir}:$PATH
+log() {{ :; }}
+warn() {{ :; }}
+say() {{ :; }}
+label() {{ :; }}
+fail() {{ echo "FAIL: $*" >&2; exit 1; }}
+prepare() {{ :; }}
+allow_wheel() {{ :; }}
+sync() {{ :; }}
+disk_rekeyed() {{ [[ -e $state/disk-rekeyed ]]; }}
+id() {{ [[ $1 == -u ]] && echo 1000 || return 0; }}
+usermod() {{ :; }}
+chpasswd() {{ cat > {chpasswd_log}; }}
+{setup_text_fns}
+read_journal() {{
+  phase=finished
+  partition=11111111-1111-1111-1111-111111111111
+  uuid=22222222-2222-2222-2222-222222222222
+  device=/dev/null
+}}
+{setup_text_body}
+setup_text
+""")
+            # Wrong password must fail before chpasswd and keep pending.
+            wrong = subprocess.run(
+                ['/bin/bash', str(libexec / 'run_text.sh')],
+                input='wrongpw\nwrongpw\n', capture_output=True, text=True,
+            )
+            self.assertNotEqual(wrong.returncode, 0)
+            self.assertFalse(chpasswd_log.exists())
+            self.assertTrue((state / 'pending').exists())
+
+            # Correct sealed password unlocks the account via chpasswd, shows recovery key, clears pending.
+            right = subprocess.run(
+                ['/bin/bash', str(libexec / 'run_text.sh')],
+                input='secretpw\nsecretpw\n\n', capture_output=True, text=True,
+            )
+            self.assertEqual(right.returncode, 0, right.stderr)
+            self.assertEqual(chpasswd_log.read_text(), 'alice:secretpw\n')
+            self.assertIn(self.KEY, right.stdout)
+            self.assertFalse((state / 'recovery-key').exists())
+            self.assertTrue((state / 'recovery-key-shown').exists())
+            self.assertFalse((state / 'pending').exists())
+
+    def test_finding3_preprovisioned_console_resume_opens_tty_and_presents_recovery_key(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = root / 'state'
+            boot = root / 'boot'
+            (boot / 'omarchy').mkdir(parents=True)
+            state.mkdir()
+            run_dir = root / 'run'
+            run_dir.mkdir()
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+
+            # Console-only preprovisioned install interrupted AFTER protect_disk finished:
+            # disk journal is finished, temp keys are gone, recovery key is unshown, pending still set.
+            (state / 'pending').write_text('')
+            (state / 'recovery-key').write_text(self.KEY)
+            (boot / 'omarchy/encrypt.state').write_text(
+                'format=1\nphase=finished\npartition=11111111-1111-1111-1111-111111111111\n'
+                'luks_uuid=22222222-2222-2222-2222-222222222222\n'
+            )
+
+            sys_calls = root / 'systemctl.calls'
+            sys_calls.write_text('')
+            log_file = root / 'firstboot.log'
+            log_file.write_text('')
+
+            for tool in ('awk', 'cat', 'chmod', 'cut', 'dirname', 'flock', 'grep', 'head', 'id',
+                         'install', 'mktemp', 'mv', 'python3', 'rm', 'sed', 'shred', 'stty',
+                         'sync', 'tail', 'tr'):
+                path = shutil.which(tool)
+                if path:
+                    (bin_dir / tool).symlink_to(path)
+            (bin_dir / 'getent').write_text(
+                '#!/bin/bash\n'
+                'if [[ $1 == group && $2 == wheel ]]; then echo "wheel:x:10:alice"\n'
+                'elif [[ $1 == passwd ]]; then echo "alice:x:1000:1000::/home/alice:/bin/bash"\n'
+                'else exit 2; fi\n'
+            )
+            (bin_dir / 'systemctl').write_text(f"""#!/bin/bash
+printf '%s\\n' "$*" >> {sys_calls}
+if [[ $1 == show ]]; then echo multi-user.target; exit 0; fi
+if [[ $1 == cat ]]; then exit 1; fi
+exit 0
+""")
+            (bin_dir / 'logger').write_text(f'#!/bin/bash\nprintf "%s\\n" "$*" >> {log_file}\n')
+            (bin_dir / 'busctl').write_text('#!/bin/bash\nexit 0\n')
+            (bin_dir / 'plymouth').write_text('#!/bin/bash\nexit 1\n')
+            (bin_dir / 'cryptsetup').write_text(
+                '#!/bin/bash\n'
+                '[[ $1 == luksUUID ]] && echo 22222222-2222-2222-2222-222222222222\n'
+            )
+            for p in bin_dir.iterdir():
+                if not p.is_symlink():
+                    p.chmod(0o755)
+
+            libexec = root / 'libexec'
+            libexec.mkdir()
+            shutil.copy2(ROOT / 'libexec/aurora-firstboot', libexec / 'aurora-firstboot')
+            shutil.copy2(ROOT / 'libexec/aurora-recovery-key', libexec / 'aurora-recovery-key')
+            (libexec / 'aurora-firstboot-handoff').write_text('#!/bin/bash\nexit 0\n')
+            (libexec / 'aurora-firstboot-handoff').chmod(0o755)
+
+            # On --attempt, run the real setup_preprovisioned inheriting the parent's stdin/stdout/stderr
+            # so we verify whether the parent actually opened the console before invoking --attempt.
+            attempt_script = root / 'attempt.sh'
+            wheel_fn = section(FIRSTBOOT, 'wheel_owner() {', 'if [[ ${1:-} != --password-hook')
+            journal_fns = section(FIRSTBOOT, '# Read data, never source instructions', '# Overwrite, then unlink')
+            owner_fn = section(FIRSTBOOT, 'write_recovery_owner() {', 'seal_secret_dir=')
+            auth_block = section(FIRSTBOOT, '# BEGIN authorized_key', '# END authorized_key')
+            setup_pre_fn = section(FIRSTBOOT, 'setup_preprovisioned() {', '# Each attempt runs as its own process')
+            attempt_script.write_text(f"""#!/bin/bash
+set -euo pipefail
+state={state}
+boot_dir={boot}
+esp_dir={root}/esp
+nixos_marker={root}/no-nixos
+log() {{ :; }}
+warn() {{ :; }}
+say() {{ :; }}
+label() {{ :; }}
+fail() {{ echo "FAIL: $*" >&2; exit 1; }}
+prepare() {{ :; }}
+allow_wheel() {{ :; }}
+{wheel_fn}
+{journal_fns}
+{owner_fn}
+{auth_block}
+{setup_pre_fn}
+BASH_SOURCE=({libexec}/aurora-firstboot)
+setup_preprovisioned
+""")
+            (libexec / 'attempt-preprovisioned').write_text(
+                attempt_script.read_text().replace(f'BASH_SOURCE=({libexec}/aurora-firstboot)\n', '')
+            )
+            (libexec / 'attempt-preprovisioned').chmod(0o755)
+            fb_lines = FIRSTBOOT.splitlines(keepends=True)
+            (libexec / 'aurora-firstboot').write_text(
+                fb_lines[0]
+                + f'[[ ${{1:-}} != --attempt ]] || exec /bin/bash {libexec}/attempt-preprovisioned "$@"\n'
+                + ''.join(fb_lines[1:])
+            )
+            (libexec / 'aurora-firstboot').chmod(0o755)
+
+            master_fd, slave_fd = os.openpty()
+            tty_path = os.ttyname(slave_fd)
+            pty_output = bytearray()
+            stop_reader = threading.Event()
+            responded = threading.Event()
+
+            def read_pty():
+                while not stop_reader.is_set():
+                    ready, _, _ = select.select([master_fd], [], [], 0.1)
+                    if not ready:
+                        continue
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    pty_output.extend(chunk)
+                    if not responded.is_set() and b'Press Enter once you have written it down.' in pty_output:
+                        os.write(master_fd, b'\n')
+                        responded.set()
+
+            reader = threading.Thread(target=read_pty, daemon=True)
+            reader.start()
+            try:
+                env = {
+                    'PATH': str(bin_dir),
+                    'AURORA_FIRSTBOOT_STATE': str(state),
+                    'AURORA_BOOT_DIR': str(boot),
+                    'AURORA_ESP_DIR': str(root / 'esp'),
+                    'AURORA_RUN_DIR': str(run_dir),
+                    'AURORA_RECOVERY_HANDOFF': str(run_dir / 'handoff'),
+                    'AURORA_FIRSTBOOT_TTY': tty_path,
+                }
+                res = subprocess.run(
+                    ['/bin/bash', str(libexec / 'aurora-firstboot')],
+                    env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+                )
+            finally:
+                stop_reader.set()
+                reader.join(timeout=2)
+                os.close(slave_fd)
+                os.close(master_fd)
+
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn('first-boot mode: preprovisioned-disk', log_file.read_text())
+            text = pty_output.decode('utf-8', errors='replace')
+            self.assertIn('Your recovery key', text, 'Console resume must open the TTY and display the recovery key')
+            self.assertIn(self.KEY, text)
+            self.assertTrue(responded.is_set())
+            self.assertFalse((state / 'recovery-key').exists(), 'Recovery key must be retired after console confirmation')
+            self.assertTrue((state / 'recovery-key-shown').exists())
+            self.assertFalse((state / 'pending').exists())
+            self.assertNotIn('enable aurora-recovery-key.service aurora-recovery-key-done.path',
+                             sys_calls.read_text().splitlines())
+
+    def test_finding4_publish_and_console_acknowledgment_are_serialized(self):
+        uid = os.getuid()
+        gid = os.getgid()
+        test_uid = uid if 1000 <= uid < 60000 else 1000
+        test_gid = gid if 1000 <= uid < 60000 else 1000
+
+        def make_env(root):
+            state = root / 'state'
+            state.mkdir()
+            (state / 'recovery-key').write_text(self.KEY)
+            (state / 'recovery-key-user').write_text('alice\n')
+            run_dir = root / 'run'
+            run_dir.mkdir()
+            handoff = run_dir / 'handoff'
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            for tool in ('cat', 'chmod', 'dirname', 'flock', 'install', 'mktemp', 'mv', 'rm',
+                         'seq', 'shred', 'sleep', 'stat', 'sync'):
+                path = shutil.which(tool)
+                if path:
+                    (bin_dir / tool).symlink_to(path)
+            (bin_dir / 'id').write_text(f"""#!/bin/bash
+[[ $2 == -- && $3 == alice ]] || exit 1
+case $1 in -u) echo {test_uid} ;; -g) echo {test_gid} ;; *) exit 1 ;; esac
+""")
+            (bin_dir / 'id').chmod(0o755)
+            staged = root / 'publish_staged'
+            release = root / 'release_publish'
+            real_chown = shutil.which('chown')
+            (bin_dir / 'chown').write_text(f"""#!/bin/bash
+{real_chown} "$@"
+: > {staged}
+for _ in $(seq 1 60); do
+  [[ -e {release} ]] && break
+  sleep 0.05
+done
+""")
+            (bin_dir / 'chown').chmod(0o755)
+            env = {
+                'PATH': str(bin_dir),
+                'AURORA_FIRSTBOOT_STATE': str(state),
+                'AURORA_RECOVERY_HANDOFF': str(handoff),
+            }
+            return state, run_dir, handoff, staged, release, env
+
+        # 4a. --publish stages while --console confirms and retires: --publish must never leave
+        #     a handoff copy behind after --console reports retirement.
+        with tempfile.TemporaryDirectory() as temporary:
+            state, run_dir, handoff, staged, release, env = make_env(Path(temporary))
+            console = subprocess.Popen(
+                ['/bin/bash', str(ROOT / 'libexec/aurora-recovery-key'), '--console'],
+                env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            pub = None
+            try:
+                buf = bytearray()
+                deadline = time.monotonic() + 5.0
+                while b'It is shown only once.\n\n' not in buf and time.monotonic() < deadline:
+                    ready, _, _ = select.select([console.stdout], [], [], 0.1)
+                    if ready:
+                        chunk = os.read(console.stdout.fileno(), 4096)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                self.assertIn(b'It is shown only once.\n\n', buf)
+
+                pub = subprocess.Popen(
+                    ['/bin/bash', str(ROOT / 'libexec/aurora-recovery-key'), '--publish'],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                deadline = time.monotonic() + 5.0
+                while not staged.exists() and time.monotonic() < deadline:
+                    if pub.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(staged.exists(), f'--publish did not reach staging: {pub.stderr.read() if pub.poll() is not None else ""}')
+
+                # User confirms on console while --publish is mid-flight before mv -T.
+                console.stdin.write(b'\n')
+                console.stdin.flush()
+                console.stdin.close()
+                time.sleep(0.25)
+                release.write_text('go\n')
+
+                pub_out, pub_err = pub.communicate(timeout=5)
+                con_out, con_err = console.communicate(timeout=5)
+                self.assertEqual(pub.returncode, 0, pub_err)
+                self.assertEqual(console.returncode, 0, con_err.decode())
+            finally:
+                if pub is not None and pub.poll() is None:
+                    pub.kill()
+                    pub.wait()
+                if pub is not None:
+                    pub.stdout.close()
+                    pub.stderr.close()
+                if console.poll() is None:
+                    console.kill()
+                    console.wait()
+                if console.stdin and not console.stdin.closed:
+                    console.stdin.close()
+                console.stdout.close()
+                console.stderr.close()
+
+            self.assertTrue((state / 'recovery-key-shown').exists())
+            self.assertFalse((state / 'recovery-key').exists())
+            self.assertFalse(handoff.exists(), 'Handoff copy must NOT survive after console retirement')
+            self.assertEqual(list(run_dir.glob('.aurora-recovery-key.*')),
+                             [p for p in run_dir.glob('.aurora-recovery-key.*') if p.name == '.aurora-recovery-key.lock'])
+
+        # 4b. --publish racing with --acknowledged must also leave zero handoff copies.
+        with tempfile.TemporaryDirectory() as temporary:
+            state, run_dir, handoff, staged, release, env = make_env(Path(temporary))
+            handoff.mkdir(mode=0o700)
+            (handoff / 'key').write_text(self.KEY)
+            (handoff / 'acknowledged').write_text('')
+
+            pub = subprocess.Popen(
+                ['/bin/bash', str(ROOT / 'libexec/aurora-recovery-key'), '--publish'],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            ack = subprocess.Popen(
+                ['/bin/bash', str(ROOT / 'libexec/aurora-recovery-key'), '--acknowledged'],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                time.sleep(0.25)
+                release.write_text('go\n')
+                _, pub_err = pub.communicate(timeout=5)
+                _, ack_err = ack.communicate(timeout=5)
+                self.assertEqual(pub.returncode, 0, pub_err)
+                self.assertEqual(ack.returncode, 0, ack_err)
+            finally:
+                for p in (pub, ack):
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+                    p.stdout.close()
+                    p.stderr.close()
+
+            self.assertTrue((state / 'recovery-key-shown').exists())
+            self.assertFalse((state / 'recovery-key').exists())
+            self.assertFalse(handoff.exists(), 'Handoff copy must NOT survive after --acknowledged retirement')
 
 
 class HeaderAndUnlockTests(unittest.TestCase):

@@ -316,20 +316,81 @@ sep_rekey
 ! cryptsetup open --test-passphrase --key-file "$scratch/temporary-key" "$ROOT_DEVICE" 2>/dev/null
 printf 'PASS an initramfs rebuild failure keeps the temporary key and resumes cleanly\n'
 
-# 4d. A seal stopped after retiring the temporary key files (before writing
-#     disk-sealed) resumes without needing the temporary key file.
-new_fixture post-retire
-sep_fixture 0
-sep_rekey
-rm -f -- "$FIXTURE/state/disk-sealed" "$FIXTURE/state/disk-rekeyed"
-sed -i 's/^phase=finished$/phase=configured/' "$FIXTURE/boot/omarchy/encrypt.state"
-[[ ! -e $FIXTURE/state/luks-key && ! -e $FIXTURE/boot/omarchy/luks-key ]]
-printf '%s' "$password" > "$FIXTURE/rekey/password"
-printf 'alice\n' > "$FIXTURE/rekey/user"
-sep_rekey
-[[ -f $FIXTURE/state/disk-sealed && -f $FIXTURE/state/disk-rekeyed ]]
-grep -qx 'phase=finished' "$FIXTURE/boot/omarchy/encrypt.state"
-printf 'PASS a seal stopped after retiring key files resumes without needing them\n'
+# 4d. A seal stopped after retiring the temporary key files (or after seal_disk
+#     returns, before recovery-key handoff is enabled) stays resumable through
+#     the normal PAM retry gate (--password-hook --gate and --password-hook)
+#     without needing the retired temporary key files or manually re-queuing.
+printf '#!/bin/bash\nIFS= read -r -d "" p; [[ $1 == alice && $p == %q ]]\n' "$password" > "$scratch/bin/unix_chkpwd"
+chmod 0755 "$scratch/bin/unix_chkpwd"
+pam_hook() {
+  env PATH="$scratch/bin:$PATH" \
+    AURORA_FIRSTBOOT_STATE="$FIXTURE/state" AURORA_BOOT_DIR="$FIXTURE/boot" \
+    AURORA_REKEY_DIR="$FIXTURE/rekey" AURORA_RUN_DIR="$FIXTURE/run" \
+    AURORA_UNIX_CHKPWD="$scratch/bin/unix_chkpwd" \
+    PAM_USER=alice PAM_TYPE=auth \
+    bash "$repo/libexec/aurora-firstboot" --password-hook "$@"
+}
+for stop_point in after-retire before-handoff; do
+  new_fixture "pam-resume-$stop_point"
+  sep_fixture 0
+  rm -f -- "$FIXTURE/rekey/password" "$FIXTURE/rekey/user"
+  printf '%s\0' "$password" | pam_hook
+  [[ -f $FIXTURE/rekey/password ]]
+  mkdir -p "$scratch/stop-$stop_point"
+  : > "$scratch/stop-$stop_point/armed"
+  if [[ $stop_point == after-retire ]]; then
+    cat > "$scratch/stop-$stop_point/sync" <<STOP
+#!/bin/bash
+/usr/bin/sync "\$@"
+if [[ \$# -eq 2 && \$1 == "$FIXTURE/state" && \$2 == "$FIXTURE/boot/omarchy" && -f "$scratch/stop-$stop_point/armed" ]]; then
+  rm -f -- "$scratch/stop-$stop_point/armed"
+  kill -9 "\$PPID"
+  exit 137
+fi
+STOP
+    chmod 0755 "$scratch/stop-$stop_point/sync"
+    if (PATH="$scratch/stop-$stop_point:$PATH" sep_rekey); then
+      echo "The stand-in did not stop the rekey at $stop_point" >&2
+      exit 1
+    fi
+  else
+    mv "$scratch/bin/systemctl" "$scratch/bin/systemctl.ok"
+    cat > "$scratch/bin/systemctl" <<STOP
+#!/bin/bash
+if [[ \$1 == enable && \$2 == aurora-recovery-key.service && -f "$scratch/stop-$stop_point/armed" ]]; then
+  rm -f -- "$scratch/stop-$stop_point/armed"
+  kill -9 "\$PPID"
+  exit 137
+fi
+printf 'systemctl %s\n' "\$*" >> "$scratch/calls"
+STOP
+    chmod 0755 "$scratch/bin/systemctl"
+    if sep_rekey; then
+      mv -f "$scratch/bin/systemctl.ok" "$scratch/bin/systemctl"
+      echo "The stand-in did not stop the rekey at $stop_point" >&2
+      exit 1
+    fi
+    mv -f "$scratch/bin/systemctl.ok" "$scratch/bin/systemctl"
+  fi
+  [[ ! -e $FIXTURE/rekey/password && ! -e $FIXTURE/state/luks-key && ! -e $FIXTURE/boot/omarchy/luks-key ]]
+  [[ -f $FIXTURE/state/recovery-key && ! -e $FIXTURE/state/disk-rekeyed ]]
+  ! grep -qx 'systemctl enable aurora-recovery-key.service aurora-recovery-key-done.path' "$scratch/calls"
+  # Autologin stays gated and the next normal PAM sign-in re-queues the password.
+  if pam_hook --gate; then
+    echo "PAM autologin gate opened before $stop_point finalization" >&2
+    exit 1
+  fi
+  printf '%s\0' "$password" | pam_hook
+  [[ -f $FIXTURE/rekey/password ]]
+  sep_rekey
+  [[ -f $FIXTURE/state/disk-sealed && -f $FIXTURE/state/disk-rekeyed && ! -e $FIXTURE/state/rekey-in-progress ]]
+  grep -qx 'phase=finished' "$FIXTURE/boot/omarchy/encrypt.state"
+  grep -qx 'systemctl enable aurora-recovery-key.service aurora-recovery-key-done.path' "$scratch/calls"
+  grep -qx 'systemctl start --no-block aurora-recovery-key-done.path aurora-recovery-key.service' "$scratch/calls"
+  ! grep -q aurora-password-hook "$FIXTURE/pam.d/sddm"
+  pam_hook --gate
+done
+printf 'PASS desktop rekey interrupted after key retirement or before handoff resumes through PAM gate\n'
 
 # 5. An enclave behind the xART guard cannot open a user's bag in the initrd:
 #    the password becomes a LUKS passphrase, as before.

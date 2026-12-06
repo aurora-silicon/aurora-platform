@@ -44,9 +44,23 @@ retire() {
   log 'the recovery key was shown and its stored copies are gone'
 }
 
+acquire_lock() {
+  handoff_parent=$(dirname -- "$handoff")
+  [[ -d $handoff_parent && ! -L $handoff_parent ]] || exit 1
+  lock=${AURORA_RECOVERY_LOCK:-$handoff_parent/.aurora-recovery-key.lock}
+  [[ ! -L $lock ]] || exit 1
+  exec 9>> "$lock"
+  flock 9
+}
+
+release_lock() {
+  exec 9>&-
+}
+
 case ${1:-} in
 --publish)
-  [[ -f $key && ! -L $key && ! -e $shown ]] || exit 0
+  acquire_lock
+  [[ -f $key && ! -L $key && ! -e $shown && ! -e $handoff/acknowledged ]] || exit 0
   [[ -f $key-user && ! -L $key-user ]] || exit 0
   user=$(<"$key-user")
   [[ -n $user ]] || exit 0
@@ -54,8 +68,6 @@ case ${1:-} in
   gid=$(id -g -- "$user")
   [[ $uid =~ ^[0-9]+$ && $gid =~ ^[0-9]+$ ]] || exit 1
   (( uid >= 1000 && uid < 60000 )) || exit 1
-  handoff_parent=$(dirname -- "$handoff")
-  [[ -d $handoff_parent && ! -L $handoff_parent ]] || exit 1
   stage=$(mktemp -d -- "$handoff_parent/.aurora-recovery-key.XXXXXX")
   trap '[[ -z ${stage:-} ]] || rm -rf -- "${stage:?}"' EXIT
   chmod 0700 -- "$stage"
@@ -64,19 +76,28 @@ case ${1:-} in
   install -T -m 0400 -o "$uid" -g "$gid" -- "$key" "$stage/key"
   label -R "$stage"
   chown -- "$uid:$gid" "$stage"
+  # Re-verify under the lock that the key was not retired before committing.
+  [[ -f $key && ! -L $key && ! -e $shown && ! -e $handoff/acknowledged ]] || exit 0
   rm -rf -- "${handoff:?}"
   mv -T -- "$stage" "$handoff"
   stage=''
   ;;
 --acknowledged)
+  acquire_lock
   [[ -f $handoff/acknowledged && ! -L $handoff/acknowledged ]] || exit 0
   retire
   ;;
 --console)
-  [[ -f $key && ! -L $key ]] || { echo 'No recovery key is waiting to be shown.' >&2; exit 1; }
-  printf '\n%s\n\n    %s\n\n%s\n%s\n\n' "$title" "$(<"$key")" "$explain" "$keep"
+  acquire_lock
+  [[ -f $key && ! -L $key && ! -e $shown ]] || { echo 'No recovery key is waiting to be shown.' >&2; exit 1; }
+  rk=$(<"$key")
+  release_lock
+  printf '\n%s\n\n    %s\n\n%s\n%s\n\n' "$title" "$rk" "$explain" "$keep"
+  unset rk
   read -r -p 'Press Enter once you have written it down. ' _
+  acquire_lock
   retire
+  release_lock
   printf '\033[2J\033[H'
   ;;
 --show)

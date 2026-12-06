@@ -16,7 +16,7 @@ state=${AURORA_FIRSTBOOT_STATE:-/var/lib/aurora/firstboot}
 boot_dir=${AURORA_BOOT_DIR:-/boot}
 esp_dir=${AURORA_ESP_DIR:-/boot/efi}
 console=${AURORA_FIRSTBOOT_TTY:-/dev/tty1}
-error_file=/run/aurora-firstboot.error
+error_file=${AURORA_RUN_DIR:-/run}/aurora-firstboot.error
 
 log() { logger -t aurora-firstboot -- "$*" 2>/dev/null || true; }
 # A warning reaches the journal at warning priority and, from the text
@@ -88,22 +88,26 @@ release_splash() {
 # A splash that was stopped can leave the virtual terminal in graphics mode,
 # where text is never drawn; KDSETMODE(KD_TEXT) makes the prompts visible.
 show_text_console() {
-  [[ $console == /dev/tty[0-9]* && -c $console ]] || return 0
+  [[ ( $console == /dev/tty[0-9]* || $console == /dev/pts/[0-9]* ) && -c $console ]] || return 0
   exec 0<>"$console" 1>&0 2>&0
   # Setup goes on when one of these steps fails: the prompts are still read
   # from the console. The journal says which step failed, which explains a
   # console whose prompts are garbled or not drawn.
   stty sane 2>/dev/null || log "stty sane failed on $console"
-  ! command -v kbd_mode >/dev/null || kbd_mode -u 2>/dev/null || log "kbd_mode -u failed on $console"
-  python3 -I - "$console" <<'PY' 2>/dev/null || log "KDSETMODE(KD_TEXT) failed on $console; the prompts may not be drawn"
+  if [[ $console == /dev/tty[0-9]* ]]; then
+    ! command -v kbd_mode >/dev/null || kbd_mode -u 2>/dev/null || log "kbd_mode -u failed on $console"
+    python3 -I - "$console" <<'PY' 2>/dev/null || log "KDSETMODE(KD_TEXT) failed on $console; the prompts may not be drawn"
 import fcntl, os, sys
 fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY)
 fcntl.ioctl(fd, 0x4B3A, 0)  # KDSETMODE, KD_TEXT
 os.close(fd)
 PY
+  fi
   # Clear whatever the splash or boot messages left on the console.
   printf '\033[H\033[2J'
-  ! command -v chvt >/dev/null || chvt "${console#/dev/tty}" 2>/dev/null || log "chvt ${console#/dev/tty} failed"
+  if [[ $console == /dev/tty[0-9]* ]]; then
+    ! command -v chvt >/dev/null || chvt "${console#/dev/tty}" 2>/dev/null || log "chvt ${console#/dev/tty} failed"
+  fi
 }
 
 # systemd status lines and kernel messages share this console with the
@@ -167,6 +171,9 @@ fail() {
 # Each mode preprovisioned | desktop | text decides who creates the owner account.
 choose_mode() {
   local target unit enabled directory
+  # Resume an in-progress text wizard before checking wheel_owner: text setup
+  # creates the wheel account before sealing and sets its password afterwards.
+  if [[ -n ${state:-} && -f $state/owner && ! -L $state/owner ]]; then echo text; return; fi
   if wheel_owner >/dev/null; then echo preprovisioned; return; fi
   text_requested && { echo text; return; }
   target=$(systemctl show --property=Id --value default.target 2>/dev/null || true)
@@ -360,9 +367,12 @@ protect_disk() {
   mv "$journal.new" "$journal"
   label "$journal"
   sync "$boot_dir/omarchy"
-  printf 'rekeyed\n' > "$state/disk-rekeyed"
-  label "$state/disk-rekeyed"
-  sync "$state/disk-rekeyed"
+  phase=finished
+  if (( ! ${defer_rekeyed_marker:-0} )); then
+    printf 'rekeyed\n' > "$state/disk-rekeyed"
+    label "$state/disk-rekeyed"
+    sync "$state/disk-rekeyed"
+  fi
 }
 
 # ---- Secure Enclave disk password (FileVault model) ----
@@ -625,22 +635,26 @@ seal_disk() {
       fail 'Removing the temporary encryption key failed'
     [[ -z $(key_file_slot "$keycopy") ]] || fail 'The temporary encryption key is still usable'
   done
-  retire_key_files
   printf 'sealed\n' > "$sealed_marker.new" || fail 'Writing sealed marker failed'
   sync "$sealed_marker.new" || fail 'Syncing sealed marker failed'
   mv -f "$sealed_marker.new" "$sealed_marker" || fail 'Installing sealed marker failed'
   label "$sealed_marker"
+  sync "$state" || fail 'Syncing firstboot state directory failed'
   printf 'format=1\nphase=finished\npartition=%s\nluks_uuid=%s\n' "$partition" "$uuid" > "$journal.new" ||
     fail 'Writing root preparation journal failed'
   sync "$journal.new" || fail 'Syncing root preparation journal failed'
   mv -f "$journal.new" "$journal" || fail 'Installing root preparation journal failed'
   label "$journal"
   sync "$boot_dir/omarchy" || fail 'Syncing boot directory failed'
-  printf 'rekeyed\n' > "$state/disk-rekeyed.new" || fail 'Writing rekeyed marker failed'
-  sync "$state/disk-rekeyed.new" || fail 'Syncing rekeyed marker failed'
-  mv -f "$state/disk-rekeyed.new" "$state/disk-rekeyed" || fail 'Installing rekeyed marker failed'
-  label "$state/disk-rekeyed"
-  sync "$state" || fail 'Syncing firstboot state directory failed'
+  phase=finished
+  retire_key_files
+  if (( ! ${defer_rekeyed_marker:-0} )); then
+    printf 'rekeyed\n' > "$state/disk-rekeyed.new" || fail 'Writing rekeyed marker failed'
+    sync "$state/disk-rekeyed.new" || fail 'Syncing rekeyed marker failed'
+    mv -f "$state/disk-rekeyed.new" "$state/disk-rekeyed" || fail 'Installing rekeyed marker failed'
+    label "$state/disk-rekeyed"
+    sync "$state" || fail 'Syncing firstboot state directory failed'
+  fi
   seal_result=sealed
 }
 
@@ -951,9 +965,13 @@ is_owner() {
   getent passwd "$1" | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ { found = 1 } END { exit !found }'
 }
 
-# While the disk still opens with its temporary key, the owner signs in with
-# a password: the gate fails the owner's automatic login.
-rekey_pending() { ! disk_rekeyed && [[ -f $state/desktop && ! -f $state/pending && -f $state/luks-key ]]; }
+# While the disk still opens with its temporary key, or a desktop rekey was
+# interrupted before finalizing markers and enabling recovery-key handoff, the
+# owner signs in with a password: the gate fails the owner's automatic login.
+rekey_pending() {
+  ! disk_rekeyed && [[ -f $state/desktop && ! -f $state/pending ]] &&
+    [[ -f $state/luks-key || -f $state/rekey-in-progress || ( -f $state/recovery-key && ! -e $state/recovery-key-shown ) ]]
+}
 
 # Called by pam_exec. With --gate it only decides an automatic login.
 # Otherwise it reads the password from stdin, checks it and hands it to
@@ -1015,17 +1033,36 @@ retire_declared_hooks() {
   fi
 }
 
+# The owner sees the recovery key once, in their session: the handoff starts
+# the session's display (aurora-recovery-key-show.path), and the owner's
+# confirmation the cleanup. Until the owner has confirmed, every start hands
+# it over again; both units stop by themselves once it was shown.
+enable_recovery_key_handoff() {
+  local user=${1:-}
+  [[ -f $recovery_key && ! -L $recovery_key && ! -e $recovery_shown ]] || return 0
+  [[ -z $user || -f $recovery_key-user ]] || write_recovery_owner "$user"
+  [[ -e ${nixos_marker:-/etc/NIXOS} ]] || systemctl enable aurora-recovery-key.service aurora-recovery-key-done.path 2>/dev/null || true
+  systemctl start --no-block aurora-recovery-key-done.path aurora-recovery-key.service 2>/dev/null || true
+}
+
 # aurora-disk-rekey.service: enroll the owner's password, retire the
-# temporary key, then remove the PAM hooks.
+# temporary key, enable recovery-key handoff, then remove the PAM hooks and
+# mark the rekey complete.
 rekey_from_owner_password() {
-  local password=''
+  local password='' user='' defer_rekeyed_marker=1
   trap 'cleanup_seal_secret' EXIT
-  exec 9> /run/aurora-disk-rekey.lock
+  exec 9> "${run_dir:-/run}/aurora-disk-rekey.lock"
   flock 9
   [[ -f $rekey_dir/password && ! -L $rekey_dir/password ]] || return 0
+  if ! disk_rekeyed; then
+    printf 'rekeying\n' > "$state/rekey-in-progress.new"
+    sync "$state/rekey-in-progress.new"
+    mv -f "$state/rekey-in-progress.new" "$state/rekey-in-progress"
+    label "$state/rekey-in-progress"
+    sync "$state"
+  fi
   password=$(<"$rekey_dir/password")
   rm -f -- "$rekey_dir/password"
-  local user=''
   if [[ -f $rekey_dir/user && ! -L $rekey_dir/user ]]; then
     user=$(<"$rekey_dir/user")
     rm -f -- "$rekey_dir/user"
@@ -1037,23 +1074,24 @@ rekey_from_owner_password() {
     protect_disk_for "$user" "$password"
     log 'the owner password now unlocks the disk; the temporary key is gone'
   fi
-  # The owner sees the recovery key once, in their session: the handoff
-  # starts the session's display (aurora-recovery-key-show.path), and the
-  # owner's confirmation the cleanup. Until the owner has confirmed, every
-  # start hands it over again; both units stop by themselves once it was shown.
-  if [[ -f $recovery_key ]]; then
-    [[ -z $user || -f $recovery_key-user ]] || write_recovery_owner "$user"
-    [[ -e /etc/NIXOS ]] || systemctl enable aurora-recovery-key.service aurora-recovery-key-done.path 2>/dev/null || true
-    systemctl start --no-block aurora-recovery-key-done.path aurora-recovery-key.service 2>/dev/null || true
-  fi
+  enable_recovery_key_handoff "$user"
   unset password
   disarm_password_hooks
   retire_declared_hooks
+  if [[ $phase != declined ]] && ! disk_needs_password && ! disk_rekeyed; then
+    printf 'rekeyed\n' > "$state/disk-rekeyed.new" || fail 'Writing rekeyed marker failed'
+    sync "$state/disk-rekeyed.new" || fail 'Syncing rekeyed marker failed'
+    mv -f "$state/disk-rekeyed.new" "$state/disk-rekeyed" || fail 'Installing rekeyed marker failed'
+    label "$state/disk-rekeyed"
+    sync "$state" || fail 'Syncing firstboot state directory failed'
+  fi
+  rm -f -- "$state/rekey-in-progress"
+  sync "$state"
   # Rebuilding an initrd takes a while; it runs on its own, and again
   # whenever vconsole.conf changes (aurora-initrd-keymap.path).
   # NixOS rebuilds its initrd with the system. Elsewhere a unit that cannot
   # be queued leaves the unlock prompt on the old keymap: say so.
-  [[ -e /etc/NIXOS ]] || systemctl start --no-block aurora-initrd-keymap.service ||
+  [[ -e ${nixos_marker:-/etc/NIXOS} ]] || systemctl start --no-block aurora-initrd-keymap.service ||
     warn 'could not queue aurora-initrd-keymap.service; run "aurora-firstboot --sync-initrd-keymap" so the disk password prompt uses this keymap'
 }
 
@@ -1358,12 +1396,12 @@ setup_preprovisioned() {
   printf '%s\n' "$owner" > "$state/complete"
   label "$state/complete"
   sync "$state/complete"
-  if [[ $follow != account && -f ${recovery_key:-$state/recovery-key} ]]; then
+  if [[ $follow != account && -f ${recovery_key:-$state/recovery-key} && ! -L ${recovery_key:-$state/recovery-key} && ! -e ${recovery_shown:-$state/recovery-key-shown} ]]; then
     [[ -f ${recovery_key:-$state/recovery-key}-user ]] || write_recovery_owner "$owner"
     if [[ -t 0 ]]; then
       "$(dirname -- "${BASH_SOURCE[0]}")/aurora-recovery-key" --console
     fi
-    if [[ -f ${recovery_key:-$state/recovery-key} ]]; then
+    if [[ -f ${recovery_key:-$state/recovery-key} && ! -e ${recovery_shown:-$state/recovery-key-shown} ]]; then
       [[ -e ${nixos_marker:-/etc/NIXOS} ]] ||
         systemctl enable aurora-recovery-key.service aurora-recovery-key-done.path 2>/dev/null || true
       systemctl start --no-block aurora-recovery-key-done.path aurora-recovery-key.service 2>/dev/null || true
@@ -1397,8 +1435,10 @@ mode=$(choose_mode)
 # nothing is asked on the splash.
 [[ $mode != desktop ]] || ! password_hooks_available || mode=account
 if [[ $mode == preprovisioned ]]; then
-  # Peek at whether the disk still needs a password without failing before the
-  # retry loop; when it does, prefer PAM hooks on a graphical desktop.
+  # Peek at whether the disk still needs a password (or still has an unshown
+  # recovery key from an interrupted console setup) without failing before the
+  # retry loop; when a password is needed, prefer PAM hooks on a graphical
+  # desktop.
   pre_phase=$(setting "$journal" phase 2>/dev/null || true)
   if [[ -n $pre_phase && $pre_phase != declined ]] &&
      [[ $pre_phase != finished || -e $state/luks-key || -e $boot_key ]]; then
@@ -1410,6 +1450,8 @@ if [[ $mode == preprovisioned ]]; then
     else
       mode=preprovisioned-disk
     fi
+  elif [[ -f $recovery_key && ! -L $recovery_key && ! -e $recovery_shown ]]; then
+    mode=preprovisioned-disk
   fi
 fi
 log "first-boot mode: $mode"
