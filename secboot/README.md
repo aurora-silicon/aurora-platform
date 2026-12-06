@@ -7,8 +7,10 @@ boot chain is verified. It is shared by Fedora, ALARM and NixOS. Python 3 standa
 The default boot path does not change: U-Boot starts `EFI/BOOT/BOOTAA64.EFI`, which is shim (Fedora) or GRUB, and GRUB
 starts the kernel. On the secure path `EFI/BOOT/BOOTAA64.EFI` is a signed UKI instead: kernel, initramfs and command line in
 one PE file, signed with the db key that U-Boot's Secure Boot variables trust. GRUB's configuration, the initramfs and the
-command line are then covered by the signature too. The command line inside the UKI always carries `lockdown=integrity` (or
-`lockdown=confidentiality`).
+command line are then covered by the signature too. The command line inside the UKI always ends in `lockdown=integrity` (or
+`lockdown=confidentiality`) followed by `module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0`:
+only signed modules load, kexec stays off for the whole boot, and every DMA goes through the IOMMU. Boot integrity checks
+such as Easy Anti-Cheat Linux v2 ask for each of these explicitly.
 
 Nothing refuses to boot because of this tool. It builds and signs UKIs and reports verdicts; enforcement comes from Stage 1
 and from U-Boot: under an enforcing Stage 1, U-Boot boots only `EFI/BOOT/BOOTAA64.EFI` and only when UEFI Secure Boot
@@ -130,7 +132,8 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
 
 Command line tokens the secure path removes (names compare with `-` and `_` alike):
 `systemd.debug_shell*`, `rd.systemd.debug_shell*`, `init=`, `rdinit=`, `rd.break*`, `rd.shell*`, `systemd.unit=`,
-`rd.systemd.unit=`, `lockdown=`, `module.sig_enforce=`, `efi=`, `panic=`, `systemd.watchdog_sec=`, and the bare words
+`rd.systemd.unit=`, `lockdown=`, `module.sig_enforce=`, `sysctl.kernel.kexec_load_disabled=`, `iommu.passthrough=`, `efi=`,
+`panic=`, `systemd.watchdog_sec=`, and the bare words
 `single`, `emergency`, `rescue`, `s`, `S`, `1`, `-s` and `-b`. `--lab` keeps `panic=` and `systemd.watchdog_sec=` for test
 machines; a UKI built with it must not ship.
 

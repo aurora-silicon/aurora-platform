@@ -150,6 +150,21 @@ class UnitTests(unittest.TestCase):
         self.assertIn('ConditionPathExists=!/var/lib/aurora/firstboot/pending', dropin)
         self.assertIn('After=aurora-firstboot.service', dropin)
 
+    def test_console_logins_including_kmscon_wait_for_firstboot(self):
+        service = (ROOT / 'systemd/aurora-firstboot.service').read_text()
+        before = next(line for line in service.splitlines() if line.startswith('Before='))
+        for unit in ('display-manager.service', 'getty@tty1.service',
+                     'kmsconvt@tty1.service', 'kmscon.service', 'console-getty.service'):
+            self.assertIn(unit, before)
+        dropin = (ROOT / 'systemd/aurora-getty.conf').read_text()
+        self.assertIn('ConditionPathExists=!/var/lib/aurora/firstboot/pending', dropin)
+        self.assertIn('After=aurora-firstboot.service', dropin)
+        makefile = (ROOT / 'Makefile').read_text()
+        for target_dir in ('getty@.service.d', 'kmsconvt@.service.d',
+                           'kmscon.service.d', 'console-getty.service.d',
+                           'serial-getty@.service.d'):
+            self.assertIn(f'{target_dir}/aurora-firstboot.conf', makefile)
+
     def test_setup_releases_the_splash_with_a_bound(self):
         service = (ROOT / 'systemd/aurora-firstboot.service').read_text()
         # The stock quit waits for setup, never the other way round, so the
