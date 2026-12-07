@@ -17,6 +17,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / 'secboot/aurora-secboot'
+SECURE = ' module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0'
 loader = importlib.machinery.SourceFileLoader('aurora_secboot', str(CLI))
 spec = importlib.util.spec_from_loader('aurora_secboot', loader)
 sb = importlib.util.module_from_spec(spec)
@@ -167,7 +168,7 @@ class CmdlineTests(TempCase):
         fx = self.fixture()
         r = fx.run('cmdline')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout, 'root=UUID=x ro rhgb quiet lockdown=integrity\n')
+        self.assertEqual(r.stdout, 'root=UUID=x ro rhgb quiet aurora.vendorfw=none lockdown=integrity' + SECURE + '\n')
         self.assertIn("removed 'systemd.debug_shell=1'", r.stderr)
         self.assertIn("removed 'panic=10'", r.stderr)
 
@@ -177,7 +178,8 @@ class CmdlineTests(TempCase):
             'root=UUID=x ro systemd.debug_shell=1 panic=10 systemd.watchdog_sec=60 init=/bin/sh\n')
         r = fx.run('cmdline', '--lab')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout, 'root=UUID=x ro panic=10 systemd.watchdog_sec=60 lockdown=integrity\n')
+        self.assertEqual(r.stdout, 'root=UUID=x ro panic=10 systemd.watchdog_sec=60 aurora.vendorfw=none '
+                                    'lockdown=integrity' + SECURE + '\n')
         self.assertIn('never ship', r.stderr)
 
     def test_refusal_table(self):
@@ -186,8 +188,10 @@ class CmdlineTests(TempCase):
                    'rd.shell', 'rd.shell=1', 'single', 'emergency', 'rescue', 's', 'S', '1', '-s', '-b',
                    'systemd.unit=rescue.target', 'rd.systemd.unit=emergency.target', 'lockdown=none',
                    'module.sig_enforce=0', 'module.sig-enforce=0', 'efi=novamap', 'panic=10',
-                   'systemd.watchdog_sec=60', 'systemd.watchdog-sec=60']
-        kept = ['root=UUID=x', 'ro', 'rhgb', 'quiet', 'rootflags=subvol=root', 'rd.luks.uuid=y',
+                   'systemd.watchdog_sec=60', 'systemd.watchdog-sec=60',
+                   'sysctl.kernel.kexec_load_disabled=0', 'sysctl.kernel/kexec_load_disabled=0',
+                   'sysctl.kernel.kexec-load-disabled=0', 'iommu.passthrough=1']
+        kept = ['root=UUID=x', 'sysctl.kernel.panic_on_oops=1', 'iommu.strict=1', 'ro', 'rhgb', 'quiet', 'rootflags=subvol=root', 'rd.luks.uuid=y',
                 'systemd.show_status=auto', 'initrd_extra=1', 'singleuser=0', 'apple_dcp.show_notch=1',
                 'foo="a b"', 'panicky=1']
         for token in refused:
@@ -196,8 +200,43 @@ class CmdlineTests(TempCase):
             self.assertIsNone(sb.refused(token, False), token)
         for token in ('panic=10', 'systemd.watchdog_sec=60'):
             self.assertIsNone(sb.refused(token, True), token)
-        for token in ('systemd.debug_shell=1', 'init=/bin/sh', 'lockdown=none', 'efi=novamap'):
+        for token in ('systemd.debug_shell=1', 'init=/bin/sh', 'lockdown=none', 'efi=novamap',
+                      'sysctl.kernel.kexec_load_disabled=0', 'iommu.passthrough=1'):
             self.assertIsNotNone(sb.refused(token, True), token)
+
+    def test_verity_cannot_be_switched_off_or_weakened(self):
+        for token in ('systemd.verity=0', 'systemd.verity=no', 'rd.systemd.verity=false', 'systemd.verity=off', 'systemd.verity=f', 'systemd.verity=F',
+                      'systemd.verity_usr_options=ignore-corruption',
+                      'systemd.verity-root-options=panic-on-corruption,ignore-zero-blocks',
+                      'rd.systemd.verity_usr_options=ignore_corruption'):
+            self.assertIsNotNone(sb.refused(token, False), token)
+            self.assertIsNotNone(sb.refused(token, True), token)
+        for token in ('usrhash=' + 'a' * 64, 'roothash=' + 'b' * 64, 'systemd.verity=1', 'systemd.verity',
+                      'systemd.verity_usr_options=restart-on-corruption',
+                      'systemd.verity_usr_data=PARTUUID=x'):
+            self.assertIsNone(sb.refused(token, False), token)
+
+    def test_secure_tokens_follow_lockdown_and_replace_user_values(self):
+        cfg = {'LOCKDOWN': 'integrity'}
+
+        class Sys:
+            def read(self, path):
+                return ('root=UUID=x iommu.passthrough=1 sysctl.kernel.kexec_load_disabled=0 ro\n'
+                        if path == '/etc/kernel/cmdline' else None)
+        line, warnings = sb.secure_cmdline(Sys(), cfg)
+        self.assertEqual(line, 'root=UUID=x ro lockdown=integrity' + SECURE)
+        self.assertEqual(len(warnings), 2, warnings)
+
+    def test_secure_cmdline_refuses_init_boundary_and_unclosed_quote(self):
+        fx = self.fixture()
+        for text in ('root=UUID=x -- argument', 'root=UUID=x "--" argument',
+                     'root=UUID=x foo="unterminated'):
+            with self.subTest(text=text):
+                (fx.root / 'etc/kernel/cmdline').write_text(text)
+                result = fx.run('cmdline')
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('secure-path command line', result.stderr)
 
     def test_quoted_values_stay_one_token(self):
         self.assertEqual(sb.split_cmdline('a foo="x y" b\n'), ['a', 'foo="x y"', 'b'])
@@ -208,7 +247,7 @@ class CmdlineTests(TempCase):
         (fx.root / 'proc/cmdline').write_text(
             'BOOT_IMAGE=(hd0,gpt2)/vmlinuz-7 root=UUID=x ro initrd=\\initrd lockdown=none\n')
         r = fx.run('cmdline')
-        self.assertEqual(r.stdout, 'root=UUID=x ro lockdown=confidentiality\n')
+        self.assertEqual(r.stdout, 'root=UUID=x ro aurora.vendorfw=none lockdown=confidentiality' + SECURE + '\n')
         self.assertEqual(r.stderr.count('removed'), 1)
 
     def test_bad_config_value_is_refused(self):
@@ -345,7 +384,7 @@ class UkiTests(TempCase):
         self.assertEqual(opt('--uname'), KVER)
         self.assertEqual(opt('--stub'), str(fx.root / 'usr/lib/systemd/boot/efi/linuxaa64.efi.stub'))
         self.assertEqual(opt('--os-release'), '@' + str(fx.root / 'etc/os-release'))
-        self.assertEqual(opt('--cmdline'), 'root=UUID=x ro rhgb quiet lockdown=integrity')
+        self.assertEqual(opt('--cmdline'), 'root=UUID=x ro rhgb quiet aurora.vendorfw=none lockdown=integrity' + SECURE)
         self.assertNotIn('--devicetree', args)
         sign = fx.calls('sbsign')[0]
         self.assertEqual(sign[sign.index('--key') + 1], str(fx.keys / 'db.key'))
@@ -376,7 +415,8 @@ class UkiTests(TempCase):
                    '--no-sign')
         self.assertEqual(r.returncode, 0, r.stderr)
         args = fx.calls('ukify')[0]
-        self.assertEqual(args[args.index('--cmdline') + 1], 'root=/dev/x panic=5 lockdown=integrity')
+        self.assertEqual(args[args.index('--cmdline') + 1],
+                         'root=/dev/x panic=5 aurora.vendorfw=none lockdown=integrity' + SECURE)
         self.assertEqual([args[i + 1] for i, a in enumerate(args) if a == '--initrd'],
                          [str(fx.root / 'tmp/a.img'), str(fx.root / 'tmp/b.img')])
         self.assertEqual(args[args.index('--linux') + 1], str(fx.root / f'usr/lib/modules/{OLD}/vmlinuz'))
@@ -439,6 +479,315 @@ class UkiTests(TempCase):
         self.assertEqual(sb.newest(['6.9.1', '6.10.0', '6.10.0~rc7']), '6.10.0')
         self.assertEqual(sb.newest([OLD, KVER]), KVER)
         self.assertEqual(sb.vercmp('7.2.10~rc1', '7.2.10'), -1)
+
+
+class VendorFirmwareTests(TempCase):
+    """aurora.vendorfw= binds the ESP's vendor firmware archive to the UKI."""
+
+    def cmdline_of(self, fx):
+        args = fx.calls('ukify')[-1]
+        return args[args.index('--cmdline') + 1].split()
+
+    def archive(self, fx, data):
+        (fx.esp / 'vendorfw').mkdir(parents=True, exist_ok=True)
+        (fx.esp / 'vendorfw/firmware.cpio').write_bytes(data)
+        return 'sha256:' + hashlib.sha256(data).hexdigest()
+
+    def test_no_archive_trusts_none(self):
+        fx = self.fixture()
+        fx.run('keys', 'create')
+        r = fx.run('uki', 'build', KVER)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('aurora.vendorfw=none', self.cmdline_of(fx))
+        self.assertEqual((fx.keys / 'vendorfw.sha256').read_text(), 'none\n', 'none is pinned too')
+        self.archive(fx, b'')
+        r = fx.run('uki', 'build', KVER)
+        self.assertIn('aurora.vendorfw=none', self.cmdline_of(fx), 'an empty archive is no archive')
+        self.assertNotIn('not the one pinned', r.stderr)
+
+    def test_an_archive_that_appears_after_none_is_refused(self):
+        # A routine rebuild must not bless an archive someone put on the ESP later.
+        fx = self.fixture()
+        fx.run('keys', 'create')
+        fx.run('uki', 'build', KVER)
+        self.archive(fx, b'planted archive')
+        r = fx.run('uki', 'build', KVER)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('aurora.vendorfw=none', self.cmdline_of(fx))
+        self.assertIn('not the one pinned', r.stderr)
+        self.assertEqual((fx.keys / 'vendorfw.sha256').read_text(), 'none\n')
+        (fx.keys / 'vendorfw.sha256').unlink()
+        fx.run('uki', 'build', KVER)
+        self.assertIn('aurora.vendorfw=' + 'sha256:' + hashlib.sha256(b'planted archive').hexdigest(),
+                      self.cmdline_of(fx), 'until the owner removes the pin')
+
+    def test_first_build_pins_the_archive(self):
+        fx = self.fixture()
+        fx.run('keys', 'create')
+        one = self.archive(fx, b'archive one')
+        r = fx.run('cmdline')
+        self.assertIn(f'aurora.vendorfw={one} lockdown=integrity', r.stdout)
+        self.assertFalse((fx.keys / 'vendorfw.sha256').exists(), 'printing the command line pins nothing')
+        r = fx.run('uki', 'build', KVER)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.cmdline_of(fx).count(f'aurora.vendorfw={one}'), 1)
+        pin = fx.keys / 'vendorfw.sha256'
+        self.assertEqual(pin.read_text(), one + '\n')
+        self.assertEqual(stat.S_IMODE(pin.stat().st_mode), 0o600)
+
+    def test_a_changed_archive_keeps_the_pin_until_it_is_removed(self):
+        fx = self.fixture()
+        fx.run('keys', 'create')
+        one = self.archive(fx, b'archive one')
+        fx.run('uki', 'build', KVER)
+        two = self.archive(fx, b'archive two')
+        r = fx.run('uki', 'build', KVER)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f'aurora.vendorfw={one}', self.cmdline_of(fx))
+        self.assertIn('not the one pinned', r.stderr)
+        (fx.keys / 'vendorfw.sha256').unlink()
+        fx.run('uki', 'build', KVER)
+        self.assertIn(f'aurora.vendorfw={two}', self.cmdline_of(fx))
+        self.assertEqual((fx.keys / 'vendorfw.sha256').read_text(), two + '\n')
+
+    def assert_refused_untouched(self, r, fx, needle, pin=None):
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn(needle, r.stderr)
+        self.assertNotIn('Traceback', r.stderr)
+        self.assertFalse(fx.uki().exists(), 'no UKI may be published')
+        if pin is not None:
+            self.assertEqual((fx.keys / 'vendorfw.sha256').read_bytes(), pin, 'the pin is never replaced')
+
+    def test_a_bad_pin_is_refused_and_kept(self):
+        # A pin that is not none or sha256:<64 hex> (garbage, non-UTF-8, oversized) stops the build.
+        for raw in (b'sha256:XYZ\n', b'\xff\xfe\x00none\n', b'none' + b' ' * 5000, b''):
+            with self.subTest(raw=raw[:16]):
+                fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+                fx.run('keys', 'create')
+                self.archive(fx, b'archive one')
+                (fx.keys / 'vendorfw.sha256').write_bytes(raw)
+                r = fx.run('uki', 'build', KVER)
+                self.assert_refused_untouched(r, fx, 'holds no vendor firmware digest', raw)
+                r = fx.run('cmdline')
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn('holds no vendor firmware digest', r.stderr)
+
+    def test_an_unreadable_pin_is_refused_never_replaced(self):
+        cases = {
+            'a directory': lambda pin: pin.mkdir(),
+            'a symlink': lambda pin: ((pin.parent / 'elsewhere').write_text('none\n'),
+                                      pin.symlink_to('elsewhere')),
+            'a dangling symlink': lambda pin: pin.symlink_to('missing'),
+        }
+        if os.geteuid() != 0:
+            cases['unreadable'] = lambda pin: (pin.write_text('none\n'), pin.chmod(0))
+        for what, make in cases.items():
+            with self.subTest(what=what):
+                fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+                fx.run('keys', 'create')
+                self.archive(fx, b'archive one')
+                pin = fx.keys / 'vendorfw.sha256'
+                make(pin)
+                r = fx.run('uki', 'build', KVER)
+                self.assert_refused_untouched(r, fx, 'vendor firmware pin')
+                self.assertTrue(os.path.lexists(pin))
+                self.assertEqual(pin.is_symlink(), 'symlink' in what, 'the pin was not replaced')
+                self.assertEqual(pin.is_dir(), what == 'a directory')
+                if what == 'unreadable':
+                    pin.chmod(0o600)
+                    self.assertEqual(pin.read_text(), 'none\n')
+
+    def test_an_unreadable_esp_archive_is_refused_not_absent(self):
+        # Only a missing archive means none; anything else must not pin none or hide a mismatch.
+        def symlink(fx):
+            (fx.esp / 'elsewhere').write_bytes(b'archive one')
+            (fx.esp / 'vendorfw').mkdir(parents=True)
+            (fx.esp / 'vendorfw/firmware.cpio').symlink_to('../elsewhere')
+        cases = {
+            'a directory': lambda fx: (fx.esp / 'vendorfw/firmware.cpio').mkdir(parents=True),
+            'a symlink': symlink,
+            'under a file': lambda fx: (fx.esp / 'vendorfw').write_bytes(b'not a directory'),
+        }
+        if os.geteuid() != 0:
+            cases['unreadable'] = lambda fx: (self.archive(fx, b'archive one'),
+                                              (fx.esp / 'vendorfw/firmware.cpio').chmod(0))
+        for what, make in cases.items():
+            for pinned in (None, b'none\n'):
+                with self.subTest(what=what, pinned=pinned):
+                    fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+                    fx.run('keys', 'create')
+                    if pinned is not None:
+                        (fx.keys / 'vendorfw.sha256').write_bytes(pinned)
+                    make(fx)
+                    r = fx.run('uki', 'build', KVER)
+                    self.assert_refused_untouched(r, fx, 'vendor firmware archive', pinned)
+                    if pinned is None:
+                        self.assertFalse((fx.keys / 'vendorfw.sha256').exists(), 'nothing is pinned')
+                    if what == 'unreadable':
+                        (fx.esp / 'vendorfw/firmware.cpio').chmod(0o600)
+
+    def test_a_failed_first_build_pins_nothing(self):
+        fx = self.fixture()
+        fx.run('keys', 'create')
+        one = self.archive(fx, b'archive one')
+        pin = fx.keys / 'vendorfw.sha256'
+        (fx.root / 'tmp').mkdir()
+        (fx.root / 'tmp/cmd').write_text('root=fstab foo="bar\n')
+        r = fx.run('uki', 'build', KVER, '--cmdline-file', '/tmp/cmd')
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn('unclosed quote', r.stderr)
+        self.assertFalse(pin.exists(), 'a refused command line pins nothing')
+        (fx.bin / 'ukify').unlink()
+        r = fx.run('uki', 'build', KVER, env={**fx.env, 'PATH': str(fx.bin)})  # no host ukify either
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn('ukify is not installed', r.stderr)
+        self.assertFalse(pin.exists(), 'a missing ukify pins nothing')
+        (fx.bin / 'sbsign').write_text(f'#!{sys.executable}\nimport sys\nsys.exit(3)\n')
+        (fx.bin / 'ukify').write_text(f'#!{sys.executable}\n' + FAKE_TOOLS['ukify'])
+        (fx.bin / 'ukify').chmod(0o755)
+        r = fx.run('uki', 'build', KVER)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertFalse(pin.exists(), 'a failed signature pins nothing')
+        (fx.bin / 'sbsign').write_text(f'#!{sys.executable}\n' + FAKE_TOOLS['sbsign'])
+        out = fx.root / 'tmp/out.efi'
+        out.mkdir()
+        r = fx.run('uki', 'build', KVER, '--output', str(out))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertFalse(pin.exists(), 'a UKI that could not be published pins nothing')
+        self.archive(fx, b'archive two')
+        r = fx.run('uki', 'build', KVER)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        two = 'sha256:' + hashlib.sha256(b'archive two').hexdigest()
+        self.assertNotEqual(one, two)
+        self.assertEqual(pin.read_text(), two + '\n', 'the first build that succeeds pins')
+        self.assertIn(f'aurora.vendorfw={two}', self.cmdline_of(fx))
+
+    def racing_ukify(self, fx, value):
+        """A ukify during which another build commits (or replaces, or removes) the pin."""
+        pin = fx.keys / 'vendorfw.sha256'
+        act = (f'open({str(pin)!r}, "w").write({value!r})' if value is not None
+               else f'os.unlink({str(pin)!r})')
+        (fx.bin / 'ukify').write_text(f'#!{sys.executable}\n' + FAKE_TOOLS['ukify'] + act + '\n')
+        (fx.bin / 'ukify').chmod(0o755)
+
+    def test_a_concurrent_first_pin_wins_and_the_loser_publishes_nothing(self):
+        fx = self.fixture()
+        fx.run('keys', 'create')
+        one = self.archive(fx, b'archive one')
+        other = 'sha256:' + '1' * 64
+        self.racing_ukify(fx, other + '\n')
+        r = fx.run('uki', 'build', KVER)
+        self.assert_refused_untouched(r, fx, f'now pins {other}', (other + '\n').encode())
+        self.assertNotIn(one, (fx.keys / 'vendorfw.sha256').read_text())
+        # The winner wrote the same binding: this build's UKI is good and goes in.
+        (fx.keys / 'vendorfw.sha256').unlink()
+        self.racing_ukify(fx, one + '\n')
+        r = fx.run('uki', 'build', KVER)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(fx.uki().exists())
+        self.assertEqual((fx.keys / 'vendorfw.sha256').read_text(), one + '\n')
+
+    def test_a_pin_changed_or_removed_during_a_build_stops_it(self):
+        fx = self.fixture()
+        fx.run('keys', 'create')
+        one = self.archive(fx, b'archive one')
+        fx.run('uki', 'build', KVER)
+        fx.uki().unlink()
+        self.racing_ukify(fx, 'none\n')
+        r = fx.run('uki', 'build', KVER)
+        self.assert_refused_untouched(r, fx, 'now pins none', b'none\n')
+        (fx.keys / 'vendorfw.sha256').write_text(one + '\n')
+        self.racing_ukify(fx, None)
+        r = fx.run('uki', 'build', KVER)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn('was removed while this UKI was built', r.stderr)
+        self.assertFalse(fx.uki().exists())
+        self.assertFalse((fx.keys / 'vendorfw.sha256').exists(), 'a removed pin is not put back')
+
+    def test_the_first_pin_is_created_exclusively(self):
+        # The commit must never replace a pin that appeared after the lock check (O_EXCL / link).
+        fx = self.fixture()
+        fx.run('keys', 'create')
+        sysobj = sb.System(str(fx.root))
+        cfg = sysobj.config()
+        pin = fx.keys / 'vendorfw.sha256'
+        published = []
+        real = sb.vendorfw_read_pin
+
+        def late_winner(path):
+            value = real(path)
+            if value is None and not pin.exists():
+                pin.write_text('none\n')
+            return value
+        sb.vendorfw_read_pin = late_winner
+        try:
+            with self.assertRaises(sb.Refusal) as e:
+                sb.vendorfw_commit_and_publish(sysobj, cfg, 'sha256:' + '2' * 64, True,
+                                               lambda: published.append(1))
+        finally:
+            sb.vendorfw_read_pin = real
+        self.assertIn('pinned by another build', str(e.exception))
+        self.assertEqual(published, [])
+        self.assertEqual(pin.read_text(), 'none\n')
+        self.assertEqual([n for n in os.listdir(fx.keys) if n.startswith('.vendorfw.sha256.')], [])
+
+    def test_no_command_line_binding_overrides_the_pin(self):
+        # After a GRUB boot /proc/cmdline comes from the ESP; nothing there may name the archive.
+        fx = self.fixture()
+        fx.run('keys', 'create')
+        one = self.archive(fx, b'archive one')
+        fx.run('uki', 'build', KVER)
+        planted = 'sha256:' + '0' * 64
+        (fx.root / 'tmp').mkdir()
+        (fx.root / 'tmp/cmd').write_text(f'root=fstab aurora.vendorfw={planted}\n')
+        sources = {
+            '/etc/kernel/cmdline': lambda: (fx.root / 'etc/kernel/cmdline').write_text(
+                f'root=UUID=x aurora.vendorfw={planted} aurora.vendorfw=\n'),
+            '/proc/cmdline': lambda: ((fx.root / 'etc/kernel/cmdline').unlink(),
+                                      (fx.root / 'proc/cmdline').write_text(
+                                          f'BOOT_IMAGE=/vmlinuz root=UUID=x aurora.vendorfw={planted}\n')),
+            '--cmdline-file': lambda: None,
+        }
+        for origin, prepare in sources.items():
+            with self.subTest(origin=origin):
+                prepare()
+                extra = ('--cmdline-file', '/tmp/cmd') if origin == '--cmdline-file' else ()
+                r = fx.run('uki', 'build', KVER, *extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                tokens = self.cmdline_of(fx)
+                self.assertEqual([t for t in tokens if t.startswith('aurora.vendorfw=')], [f'aurora.vendorfw={one}'])
+                self.assertIn(f"removed 'aurora.vendorfw={planted}'", r.stderr)
+                self.assertEqual((fx.keys / 'vendorfw.sha256').read_text(), one + '\n')
+
+    def test_an_image_builders_binding_that_names_the_pin_is_kept_once(self):
+        # NixOS binds the archive in its module from the same pin.
+        fx = self.fixture()
+        fx.run('keys', 'create')
+        one = self.archive(fx, b'archive one')
+        fx.run('uki', 'build', KVER)
+        (fx.root / 'tmp').mkdir()
+        (fx.root / 'tmp/cmd').write_text(f'root=fstab aurora.vendorfw={one}\n')
+        r = fx.run('uki', 'build', KVER, '--cmdline-file', '/tmp/cmd')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tokens = self.cmdline_of(fx)
+        self.assertEqual([t for t in tokens if t.startswith('aurora.vendorfw=')], [f'aurora.vendorfw={one}'])
+        self.assertNotIn('removed', r.stderr)
+
+    def test_every_spelling_of_the_binding_is_removed(self):
+        fx = self.fixture()
+        fx.run('keys', 'create')
+        one = self.archive(fx, b'archive one')
+        planted = 'sha256:' + '0' * 64
+        spellings = ('aurora.vendorfw', f'"aurora.vendorfw={planted}"', f'aurora.vendorfw="{planted}"',
+                     'aurora.vendorfw=')
+        (fx.root / 'tmp').mkdir()
+        (fx.root / 'tmp/cmd').write_text('root=fstab ' + ' '.join(spellings) + '\n')
+        r = fx.run('uki', 'build', KVER, '--cmdline-file', '/tmp/cmd')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tokens = self.cmdline_of(fx)
+        self.assertEqual([t for t in tokens if 'vendorfw' in t], [f'aurora.vendorfw={one}'])
+        for t in spellings:
+            self.assertIn(f"removed '{t}'", r.stderr)
 
 
 class SecurePathTests(TempCase):
@@ -552,9 +901,9 @@ class ImageBuilderTests(TempCase):
         fx = self.fixture(conf=False)
         (fx.root / 'srv').mkdir()
         (fx.root / 'srv/sb.conf').write_text('LOCKDOWN=confidentiality\n')
-        self.assertTrue(fx.run('cmdline').stdout.strip().endswith('lockdown=integrity'))
+        self.assertTrue(fx.run('cmdline').stdout.strip().endswith('lockdown=integrity' + SECURE))
         r = fx.run('--config', '/srv/sb.conf', 'cmdline')
-        self.assertTrue(r.stdout.strip().endswith('lockdown=confidentiality'), r.stdout)
+        self.assertTrue(r.stdout.strip().endswith('lockdown=confidentiality' + SECURE), r.stdout)
         (fx.root / 'srv/sb.conf').write_text('LOCKDOWN=none\n')
         r = fx.run('--config', '/srv/sb.conf', 'cmdline')
         self.assertEqual(r.returncode, 1)
@@ -567,7 +916,7 @@ class ImageBuilderTests(TempCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         args = fx.calls('ukify')[0]
         self.assertEqual(args[args.index('--cmdline') + 1],
-                         f'root=fstab loglevel=4 init={gen}/init lockdown=integrity')
+                         f'root=fstab loglevel=4 aurora.vendorfw=none init={gen}/init lockdown=integrity' + SECURE)
         self.assertIn("removed 'init=/old'", r.stderr)
         self.assertTrue((fx.root / 'boot/EFI/Linux/aurora-nixos-abc.efi').exists())
 
@@ -1032,12 +1381,14 @@ def key_block(obj):
 
 @unittest.skipUnless(HAVE_AURA, 'needs aura tools (an aura checkout next to this repo, or AURORA_TEST_AURA)')
 class Stage1Tests(TempCase):
-    def ready(self, chip='t8112', board='j413', owner='owner', extra='', flavour='secure', stage2=True):
+    def ready(self, chip='t8112', board='j413', owner='owner', extra='', flavour='secure', stage2=True,
+              esp_props=('aurora,efi-system-partition',)):
         fx = Fixture(tempfile.mkdtemp(dir=self.tmp), owner=owner, extra_conf='ESP=/boot/efi\n' + extra)
         dt = fx.root / 'proc/device-tree'
         (dt / 'chosen').mkdir(parents=True)
         (dt / 'compatible').write_bytes(f'apple,{board}\0apple,{chip}\0apple,arm-platform\0'.encode())
-        (dt / 'chosen/asahi,efi-system-partition').write_bytes(ESP_UUID.encode() + b'\0')
+        for prop in esp_props:
+            (dt / 'chosen' / prop).write_bytes(ESP_UUID.encode() + b'\0')
         aura = fx.root / 'usr/share/aura'
         (aura / 'stage1').mkdir(parents=True)
         (aura / 'tools').mkdir()
@@ -1099,6 +1450,25 @@ class Stage1Tests(TempCase):
         self.assertEqual((m['object_md5'], m['esp_partuuid'], m['stage2_path'], m['padded']),
                          (md5, ESP_UUID, 'm1n1/boot.bin', False))
         self.assertEqual(stat.S_IMODE(manifests[0].stat().st_mode), 0o600)
+
+    def test_esp_from_the_legacy_property(self):
+        # LEGACY-ASAHI(2027-02-28): aura builds before the rename write only asahi,efi-system-partition.
+        fx = self.ready(esp_props=('asahi,efi-system-partition',))
+        r = fx.run('stage1', 'build', '--audit')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(ESP_UUID.encode(), (self.objects(fx) / 'stage1-audit.macho').read_bytes())
+        # The aurora, name wins over a different legacy value.
+        fx = self.ready()
+        (fx.root / 'proc/device-tree/chosen/asahi,efi-system-partition').write_bytes(
+            b'00000000-0000-0000-0000-000000000000\0')
+        r = fx.run('stage1', 'build', '--audit')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(ESP_UUID.encode(), (self.objects(fx) / 'stage1-audit.macho').read_bytes())
+        # Neither name: refused.
+        fx = self.ready(esp_props=())
+        r = fx.run('stage1', 'build', '--audit')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('named no ESP', r.stderr)
 
     def test_m4_object_is_padded_and_loads_the_confined_stage2(self):
         fx = self.ready(chip='t8132', board='j713')
@@ -1340,6 +1710,60 @@ class Stage1Tests(TempCase):
         data = boot.read_bytes()
         self.assertEqual(uboot_seed(data[:sb.read_trailer(data)[0]]), {})
         self.assertIn('U-Boot Secure Boot seed: empty', fx.run('stage2', 'verify').stdout)
+
+    def test_a_pre_trailer_stage1_is_not_given_a_stage2_that_stops_at_the_trailer(self):
+        """A Stage 1 older than aura 1.0.0b11 appends its lines after the trailer; only a Stage 2
+        that steps over it (aura#710) may be signed there."""
+        fx = self.ready()
+        version = fx.root / 'proc/device-tree/chosen/asahi,m1n1-stage1-version'
+        boot = fx.esp / 'm1n1/boot.bin'
+        stops = stage2_image()
+        steps = stage2_image(lines=b'chosen.x=1\n' + sb.TRAILER_SKIP[1])
+        steps_off = stage2_image(lines=b'chosen.x=1\n' + sb.TRAILER_SKIP[0])
+        src, dst = fx.root / 'in.bin', fx.root / 'out.bin'
+        for v in ('1.0.0b10-gdab56f2f', '0.9.4', 'dev-33ec969c97d2'):
+            with self.subTest(stage1=v):
+                version.write_bytes(v.encode() + b'\0')
+                boot.write_bytes(stops)
+                r = fx.run('stage2', 'sign')
+                self.assertEqual(r.returncode, 1)
+                self.assertIn('older than image trailers', r.stderr)
+                self.assertEqual('no release number' in r.stderr, v.startswith('dev-'))
+                self.assertEqual(boot.read_bytes(), stops)
+                src.write_bytes(stops)
+                dst.unlink(missing_ok=True)
+                r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+                self.assertEqual((r.returncode, dst.read_bytes()), (0, stops), r.stderr)
+                self.assertIn('left unsigned', r.stdout)
+                for ok in (steps, steps_off):
+                    boot.write_bytes(ok)
+                    r = fx.run('stage2', 'sign')
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIsNotNone(sb.read_trailer(boot.read_bytes()))
+        # A staged .next that would strand the Mac: nothing is written, the active image either.
+        version.write_bytes(b'1.0.0b10-gdab56f2f\0')
+        boot.write_bytes(steps)
+        nxt = fx.esp / 'm1n1/boot.bin.next'
+        nxt.write_bytes(stops)
+        r = fx.run('stage2', 'sign')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('boot.bin.next', r.stderr)
+        self.assertEqual((boot.read_bytes(), nxt.read_bytes()), (steps, stops))
+        nxt.unlink()
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SIGN=yes\n')
+        version.write_bytes(b'1.0.0b10-gdab56f2f\0')
+        src.write_bytes(stops)
+        dst.unlink(missing_ok=True)
+        self.assertEqual(fx.run('stage2', 'hook', '/in.bin', '/out.bin').returncode, 1)
+        self.assertFalse(dst.exists())
+        for v in ('1.0.0b11', '1.0.0b17-g5a244b5b', '1.0.0', '1.1.0b2', None):
+            with self.subTest(stage1=v):
+                if v is None:
+                    version.unlink()  # no Apple device tree: not a Mac's Stage 1
+                else:
+                    version.write_bytes(v.encode() + b'\0')
+                boot.write_bytes(stops)
+                self.assertEqual(fx.run('stage2', 'sign').returncode, 0, v)
 
     def test_stage2_hook(self):
         fx = self.ready()

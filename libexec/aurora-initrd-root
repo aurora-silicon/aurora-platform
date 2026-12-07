@@ -33,7 +33,11 @@ while IFS='=' read -r key value; do
   esac
 done < "$layout"
 [[ $format == 1 && -n $BOOT_UUID && -n $AURORA_ROOT_UUID ]] || exit 1
-property=${AURORA_ESP_PROPERTY:-/sys/firmware/devicetree/base/chosen/asahi,efi-system-partition}
+property=${AURORA_ESP_PROPERTY:-/sys/firmware/devicetree/base/chosen/aurora,efi-system-partition}
+# LEGACY-ASAHI(2027-02-28): aura builds before the rename write only the asahi, name.
+if [[ -z ${AURORA_ESP_PROPERTY:-} && ! -r $property ]]; then
+  property=/sys/firmware/devicetree/base/chosen/asahi,efi-system-partition
+fi
 [[ -r $property ]] || { echo 'Apple EFI partition handoff is missing' >&2; exit 1; }
 ESP_PARTUUID=$(tr -d '\000' < "$property")
 [[ $ESP_PARTUUID =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || exit 1
@@ -44,6 +48,24 @@ ESP_UUID=$(blkid -c /dev/null -s UUID -o value "$ESP_DEVICE")
 [[ $ESP_UUID =~ ^[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}$ ]] || exit 1
 
 omarchy_mac_encrypt_say() { printf 'aurora-root: %s\n' "$*"; }
+
+# BEGIN Aurora LUKS2 header geometry
+# The converter formats with cryptsetup's default 16 KiB LUKS2 metadata area.
+# That holds about three Secure Enclave password tokens and the recovery key's
+# offline keyslot, too few for a Mac with several users. Format with 256 KiB
+# metadata instead: the data offset stays at 16 MiB (inside the converter's
+# 32 MiB reduction), only the keyslot area gives up 480 KiB. The header size
+# is fixed at format time, so it is decided here for every install, also on
+# Macs that start with a plain password, so a later Secure Enclave enrolment
+# never needs a re-encryption.
+cryptsetup() {
+  if [[ ${1:-} == reencrypt && ${2:-} == --encrypt ]]; then
+    command cryptsetup reencrypt --encrypt --luks2-metadata-size 256k "${@:3}"
+  else
+    command cryptsetup "$@"
+  fi
+}
+# END Aurora LUKS2 header geometry
 
 # BEGIN Aurora splash presentation
 # Aurora's splash shows only the conversion, so the bar and the message span
@@ -197,6 +219,51 @@ aurora_verify_opened_root() {
     omarchy_mac_encrypt_fail 'The opened root UUID differs from this image'
 }
 
+# The recovery key opens its keyslot as written (XXXX-XXXX-...). Accept it
+# typed in lower case, without dashes or with spaces, as aurora-sep-fde does.
+aurora_recovery_form() {
+  local plain i
+  plain=$(printf '%s' "$1" | tr -d ' \t-' | tr '[:lower:]' '[:upper:]')
+  [[ $plain =~ ^[ABCDEFGHJKLMNPQRSTUVWXYZ2-9]{24}$ ]] || return 1
+  AURORA_RECOVERY_FORM=${plain:0:4}
+  for i in 4 8 12 16 20; do AURORA_RECOVERY_FORM+=-${plain:i:4}; done
+  [[ $AURORA_RECOVERY_FORM != "$1" ]]
+}
+
+# A root sealed by the Secure Enclave (aurora-sep-fde, the FileVault model)
+# carries aurora-sep tokens in its LUKS2 header. systemd-cryptsetup opens it:
+# it asks for the password on the splash, the token plugin has the enclave
+# check it (the enclave counts wrong ones), and when the enclave cannot
+# answer it asks for a passphrase, which the recovery key's offline keyslot
+# accepts.
+aurora_sep_sealed() {
+  command cryptsetup luksDump "$ROOT_DEV" 2>/dev/null | grep -Eq '^[[:space:]]+[0-9]+: aurora-sep$'
+}
+
+aurora_systemd_cryptsetup() {
+  local candidate
+  for candidate in /usr/lib/systemd/systemd-cryptsetup /lib/systemd/systemd-cryptsetup \
+    /usr/bin/systemd-cryptsetup; do
+    [[ -x $candidate ]] && { printf '%s\n' "$candidate"; return 0; }
+  done
+  return 1
+}
+
+aurora_sep_open() {
+  local tool
+  tool=$(aurora_systemd_cryptsetup) ||
+    omarchy_mac_encrypt_fail 'systemd-cryptsetup is missing from this initrd; it is needed to unlock a Secure Enclave root'
+  # tries=0: ask again after every wrong password, as the Mac does; the
+  # enclave enforces the delays. The key store can take most of a minute to
+  # come up after boot; the aurora-sep token plugin waits for it before it
+  # gives up and the passphrase prompt (the recovery key) appears.
+  "$tool" attach root "$ROOT_DEV" - luks,tries=0 ||
+    omarchy_mac_encrypt_fail 'The disk password did not unlock this installation'
+  udevadm settle
+  aurora_verify_opened_root
+  omarchy_mac_encrypt_point_sysroot
+}
+
 omarchy_mac_encrypt_open_continue() {
   if [[ $STATE_PHASE == encrypted ]]; then
     omarchy_mac_encrypt_require_key
@@ -205,7 +272,7 @@ omarchy_mac_encrypt_open_continue() {
     omarchy_mac_encrypt_point_sysroot
     return
   fi
-  local key=$BOOT_MNT/omarchy/luks-key answer attempt cache_key
+  local key=$BOOT_MNT/omarchy/luks-key answer attempt cache_key AURORA_RECOVERY_FORM
   if [[ -f $key && ! -L $key && $(stat -c %s "$key") -eq $KEY_BYTES ]]; then
     BOOT_KEY=$key
     if omarchy_mac_encrypt_open; then
@@ -214,25 +281,38 @@ omarchy_mac_encrypt_open_continue() {
       return
     fi
   fi
+  if aurora_sep_sealed; then
+    aurora_sep_open
+    return
+  fi
   for attempt in 1 2 3; do
     # Do not cache answers until cryptsetup has verified them.
     answer=$(systemd-ask-password --timeout=0 --id=aurora-root 'Unlock Aurora root:') || return 1
-    if printf '%s' "$answer" | cryptsetup open --key-file=- "$ROOT_DEV" root; then
+    if printf '%s' "$answer" | cryptsetup open --key-file=- "$ROOT_DEV" root ||
+       { aurora_recovery_form "$answer" && printf '%s' "$AURORA_RECOVERY_FORM" | cryptsetup open --key-file=- "$ROOT_DEV" root; }; then
+      # A normalized recovery key is for disk recovery only.
+      if [[ -v AURORA_RECOVERY_FORM ]]; then
+        unset AURORA_RECOVERY_FORM answer
+      fi
       udevadm settle
       aurora_verify_opened_root
       # Replace the payload: systemd appends only distinct answers, which can
       # leave a stale last entry for pam_gdm even after a successful retry.
       # Match systemd's user:cryptsetup key in root's user keyring and its
       # default 150-second expiry (src/shared/ask-password-api.c).
-      if cache_key=$(printf '%s' "$answer" | keyctl padd user cryptsetup @u 2>/dev/null); then
+      if [[ -v answer ]] && command -v keyctl >/dev/null &&
+         cache_key=$(printf '%s' "$answer" | keyctl padd user cryptsetup @u 2>/dev/null); then
         if ! keyctl timeout "$cache_key" 150 2>/dev/null; then
-          keyctl revoke "$cache_key" 2>/dev/null || true
+          keyctl revoke "$cache_key" 2>/dev/null ||
+            keyctl unlink "$cache_key" @u 2>/dev/null ||
+            echo 'aurora-root: could not remove the untimed cryptsetup cache key' >&2
         fi
       fi
       unset answer
       omarchy_mac_encrypt_point_sysroot
       return
     fi
+    unset AURORA_RECOVERY_FORM
     unset answer
   done
   omarchy_mac_encrypt_fail 'The root passphrase did not unlock this installation'

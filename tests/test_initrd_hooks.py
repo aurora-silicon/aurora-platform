@@ -13,7 +13,7 @@ LABEL_UNIT = r'dev-disk-by\x2dlabel-AURORA_ROOT.device'
 class InitrdHookTests(unittest.TestCase):
     """The root= device must wait as long as the unlock prompt (no 90 s device timeout)."""
 
-    def run_hook(self, script):
+    def run_hook(self, script, has_keyctl=True):
         with tempfile.TemporaryDirectory() as temporary:
             layout = Path(temporary) / 'image-layout'
             layout.write_text(f'format=1\nroot_uuid={UUID}\nboot_uuid=2025cecd-807c-5835-9ad4-e547cfdeb279\nroot_subvolume=root\n')
@@ -21,33 +21,49 @@ class InitrdHookTests(unittest.TestCase):
                    'AURORA_INITRD_ROOT': str(ROOT / 'libexec/aurora-initrd-root')}
             # Resolve binaries without depending on the host's initrd tools.
             resolver = 'command() { [[ $1 == -v ]] && printf "/usr/bin/%s\\n" "$2"; }; '
-            result = subprocess.run(['bash', '-c', resolver + script], env=env, check=True, text=True,
+            if not has_keyctl:
+                resolver = resolver.replace('&& printf', '&& [[ $2 != keyctl ]] && printf')
+            result = subprocess.run(['bash', '-e', '-c', resolver + script], env=env, check=True, text=True,
                                     stdout=subprocess.PIPE)
             return result.stdout.splitlines()
 
     def test_mkinitcpio_hook_bounds_no_root_device_wait(self):
-        calls = self.run_hook(f'''
+        script = f'''
+            warning() {{ printf 'warning\n'; }}
             add_binary() {{ printf 'binary|%s\\n' "$1"; }}; add_module() {{ :; }}; add_symlink() {{ :; }}
             add_file() {{ printf '%s|%s\\n' "$1" "${{2:-$1}}"; }}
-            source {ROOT / 'mkinitcpio/aurora-root'}; build''')
+            source {ROOT / 'mkinitcpio/aurora-root'}; build'''
+        calls = self.run_hook(script)
         mapper = '/usr/lib/aurora/initrd/aurora-root-mapper.conf'
         for unit in (UUID_UNIT, LABEL_UNIT, 'dev-mapper-root.device'):
             self.assertIn(f'{mapper}|/usr/lib/systemd/system/{unit}.d/aurora-root.conf', calls)
         self.assertTrue(any(call.endswith('|/etc/aurora/image-layout') for call in calls))
         self.assertIn('binary|/usr/bin/keyctl', calls)
+        without_keyctl = self.run_hook(script, has_keyctl=False)
+        self.assertIn('warning', without_keyctl)
+        self.assertNotIn('binary|/usr/bin/keyctl', without_keyctl)
+        self.assertIn(f'{mapper}|/usr/lib/systemd/system/{UUID_UNIT}.d/aurora-root.conf',
+                      without_keyctl)
 
     def test_dracut_module_bounds_no_root_device_wait(self):
-        calls = self.run_hook(f'''
+        script = f'''
             systemdsystemunitdir=/usr/lib/systemd/system; initdir=$(mktemp -d)
             inst_binary() {{ printf 'binary|%s\\n' "$1"; }}; inst_script() {{ :; }}; ln_r() {{ :; }}
+            dwarn() {{ printf 'warning\n'; }}
             dracut_module_included() {{ :; }}
             inst_simple() {{ printf '%s|%s\\n' "$1" "${{2:-$1}}"; }}
-            source {ROOT / 'dracut/97aurora-root/module-setup.sh'}; install; rm -rf "$initdir"''')
+            source {ROOT / 'dracut/97aurora-root/module-setup.sh'}; install; rm -rf "$initdir"'''
+        calls = self.run_hook(script)
         mapper = '/usr/lib/aurora/initrd/aurora-root-mapper.conf'
         for unit in (UUID_UNIT, LABEL_UNIT, 'dev-mapper-root.device'):
             self.assertIn(f'{mapper}|/usr/lib/systemd/system/{unit}.d/aurora-root.conf', calls)
         self.assertTrue(any(call.endswith('|/etc/aurora/image-layout') for call in calls))
         self.assertIn('binary|/usr/bin/keyctl', calls)
+        without_keyctl = self.run_hook(script, has_keyctl=False)
+        self.assertIn('warning', without_keyctl)
+        self.assertNotIn('binary|/usr/bin/keyctl', without_keyctl)
+        self.assertIn(f'{mapper}|/usr/lib/systemd/system/{UUID_UNIT}.d/aurora-root.conf',
+                      without_keyctl)
 
     def test_layout_without_root_uuid_is_rejected(self):
         with tempfile.NamedTemporaryFile('w') as layout:

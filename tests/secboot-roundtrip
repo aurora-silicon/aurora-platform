@@ -25,27 +25,39 @@ echo 'root=UUID=x ro rhgb quiet systemd.debug_shell=1 panic=10' > "$root/etc/ker
 cp "$stub" "$root$stub"
 cp "$image" "$root/usr/lib/modules/$kver/vmlinuz"
 cp "$initrd" "$root/boot/initramfs-$kver.img"
+# A vendor firmware archive on the ESP: the signed command line binds its digest.
+mkdir -p "$root/boot/efi/vendorfw"
+echo 'round trip vendor firmware' > "$root/boot/efi/vendorfw/firmware.cpio"
+vendorfw=sha256:$(sha256sum < "$root/boot/efi/vendorfw/firmware.cpio" | cut -d' ' -f1)
 run() { "${cli[@]}" --root "$root" "$@"; }
 
 run keys create
+# A first build that fails (here: a command line with an unclosed quote) pins nothing.
+printf 'root=UUID=x foo="bar\n' > "$root/bad-cmdline"
+if run uki build "$kver" --cmdline-file "$root/bad-cmdline" 2> "$work/bad.err"; then
+  fail 'a command line with an unclosed quote was accepted'
+fi
+grep -q 'unclosed quote' "$work/bad.err" || fail "the bad command line failed for another reason: $(cat "$work/bad.err")"
+[[ ! -e $root/var/lib/aurora/secboot/keys/vendorfw.sha256 ]] || fail 'a failed first build pinned the vendor firmware'
 run uki build "$kver" 2> "$work/build.err"
 cat "$work/build.err"
 uki=$root/boot/efi/EFI/Linux/aurora-0123456789abcdef0123456789abcdef-$kver.efi
 [[ -f $uki ]] || fail 'no UKI'
 grep -q "removed 'systemd.debug_shell=1'" "$work/build.err" || fail 'debug_shell not reported'
 ukify inspect "$uki" --json=short > "$work/inspect.json"
-python3 - "$work/inspect.json" "$kver" <<'EOF'
+python3 - "$work/inspect.json" "$kver" "$vendorfw" <<'EOF'
 import json, sys
 info = json.load(open(sys.argv[1]))
 sections = {k.lstrip('.'): v for k, v in info.items()}
 cmdline = sections['cmdline']['text'].strip()
-assert cmdline == 'root=UUID=x ro rhgb quiet lockdown=integrity', cmdline
+assert cmdline == f'root=UUID=x ro rhgb quiet aurora.vendorfw={sys.argv[3]} lockdown=integrity module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0', cmdline
 assert sections['uname']['text'].strip() == sys.argv[2]
 assert 'dtb' not in sections, 'a devicetree was embedded'
 assert {'linux', 'initrd', 'osrel'} <= set(sections), sorted(sections)
 print('UKI sections:', ' '.join(sorted(sections)))
 print('UKI cmdline:', cmdline)
 EOF
+[[ $(cat "$root/var/lib/aurora/secboot/keys/vendorfw.sha256") == "$vendorfw" ]] || fail 'vendor firmware digest not pinned'
 sbverify --cert "$root/var/lib/aurora/secboot/keys/db.crt" "$uki"
 run uki verify | tee "$work/verify.out"
 grep -q ': verified$' "$work/verify.out" || fail 'uki verify'

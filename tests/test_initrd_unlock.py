@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = (ROOT / 'libexec/aurora-initrd-root').read_text()
 UNLOCK = SCRIPT[SCRIPT.index('aurora_verify_opened_root() {'):
                 SCRIPT.index('if [[ ${BASH_SOURCE[0]} == "$0" ]]')]
+RECOVERY_KEY = 'ABCD-EFGH-JKLM-NPQR-STUV-WXYZ'
 PASSWORD = " fixture $() \\ ' \" %\tpassphrase"
 
 # Cache append/deduplication matches systemd's add_to_keyring(). In particular,
@@ -37,10 +38,13 @@ if tool == 'systemd-ask-password':
             state['cache'] = cache
         output = answer + '\n'
 elif tool == 'cryptsetup':
-    assert args == ['open', '--key-file=-', '/fixture/root', 'root']
-    status = int(sys.stdin.buffer.read() != state['password'].encode())
-    state['opened'] = status == 0
-    event['accepted'] = status == 0
+    if args == ['luksDump', '/fixture/root']:
+        output = 'Tokens:\n'
+    else:
+        assert args == ['open', '--key-file=-', '/fixture/root', 'root']
+        status = int(sys.stdin.buffer.read() != state['password'].encode())
+        state['opened'] = status == 0
+        event['accepted'] = status == 0
 elif tool == 'blkid':
     assert args == ['-c', '/dev/null', '-s', 'UUID', '-o', 'value', '/dev/mapper/root']
     assert state['opened']
@@ -57,11 +61,16 @@ elif tool == 'keyctl':
             state['cache'] = payload.decode().split('\0')
             output = '123\n'
     elif args == ['timeout', '123', '150']:
-        if state['cache_error'] == 'timeout':
+        if state['cache_error'] in ('timeout', 'revoke'):
             status = 1
         else:
             state['timeout'] = 150
     elif args == ['revoke', '123']:
+        if state['cache_error'] == 'revoke':
+            status = 1
+        else:
+            state['cache'] = None
+    elif args == ['unlink', '123', '@u']:
         state['cache'] = None
     else:
         raise AssertionError(args)
@@ -76,12 +85,12 @@ sys.exit(status)
 
 class InitrdUnlockTests(unittest.TestCase):
     def unlock(self, answers, cache=None, cache_error='', temporary_key=False,
-               phase='configured', uuid='fixture-uuid'):
+               phase='configured', uuid='fixture-uuid', password=PASSWORD):
         with tempfile.TemporaryDirectory() as temporary:
             temporary = Path(temporary)
             state_file = temporary / 'state.json'
             state_file.write_text(json.dumps(dict(
-                answers=answers, password=PASSWORD, cache=cache, events=[],
+                answers=answers, password=password, cache=cache, events=[],
                 cache_error=cache_error, opened=temporary_key, timeout=None, uuid=uuid)))
             for name in ('systemd-ask-password', 'cryptsetup', 'keyctl', 'blkid', 'udevadm'):
                 tool = temporary / name
@@ -109,7 +118,7 @@ class InitrdUnlockTests(unittest.TestCase):
                                FIXTURE_STATE=str(state_file), FIXTURE_DIR=str(temporary)),
                 text=True, capture_output=True, timeout=10)
             state = json.loads(state_file.read_text())
-        for secret in (PASSWORD, 'rejected answer'):
+        for secret in (password, 'rejected answer'):
             self.assertNotIn(secret, result.stdout + result.stderr)
             for event in state['events']:
                 self.assertNotIn(secret, ' '.join(event['args']))
@@ -160,7 +169,7 @@ class InitrdUnlockTests(unittest.TestCase):
         self.assertIsNone(state['cache'])
 
     def test_cache_failures_do_not_block_boot_and_expiry_failure_revokes(self):
-        for failure in ('add', 'timeout'):
+        for failure in ('add', 'timeout', 'revoke'):
             with self.subTest(failure=failure):
                 result, state = self.unlock([PASSWORD], cache_error=failure)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -168,6 +177,22 @@ class InitrdUnlockTests(unittest.TestCase):
                 self.assertIsNone(state['cache'])
                 if failure == 'timeout':
                     self.assertEqual(state['events'][-1]['args'], ['revoke', '123'])
+                if failure == 'revoke':
+                    self.assertEqual(state['events'][-1]['args'], ['unlink', '123', '@u'])
+
+    def test_normalized_recovery_unlock_does_not_publish(self):
+        result, state = self.unlock([RECOVERY_KEY.lower().replace('-', ' ')],
+                                    password=RECOVERY_KEY)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'sysroot\n')
+        attempts = [event['accepted'] for event in state['events'] if 'accepted' in event]
+        self.assertEqual(attempts, [False, True])
+        self.assertIsNone(state['cache'])
+        self.assertFalse(any(event['tool'] == 'keyctl' for event in state['events']))
+
+    def test_service_possesses_root_user_keyring(self):
+        unit = (ROOT / 'systemd/aurora-initrd-root.service').read_text()
+        self.assertIn('KeyringMode=shared', unit.split('[Service]')[1].splitlines())
 
     def test_provisioning_keys_are_not_published(self):
         for phase in ('configured', 'encrypted'):

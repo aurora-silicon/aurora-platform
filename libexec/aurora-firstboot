@@ -14,8 +14,9 @@ set -euo pipefail
 umask 077
 state=${AURORA_FIRSTBOOT_STATE:-/var/lib/aurora/firstboot}
 boot_dir=${AURORA_BOOT_DIR:-/boot}
+esp_dir=${AURORA_ESP_DIR:-/boot/efi}
 console=${AURORA_FIRSTBOOT_TTY:-/dev/tty1}
-error_file=/run/aurora-firstboot.error
+error_file=${AURORA_RUN_DIR:-/run}/aurora-firstboot.error
 
 log() { logger -t aurora-firstboot -- "$*" 2>/dev/null || true; }
 # A warning reaches the journal at warning priority and, from the text
@@ -31,6 +32,20 @@ text_requested() { [[ " $(</proc/cmdline) " == *" aurora.firstboot=text "* ]]; }
 # other service accounts in that range use nologin).
 owner_exists() {
   getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ { found = 1 } END { exit !found }'
+}
+
+# A pre-provisioned wheel owner: a regular login account whose primary group
+# is wheel or whose username is listed in the wheel group.
+wheel_owner() {
+  local wheel_entry wheel_gid wheel_members
+  wheel_entry=$(getent group wheel 2>/dev/null) || return 1
+  IFS=':' read -r _ _ wheel_gid wheel_members <<< "$wheel_entry"
+  getent passwd | awk -F: -v gid="$wheel_gid" -v members=",$wheel_members," '
+    $3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ &&
+    ($4 == gid || index(members, "," $1 ",") > 0) {
+      print $1; found = 1; exit
+    }
+    END { exit !found }'
 }
 
 if [[ ${1:-} != --password-hook && ${1:-} != --rekey && ${1:-} != --sync-initrd-keymap && ! -f $state/pending ]]; then
@@ -73,22 +88,26 @@ release_splash() {
 # A splash that was stopped can leave the virtual terminal in graphics mode,
 # where text is never drawn; KDSETMODE(KD_TEXT) makes the prompts visible.
 show_text_console() {
-  [[ $console == /dev/tty[0-9]* && -c $console ]] || return 0
+  [[ ( $console == /dev/tty[0-9]* || $console == /dev/pts/[0-9]* ) && -c $console ]] || return 0
   exec 0<>"$console" 1>&0 2>&0
   # Setup goes on when one of these steps fails: the prompts are still read
   # from the console. The journal says which step failed, which explains a
   # console whose prompts are garbled or not drawn.
   stty sane 2>/dev/null || log "stty sane failed on $console"
-  ! command -v kbd_mode >/dev/null || kbd_mode -u 2>/dev/null || log "kbd_mode -u failed on $console"
-  python3 -I - "$console" <<'PY' 2>/dev/null || log "KDSETMODE(KD_TEXT) failed on $console; the prompts may not be drawn"
+  if [[ $console == /dev/tty[0-9]* ]]; then
+    ! command -v kbd_mode >/dev/null || kbd_mode -u 2>/dev/null || log "kbd_mode -u failed on $console"
+    python3 -I - "$console" <<'PY' 2>/dev/null || log "KDSETMODE(KD_TEXT) failed on $console; the prompts may not be drawn"
 import fcntl, os, sys
 fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY)
 fcntl.ioctl(fd, 0x4B3A, 0)  # KDSETMODE, KD_TEXT
 os.close(fd)
 PY
+  fi
   # Clear whatever the splash or boot messages left on the console.
   printf '\033[H\033[2J'
-  ! command -v chvt >/dev/null || chvt "${console#/dev/tty}" 2>/dev/null || log "chvt ${console#/dev/tty} failed"
+  if [[ $console == /dev/tty[0-9]* ]]; then
+    ! command -v chvt >/dev/null || chvt "${console#/dev/tty}" 2>/dev/null || log "chvt ${console#/dev/tty} failed"
+  fi
 }
 
 # systemd status lines and kernel messages share this console with the
@@ -149,9 +168,13 @@ fail() {
   exit 1
 }
 
-# Each mode desktop | text decides who creates the owner account.
+# Each mode preprovisioned | desktop | text decides who creates the owner account.
 choose_mode() {
   local target unit enabled directory
+  # Resume an in-progress text wizard before checking wheel_owner: text setup
+  # creates the wheel account before sealing and sets its password afterwards.
+  if [[ -n ${state:-} && -f $state/owner && ! -L $state/owner ]]; then echo text; return; fi
+  if wheel_owner >/dev/null; then echo preprovisioned; return; fi
   text_requested && { echo text; return; }
   target=$(systemctl show --property=Id --value default.target 2>/dev/null || true)
   [[ $target == graphical.target ]] && systemctl cat display-manager.service >/dev/null 2>&1 || { echo text; return; }
@@ -175,7 +198,7 @@ choose_mode() {
 prepare() {
   set -E
   trap 'printf "Aurora setup: a setup step failed (status %s): %s\n" "$?" "$BASH_COMMAND" | tee "$error_file" >&2' ERR
-  trap 'unset password confirmation; stty echo 2>/dev/null || true' EXIT
+  trap 'cleanup_seal_secret; unset password confirmation; stty echo 2>/dev/null || true' EXIT
   [[ -f /usr/lib/aurora/image-format && $(</usr/lib/aurora/image-format) == aurora-btrfs-v1 ]] ||
     fail 'This installation is not an Aurora image'
   local tool
@@ -199,6 +222,10 @@ boot_key=$boot_dir/omarchy/luks-key
 # the disk even after the keyslot itself is gone.
 header_backup=$boot_dir/omarchy/luks-header-before-recovery.bin
 phase='' partition='' uuid='' device=''
+# The recovery key, as FileVault makes one: shown once (aurora-recovery-key),
+# kept here root-only inside the encrypted root until the owner has seen it.
+recovery_key=$state/recovery-key
+recovery_shown=$state/recovery-key-shown
 read_journal() {
   local key value format=''
   [[ -f $journal && ! -L $journal ]] || fail 'Root preparation journal is missing'
@@ -255,6 +282,54 @@ key_file_slot() {
     sed -n 's/^Key slot \([0-9][0-9]*\) unlocked\.$/\1/p' | head -n 1
 }
 
+# A recovery key in the same form as aurora-sep-fde's (six groups of four
+# from an alphabet without 0/O, 1/I), in a keyslot of its own. It is written
+# to disk before its keyslot exists, so a stop in between is resumed with the
+# same key; it never replaces a key the owner may already have seen.
+recovery_alphabet=ABCDEFGHJKLMNPQRSTUVWXYZ23456789
+recovery_key_regex='^([A-HJ-NP-Z2-9]{4}-){5}[A-HJ-NP-Z2-9]{4}$'
+new_recovery_key() {
+  local bytes b i out=''
+  bytes=$(od -An -tu1 -N24 /dev/urandom) || return 1
+  i=0
+  for b in $bytes; do
+    (( i == 0 || i % 4 )) || out+=-
+    out+=${recovery_alphabet:b % 32:1}
+    i=$((i + 1))
+  done
+  (( i == 24 )) && [[ $out =~ $recovery_key_regex ]] || return 1
+  printf '%s' "$out"
+}
+
+valid_recovery_key_file() {
+  local file=$1 value=''
+  [[ -f $file && ! -L $file ]] || return 1
+  value=$(<"$file") || return 1
+  [[ $value =~ $recovery_key_regex ]]
+}
+
+add_recovery_key() {
+  local password=$1
+  [[ ! -e $recovery_shown && ! -f $recovery_key ]] || return 0
+  if ! valid_recovery_key_file "$recovery_key.new"; then
+    rm -f -- "$recovery_key.new" "$recovery_key.tmp"
+    new_recovery_key > "$recovery_key.tmp" || fail 'Generating the recovery key failed'
+    valid_recovery_key_file "$recovery_key.tmp" || fail 'Generated recovery key is invalid'
+    sync "$recovery_key.tmp" || fail 'Syncing the recovery key failed'
+    mv -f -- "$recovery_key.tmp" "$recovery_key.new" || fail 'Staging the recovery key failed'
+    sync "$state" || fail 'Syncing firstboot state directory failed'
+  fi
+  valid_recovery_key_file "$recovery_key.new" || fail 'Staged recovery key is invalid'
+  if ! cryptsetup open --test-passphrase --key-file "$recovery_key.new" "$device" 2>/dev/null; then
+    printf '%s' "$password" | cryptsetup luksAddKey --batch-mode --key-file=- "$device" "$recovery_key.new" ||
+      fail 'Adding the recovery key failed'
+    cryptsetup open --test-passphrase --key-file "$recovery_key.new" "$device" || fail 'The recovery key did not open the disk'
+  fi
+  mv -f -- "$recovery_key.new" "$recovery_key" || fail 'Installing the recovery key failed'
+  label "$recovery_key"
+  sync "$state" || fail 'Syncing firstboot state directory failed'
+}
+
 # Enroll the password in key slot 1, prove it unlocks, then destroy the
 # temporary keyslot and every copy of the temporary key. The disk never
 # loses its last working slot: the temporary slot is removed only after the
@@ -272,6 +347,7 @@ protect_disk() {
     printf '%s' "$password" | cryptsetup luksAddKey --batch-mode --key-slot 1 --key-file "$keyfile" "$device" -
   fi
   printf '%s' "$password" | cryptsetup open --test-passphrase --key-slot 1 --key-file=- "$device" || fail 'The new password did not unlock the disk'
+  add_recovery_key "$password"
   for keyfile in "$state/luks-key" "$boot_key"; do
     [[ -f $keyfile && ! -L $keyfile ]] || continue
     slot=$(key_file_slot "$keyfile")
@@ -291,9 +367,313 @@ protect_disk() {
   mv "$journal.new" "$journal"
   label "$journal"
   sync "$boot_dir/omarchy"
-  printf 'rekeyed\n' > "$state/disk-rekeyed"
-  label "$state/disk-rekeyed"
-  sync "$state/disk-rekeyed"
+  phase=finished
+  if (( ! ${defer_rekeyed_marker:-0} )); then
+    printf 'rekeyed\n' > "$state/disk-rekeyed"
+    label "$state/disk-rekeyed"
+    sync "$state/disk-rekeyed"
+  fi
+}
+
+# ---- Secure Enclave disk password (FileVault model) ----
+# On a Mac whose Secure Enclave can open the root from the initrd, the
+# owner's password is not stored as a LUKS passphrase. aurora-sep-fde seals
+# a keyslot secret to the owner's SEP key bag, which only that password
+# unlocks; the enclave checks every attempt and counts the wrong ones. A
+# recovery key (24 characters, shown once) gets its own token and an offline
+# keyslot, so the Mac can always be opened if the enclave cannot answer.
+# Elsewhere (no aurora-sep-luks, or an enclave that cannot unlock a user's key
+# bag before the root is mounted) the password becomes a LUKS passphrase as
+# before. Nothing here names a Mac model: the running enclave decides.
+sep_fde=${AURORA_SEP_FDE:-/usr/bin/aurora-sep-fde}
+sep_devices=${AURORA_SEP_DEVICES:-/sys/bus/platform/devices}
+sealed_marker=$state/disk-sealed
+dracut_conf_dir=${AURORA_DRACUT_CONF_DIR:-/etc/dracut.conf.d}
+mkinitcpio_conf=${AURORA_MKINITCPIO_CONF:-/etc/mkinitcpio.conf}
+nixos_marker=${AURORA_NIXOS_MARKER:-/etc/NIXOS}
+declared_sep_initrd=${AURORA_DECLARED_SEP_INITRD:-/etc/aurora/sep-initrd}
+
+sep_modinfo() { modinfo -F parm apple_sep 2>/dev/null; }
+
+# The key store's state once the driver's boot-time bring-up has decided it.
+# On some Macs the enclave starts its applications most of a minute after
+# boot, and diag/keystore reads "unknown" until then. The driver notifies the
+# attribute, which wakes poll(), when its bring-up opens or closes the key
+# store, and every bring-up ends, since each of its exchanges has its own
+# time limit. So this sleeps in poll() until that event, with no clock of
+# its own.
+# A driver that goes away mid-wait fails the read, which counts as closed.
+sep_keystore_state() {
+  python3 -c '
+import select, sys
+with open(sys.argv[1], "rb", buffering=0) as attr:
+    waiter = select.poll()
+    waiter.register(attr, select.POLLPRI | select.POLLERR)
+    while True:
+        state = attr.read(64).decode().strip()
+        if state != "unknown":
+            break
+        waiter.poll()
+        attr.seek(0)
+print(state)' "$1" 2>/dev/null || printf 'gone\n'
+}
+
+# The enclave's own report, read from its driver's sysfs attributes:
+# - the key store is open this boot (sep_keystore_state waits for the
+#   driver to decide it);
+# - trusted keys are on, and the enclave may write its own records (xART
+#   writable): a user's key bag cannot be loaded without those writes;
+# - no xART guard runs: the guard's record list lives on the real root, so
+#   with a guard the initrd cannot unlock a user's bag (the driver refuses);
+# - the driver has the initrd phase that unlocks per-user key bags.
+sep_root_capable() {
+  local diag='' candidate keystore policy
+  [[ -x $sep_fde ]] || { log 'disk password: aurora-sep-fde is not installed'; return 1; }
+  # NixOS builds its initrd declaratively; refuse sealing unless the running
+  # configuration already declares Secure Enclave initrd unlock support.
+  if [[ -e $nixos_marker && ! -f $declared_sep_initrd ]]; then
+    log 'disk password: NixOS initrd does not declare Secure Enclave unlock support'
+    return 1
+  fi
+  for candidate in "$sep_devices"/*.sep/diag; do
+    [[ -r $candidate/keystore ]] && { diag=$candidate; break; }
+  done
+  [[ -n $diag ]] || { log 'disk password: no Secure Enclave driver'; return 1; }
+  # The driver's fixed capabilities first: a driver without the per-user
+  # phase is never used, so nothing waits on it.
+  sep_modinfo | grep -q '^keystore_only:.*per-user key bags' ||
+    { log 'disk password: apple_sep cannot unlock a user key bag in the initrd'; return 1; }
+  keystore=$(sep_keystore_state "$diag/keystore")
+  [[ $keystore == open ]] || { log "disk password: Secure Enclave key store is $keystore"; return 1; }
+  policy=" $(<"$diag/policy") "
+  [[ $policy == *' trusted_keys=1 '* && $policy == *' xart_writes=1 '* && $policy == *' xart_guard=0 '* ]] ||
+    { log "disk password: Secure Enclave policy${policy% } cannot unlock a user key bag in the initrd"; return 1; }
+}
+
+# Count the disk's aurora-sep tokens of one role ("user" or "recovery"),
+# optionally for one Linux user.
+sep_tokens() {
+  cryptsetup luksDump --dump-json-metadata "$device" | python3 -c '
+import json, sys
+role, user = sys.argv[1], sys.argv[2]
+tokens = json.load(sys.stdin)["tokens"].values()
+print(sum(1 for t in tokens if t.get("type") == "aurora-sep" and t.get("aurora_sep_role") == role
+          and (not user or t.get("aurora_sep_user") == user)))' "$1" "${2:-}"
+}
+
+disk_sealed() { [[ -e $sealed_marker ]]; }
+
+# The initramfs must load the enclave driver in the phase that unlocks a
+# user's key bag, and carry the token plugin. The root is opened by Aurora's
+# own initrd service, not from crypttab, so the builders are told.
+sep_initrd_config() {
+  [[ ! -e $nixos_marker ]] || return 0
+  if [[ -d $dracut_conf_dir ]] || command -v dracut >/dev/null 2>&1; then
+    install -d -m 0755 "$dracut_conf_dir" || fail "Creating $dracut_conf_dir failed"
+    printf '%s\n' '# aurora-firstboot: the root is sealed by the Secure Enclave (aurora-sep-fde).' \
+      'add_dracutmodules+=" aurora-sep "' 'aurora_sep_password_unlock="yes"' \
+      > "$dracut_conf_dir/90-aurora-sep-root.conf.new" || fail 'Writing dracut Secure Enclave configuration failed'
+    chmod 0644 "$dracut_conf_dir/90-aurora-sep-root.conf.new" || fail 'Setting mode on dracut Secure Enclave configuration failed'
+    sync "$dracut_conf_dir/90-aurora-sep-root.conf.new" || fail 'Syncing dracut Secure Enclave configuration failed'
+    mv -f "$dracut_conf_dir/90-aurora-sep-root.conf.new" "$dracut_conf_dir/90-aurora-sep-root.conf" ||
+      fail 'Installing dracut Secure Enclave configuration failed'
+    label "$dracut_conf_dir/90-aurora-sep-root.conf"
+  fi
+  if [[ -f $mkinitcpio_conf ]]; then
+    install -d -m 0755 "$mkinitcpio_conf.d" || fail "Creating $mkinitcpio_conf.d failed"
+    printf '%s\n' '# aurora-firstboot: the root is sealed by the Secure Enclave (aurora-sep-fde).' \
+      'HOOKS+=(aurora-sep)' 'AURORA_SEP_PASSWORD_UNLOCK=yes' \
+      > "$mkinitcpio_conf.d/90-aurora-sep-root.conf.new" || fail 'Writing mkinitcpio Secure Enclave configuration failed'
+    chmod 0644 "$mkinitcpio_conf.d/90-aurora-sep-root.conf.new" || fail 'Setting mode on mkinitcpio Secure Enclave configuration failed'
+    sync "$mkinitcpio_conf.d/90-aurora-sep-root.conf.new" || fail 'Syncing mkinitcpio Secure Enclave configuration failed'
+    mv -f "$mkinitcpio_conf.d/90-aurora-sep-root.conf.new" "$mkinitcpio_conf.d/90-aurora-sep-root.conf" ||
+      fail 'Installing mkinitcpio Secure Enclave configuration failed'
+  fi
+}
+
+sep_rebuild_initrd() {
+  if [[ -e $nixos_marker ]]; then
+    [[ -f $declared_sep_initrd ]] || return 1
+    return 0
+  elif command -v dracut >/dev/null 2>&1; then
+    dracut --regenerate-all --force || return 1
+  elif command -v mkinitcpio >/dev/null 2>&1; then
+    mkinitcpio -P || return 1
+  else
+    return 1
+  fi
+}
+
+# The owner whose session is shown the recovery key (aurora-recovery-key
+# --publish reads it).
+write_recovery_owner() {
+  printf '%s\n' "$1" > "$recovery_key-user.new" || fail 'Writing recovery key owner failed'
+  sync "$recovery_key-user.new" || fail 'Syncing recovery key owner failed'
+  mv -f "$recovery_key-user.new" "$recovery_key-user" || fail 'Installing recovery key owner failed'
+  label "$recovery_key-user"
+  sync "$state" || fail 'Syncing firstboot state directory failed'
+}
+
+seal_secret_dir=''
+cleanup_seal_secret() {
+  if [[ -n ${seal_secret_dir:-} ]]; then
+    rm -rf -- "${seal_secret_dir:?}"
+    seal_secret_dir=''
+  fi
+}
+
+# Verify the owner's password opens an already-sealed disk, using a private
+# 0700 directory cleaned up on return, exit or signal.
+verify_sealed_password() {
+  local password=$1 secret='' secret_base=${run_dir:-${AURORA_RUN_DIR:-/run}}
+  if [[ -d ${rekey_dir:-} && ! -L ${rekey_dir:-} ]]; then
+    secret_base=$rekey_dir
+  elif [[ ! -d $secret_base ]]; then
+    install -d -m 0755 "$secret_base" || fail 'Creating runtime directory for disk password check failed'
+  fi
+  trap 'cleanup_seal_secret; trap - TERM INT RETURN' RETURN
+  [[ -n $(trap -p EXIT) ]] || trap 'cleanup_seal_secret' EXIT
+  trap 'cleanup_seal_secret; trap - TERM; kill -TERM $$' TERM
+  trap 'cleanup_seal_secret; trap - INT; kill -INT $$' INT
+  seal_secret_dir=$(mktemp -d -- "$secret_base/aurora-seal.XXXXXX") ||
+    fail 'Creating temporary directory for disk password check failed'
+  chmod 0700 -- "$seal_secret_dir" || fail 'Securing temporary directory for disk password check failed'
+  secret=$seal_secret_dir/secret
+  printf '%s' "$password" > "$secret" || fail 'Writing temporary disk password failed'
+  "$sep_fde" test --password-file "$secret" "$device" >/dev/null ||
+    fail 'Enter the password already used for this installation to resume'
+  cleanup_seal_secret
+}
+
+# Seal the disk to the owner's password and make the recovery key, rebuild the
+# initramfs, then retire the temporary key. Sets seal_result=fallback (with
+# nothing removed) when the enclave refuses the enrolment, so the caller can
+# fall back to a passphrase without suspending errexit. Sets seal_result=sealed
+# when done. Every step can be resumed: tokens already on the disk are kept.
+seal_result=''
+seal_disk() {
+  local user=$1 password=$2 keyfile=$state/luks-key secret='' secret_base=${run_dir:-${AURORA_RUN_DIR:-/run}}
+  local initrd_run=${run_dir:-${AURORA_RUN_DIR:-/run}} user_tokens recovery_tokens
+  seal_result=''
+  if [[ -d ${rekey_dir:-} && ! -L ${rekey_dir:-} ]]; then
+    secret_base=$rekey_dir
+  elif [[ ! -d $secret_base ]]; then
+    install -d -m 0755 "$secret_base" || fail 'Creating runtime directory for disk seal failed'
+  fi
+  trap 'cleanup_seal_secret; trap - TERM INT RETURN' RETURN
+  [[ -n $(trap -p EXIT) ]] || trap 'cleanup_seal_secret' EXIT
+  trap 'cleanup_seal_secret; trap - TERM; kill -TERM $$' TERM
+  trap 'cleanup_seal_secret; trap - INT; kill -INT $$' INT
+  seal_secret_dir=$(mktemp -d -- "$secret_base/aurora-seal.XXXXXX") ||
+    fail 'Creating temporary directory for disk seal failed'
+  chmod 0700 -- "$seal_secret_dir" || fail 'Securing temporary directory for disk seal failed'
+  secret=$seal_secret_dir/secret
+  printf '%s' "$password" > "$secret" || fail 'Writing temporary disk password failed'
+  user_tokens=$(sep_tokens user "$user") || fail 'Reading Secure Enclave user tokens failed'
+  if (( user_tokens == 0 )); then
+    [[ -f $keyfile && ! -L $keyfile ]] ||
+      fail 'The temporary encryption key is unavailable; use the original setup password to resume'
+    say 'Protecting the encrypted disk with your password and the Secure Enclave...'
+    if ! "$sep_fde" enroll --user "$user" --owner --quiet --unlock-key-file "$keyfile" --password-file "$secret" "$device"; then
+      cleanup_seal_secret
+      warn 'The Secure Enclave did not accept the disk password; using a LUKS passphrase instead'
+      seal_result=fallback
+      return 0
+    fi
+  fi
+  if ! "$sep_fde" test --password-file "$secret" "$device" >/dev/null; then
+    cleanup_seal_secret
+    fail 'The Secure Enclave did not open the disk with the new password'
+  fi
+  cleanup_seal_secret
+  # One recovery key. A token whose key was never written down (a stop
+  # between the enrolment and the file) is replaced.
+  recovery_tokens=$(sep_tokens recovery) || fail 'Reading Secure Enclave recovery tokens failed'
+  if (( recovery_tokens == 0 )) || [[ ! -f $recovery_key && ! -e $recovery_shown ]]; then
+    [[ -f $keyfile && ! -L $keyfile ]] ||
+      fail 'The temporary encryption key is unavailable; use the original setup password to resume'
+    local replace=()
+    (( recovery_tokens == 0 )) || replace=(--replace)
+    rm -f -- "$recovery_key.new"
+    "$sep_fde" recovery "${replace[@]}" --quiet --unlock-key-file "$keyfile" --recovery-key-file "$recovery_key.new" "$device" ||
+      fail 'Creating the recovery key failed'
+    sync "$recovery_key.new" || fail 'Syncing the recovery key failed'
+    # Whose session shows it, written before the key takes its final name:
+    # a key in place is a key ready to hand over.
+    write_recovery_owner "$user"
+    mv -f "$recovery_key.new" "$recovery_key" || fail 'Installing the recovery key failed'
+    label "$recovery_key"
+    sync "$state" || fail 'Syncing firstboot state directory failed'
+  fi
+  # A key in place from an older interrupted run still gets its owner.
+  [[ ! -f $recovery_key || -f $recovery_key-user ]] || write_recovery_owner "$user"
+  if [[ ! -e $recovery_shown ]]; then
+    "$sep_fde" test --recovery-key-file "$recovery_key" "$device" >/dev/null ||
+      fail 'The recovery key did not open the disk'
+  fi
+  # Configure and rebuild the initramfs under the same lock as
+  # sync_initrd_keymap BEFORE removing the temporary keyslot, so an initrd
+  # rebuild failure or power loss never locks out the disk and a concurrent
+  # keymap rebuild cannot overwrite the SEP-enabled initrd.
+  [[ -d $initrd_run ]] || install -d -m 0755 "$initrd_run" || fail 'Creating runtime directory for initramfs lock failed'
+  exec 8> "$initrd_run/aurora-initrd-keymap.lock" || fail 'Opening initramfs rebuild lock failed'
+  flock 8 || { exec 8>&-; fail 'Acquiring initramfs rebuild lock failed'; }
+  sep_initrd_config
+  if ! sep_rebuild_initrd; then
+    exec 8>&-
+    fail 'Rebuilding the initramfs for Secure Enclave unlock failed; keeping the temporary key'
+  fi
+  exec 8>&-
+  # The temporary key's slot goes last; aurora-sep-fde refuses unless a
+  # password token and a recovery token exist, and never removes a token's
+  # or the recovery key's own slot.
+  local keycopy
+  for keycopy in "$state/luks-key" "$boot_key"; do
+    [[ -f $keycopy && ! -L $keycopy ]] || continue
+    [[ -n $(key_file_slot "$keycopy") ]] || continue
+    "$sep_fde" remove-passphrase --quiet --unlock-key-file "$keycopy" "$device" ||
+      fail 'Removing the temporary encryption key failed'
+    [[ -z $(key_file_slot "$keycopy") ]] || fail 'The temporary encryption key is still usable'
+  done
+  printf 'sealed\n' > "$sealed_marker.new" || fail 'Writing sealed marker failed'
+  sync "$sealed_marker.new" || fail 'Syncing sealed marker failed'
+  mv -f "$sealed_marker.new" "$sealed_marker" || fail 'Installing sealed marker failed'
+  label "$sealed_marker"
+  sync "$state" || fail 'Syncing firstboot state directory failed'
+  printf 'format=1\nphase=finished\npartition=%s\nluks_uuid=%s\n' "$partition" "$uuid" > "$journal.new" ||
+    fail 'Writing root preparation journal failed'
+  sync "$journal.new" || fail 'Syncing root preparation journal failed'
+  mv -f "$journal.new" "$journal" || fail 'Installing root preparation journal failed'
+  label "$journal"
+  sync "$boot_dir/omarchy" || fail 'Syncing boot directory failed'
+  phase=finished
+  retire_key_files
+  if (( ! ${defer_rekeyed_marker:-0} )); then
+    printf 'rekeyed\n' > "$state/disk-rekeyed.new" || fail 'Writing rekeyed marker failed'
+    sync "$state/disk-rekeyed.new" || fail 'Syncing rekeyed marker failed'
+    mv -f "$state/disk-rekeyed.new" "$state/disk-rekeyed" || fail 'Installing rekeyed marker failed'
+    label "$state/disk-rekeyed"
+    sync "$state" || fail 'Syncing firstboot state directory failed'
+  fi
+  seal_result=sealed
+}
+
+# The owner's password protects the disk: sealed by the Secure Enclave where
+# it can open the root at boot, else as a LUKS passphrase.
+protect_disk_for() {
+  local user=$1 password=$2
+  seal_result=''
+  if [[ -n $user ]] && { disk_sealed || sep_root_capable; }; then
+    seal_disk "$user" "$password"
+    if [[ $seal_result == sealed ]]; then
+      log "the Secure Enclave now unlocks the disk with the password of $user; a recovery key was made"
+      return 0
+    fi
+  fi
+  if ! disk_sealed; then
+    protect_disk "$password"
+  fi
+  [[ -z $user || ! -f $recovery_key || -f $recovery_key-user ]] || write_recovery_owner "$user"
 }
 
 # Arch's sudoers does not enable the wheel group; the owner is created in it.
@@ -585,9 +965,13 @@ is_owner() {
   getent passwd "$1" | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ { found = 1 } END { exit !found }'
 }
 
-# While the disk still opens with its temporary key, the owner signs in with
-# a password: the gate fails the owner's automatic login.
-rekey_pending() { ! disk_rekeyed && [[ -f $state/desktop && ! -f $state/pending && -f $state/luks-key ]]; }
+# While the disk still opens with its temporary key, or a desktop rekey was
+# interrupted before finalizing markers and enabling recovery-key handoff, the
+# owner signs in with a password: the gate fails the owner's automatic login.
+rekey_pending() {
+  ! disk_rekeyed && [[ -f $state/desktop && ! -f $state/pending ]] &&
+    [[ -f $state/luks-key || -f $state/rekey-in-progress || ( -f $state/recovery-key && ! -e $state/recovery-key-shown ) ]]
+}
 
 # Called by pam_exec. With --gate it only decides an automatic login.
 # Otherwise it reads the password from stdin, checks it and hands it to
@@ -619,6 +1003,8 @@ password_hook() {
   install -d -m 0700 "$rekey_dir"
   printf '%s' "$password" > "$rekey_dir/password.new"
   unset password
+  printf '%s\n' "$user" > "$rekey_dir/user.new"
+  mv -f "$rekey_dir/user.new" "$rekey_dir/user"
   mv -f "$rekey_dir/password.new" "$rekey_dir/password"
   log "rekeying the disk with the password of $user ($type)"
   systemctl start --no-block aurora-disk-rekey.service
@@ -647,29 +1033,65 @@ retire_declared_hooks() {
   fi
 }
 
+# The owner sees the recovery key once, in their session: the handoff starts
+# the session's display (aurora-recovery-key-show.path), and the owner's
+# confirmation the cleanup. Until the owner has confirmed, every start hands
+# it over again; both units stop by themselves once it was shown.
+enable_recovery_key_handoff() {
+  local user=${1:-}
+  [[ -f $recovery_key && ! -L $recovery_key && ! -e $recovery_shown ]] || return 0
+  [[ -z $user || -f $recovery_key-user ]] || write_recovery_owner "$user"
+  [[ -e ${nixos_marker:-/etc/NIXOS} ]] || systemctl enable aurora-recovery-key.service aurora-recovery-key-done.path 2>/dev/null || true
+  systemctl start --no-block aurora-recovery-key-done.path aurora-recovery-key.service 2>/dev/null || true
+}
+
 # aurora-disk-rekey.service: enroll the owner's password, retire the
-# temporary key, then remove the PAM hooks.
+# temporary key, enable recovery-key handoff, mark the rekey complete, then
+# remove the PAM hooks.
 rekey_from_owner_password() {
-  local password=''
-  exec 9> /run/aurora-disk-rekey.lock
+  local password='' user='' defer_rekeyed_marker=1
+  trap 'cleanup_seal_secret' EXIT
+  exec 9> "${run_dir:-/run}/aurora-disk-rekey.lock"
   flock 9
   [[ -f $rekey_dir/password && ! -L $rekey_dir/password ]] || return 0
+  if ! disk_rekeyed; then
+    printf 'rekeying\n' > "$state/rekey-in-progress.new"
+    sync "$state/rekey-in-progress.new"
+    mv -f "$state/rekey-in-progress.new" "$state/rekey-in-progress"
+    label "$state/rekey-in-progress"
+    sync "$state"
+  fi
   password=$(<"$rekey_dir/password")
   rm -f -- "$rekey_dir/password"
+  if [[ -f $rekey_dir/user && ! -L $rekey_dir/user ]]; then
+    user=$(<"$rekey_dir/user")
+    rm -f -- "$rekey_dir/user"
+    is_owner "$user" || user=''
+  fi
   read_journal
   if disk_needs_password; then
     follow_desktop_keyboard
-    protect_disk "$password"
+    protect_disk_for "$user" "$password"
     log 'the owner password now unlocks the disk; the temporary key is gone'
   fi
+  enable_recovery_key_handoff "$user"
   unset password
+  if [[ $phase != declined ]] && ! disk_needs_password && ! disk_rekeyed; then
+    printf 'rekeyed\n' > "$state/disk-rekeyed.new" || fail 'Writing rekeyed marker failed'
+    sync "$state/disk-rekeyed.new" || fail 'Syncing rekeyed marker failed'
+    mv -f "$state/disk-rekeyed.new" "$state/disk-rekeyed" || fail 'Installing rekeyed marker failed'
+    label "$state/disk-rekeyed"
+    sync "$state" || fail 'Syncing firstboot state directory failed'
+  fi
+  rm -f -- "$state/rekey-in-progress"
+  sync "$state"
   disarm_password_hooks
   retire_declared_hooks
   # Rebuilding an initrd takes a while; it runs on its own, and again
   # whenever vconsole.conf changes (aurora-initrd-keymap.path).
   # NixOS rebuilds its initrd with the system. Elsewhere a unit that cannot
   # be queued leaves the unlock prompt on the old keymap: say so.
-  [[ -e /etc/NIXOS ]] || systemctl start --no-block aurora-initrd-keymap.service ||
+  [[ -e ${nixos_marker:-/etc/NIXOS} ]] || systemctl start --no-block aurora-initrd-keymap.service ||
     warn 'could not queue aurora-initrd-keymap.service; run "aurora-firstboot --sync-initrd-keymap" so the disk password prompt uses this keymap'
 }
 
@@ -717,6 +1139,8 @@ setup_desktop() {
   printf 'desktop\n' > "$state/desktop"
   label "$state/desktop"
   sync "$state/desktop"
+  # No account exists yet to show it to later: show it now, here.
+  [[ $follow == account || ! -f $recovery_key ]] || "$(dirname -- "${BASH_SOURCE[0]}")/aurora-recovery-key" --console
   rm -- "$state/pending"
   sync "$state"
   [[ $follow == account ]] || say 'Starting setup...'
@@ -774,8 +1198,19 @@ setup_text() {
   # setup can never leave the account and the disk with different passwords.
   # After a desktop setup protected the disk, the account password is free.
   read_journal
+  local seal=0
   if [[ ! -e $state/desktop && $phase != declined ]]; then
-    protect_disk "$password"
+    if disk_sealed && ! disk_needs_password && disk_rekeyed; then
+      verify_sealed_password "$password"
+    elif disk_sealed; then
+      seal=1
+    elif disk_needs_password && sep_root_capable; then
+      # The enclave seals to a user's key bag, so the account comes first;
+      # its password is set only after the disk takes it.
+      seal=1
+    else
+      protect_disk "$password"
+    fi
   fi
 
   # A resumed setup reuses an account an interrupted run already created.
@@ -788,6 +1223,13 @@ setup_text() {
   uid=$(id -u "$username")
   (( uid >= 1000 && uid < 60000 )) || fail 'Owner account has an unexpected user ID'
   usermod --append --groups wheel "$username"
+  if (( seal )); then
+    seal_result=''
+    seal_disk "$username" "$password"
+    if [[ $seal_result != sealed ]]; then
+      protect_disk "$password"
+    fi
+  fi
   printf '%s:%s\n' "$username" "$password" | chpasswd
   unset password
   label -R "/home/$username" /etc/passwd /etc/shadow /etc/group
@@ -799,6 +1241,7 @@ setup_text() {
   label /etc/hostname
   printf '%s\n' "$hostname" > /proc/sys/kernel/hostname
   allow_wheel
+  install_authorized_key "$username"
 
   if [[ -e /etc/NIXOS ]]; then
     [[ -f /etc/nixos/owner.nix ]] || fail 'The installed NixOS machine configuration is missing'
@@ -827,9 +1270,145 @@ EOF
   local account_files=(/etc/passwd /etc/shadow /etc/group)
   [[ ! -e /etc/gshadow ]] || account_files+=(/etc/gshadow)
   sync "$state/complete" "${account_files[@]}"
+  # The recovery key is shown once, here, before anyone signs in.
+  [[ ! -f $recovery_key ]] || "$(dirname -- "${BASH_SOURCE[0]}")/aurora-recovery-key" --console
   rm -- "$state/pending"
   sync "$state"
   printf '\nAurora setup is complete. Sign in as %s.\n' "$username"
+}
+
+# BEGIN authorized_key
+# Optional SSH public key handed over from install.conf on the target ESP.
+# Only plain single-line OpenSSH public keys (<type> <base64>[ <comment>])
+# without options prefixes are accepted; an invalid line is warned and skipped.
+install_conf=$esp_dir/omarchy/install.conf
+read_authorized_key() {
+  local key='' line
+  [[ -f $install_conf && ! -L $install_conf ]] || return 1
+  while IFS= read -r line || [[ -n $line ]]; do
+    case $line in
+      authorized_key=*) key=${line#authorized_key=} ;;
+    esac
+  done < "$install_conf"
+  [[ -n $key ]] || return 1
+  if ! python3 -I - "$key" <<'PY'
+import base64, re, struct, sys
+
+key = sys.argv[1]
+allowed = {
+    "ssh-ed25519",
+    "sk-ssh-ed25519@openssh.com",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+    "ssh-rsa",
+}
+raw_utf8 = key.encode("utf-8")
+if not key or len(raw_utf8) > 1024 or key[0] == " " or key[-1] == " ":
+    sys.exit(1)
+if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in key):
+    sys.exit(1)
+parts = key.split(" ", 2)
+if len(parts) < 2:
+    sys.exit(1)
+key_type, blob_text = parts[0], parts[1]
+if key_type not in allowed or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", blob_text):
+    sys.exit(1)
+try:
+    blob = base64.b64decode(blob_text.encode("ascii"), validate=True)
+except Exception:
+    sys.exit(1)
+if len(blob) <= 4:
+    sys.exit(1)
+type_len = struct.unpack(">I", blob[:4])[0]
+if type_len != len(key_type) or len(blob) <= 4 + type_len or blob[4:4 + type_len] != key_type.encode("ascii"):
+    sys.exit(1)
+if len(parts) == 3 and not parts[2]:
+    sys.exit(1)
+PY
+  then
+    warn "ignoring invalid authorized_key in $install_conf"
+    return 1
+  fi
+  printf '%s\n' "$key"
+}
+
+install_authorized_key() {
+  local user=$1 key entry uid gid home ssh_dir auth_keys
+  key=$(read_authorized_key) || return 0
+  entry=$(getent passwd "$user" 2>/dev/null) || return 0
+  IFS=':' read -r _ _ uid gid _ home _ <<< "$entry"
+  if [[ -z $home || ! -d $home || -L $home ]]; then
+    warn "cannot install authorized_key: home directory for $user is unavailable"
+    return 0
+  fi
+  ssh_dir=$home/.ssh
+  auth_keys=$ssh_dir/authorized_keys
+  if [[ -L $ssh_dir || ( -e $ssh_dir && ! -d $ssh_dir ) ]]; then
+    warn "cannot install authorized_key: $ssh_dir is not a directory"
+    return 0
+  fi
+  if [[ -L $auth_keys || ( -e $auth_keys && ! -f $auth_keys ) ]]; then
+    warn "cannot install authorized_key: $auth_keys is not a regular file"
+    return 0
+  fi
+  install -d -m 0700 "$ssh_dir"
+  if [[ ! -f $auth_keys ]] || ! grep -qxF -- "$key" "$auth_keys"; then
+    if [[ -s $auth_keys && $(tail -c 1 "$auth_keys" | wc -l) -eq 0 ]]; then
+      printf '\n' >> "$auth_keys"
+    fi
+    printf '%s\n' "$key" >> "$auth_keys"
+  fi
+  chmod 0600 "$auth_keys"
+  if [[ $(id -u) -eq 0 ]]; then
+    chown "$uid:$gid" "$ssh_dir" "$auth_keys"
+  fi
+  label "$ssh_dir" "$auth_keys"
+  sync "$auth_keys" "$ssh_dir"
+  log "installed authorized_key for $user from $install_conf"
+}
+# END authorized_key
+
+# Pre-provisioned wheel owner: accept the existing wheel account without
+# running the interactive account-creation wizard. An encrypted disk still
+# retires its temporary key through PAM hooks on a graphical desktop or a
+# disk-password prompt on the console.
+setup_preprovisioned() {
+  local follow=${1:-} owner='' password=''
+  prepare
+  read_journal
+  owner=$(wheel_owner) || fail 'Pre-provisioned wheel owner account is missing'
+  if disk_needs_password; then
+    if [[ $follow == account ]]; then
+      arm_password_hooks || fail 'The desktop sign-in cannot set the disk password'
+      printf 'desktop\n' > "$state/desktop"
+      label "$state/desktop"
+      sync "$state/desktop"
+    else
+      ask_disk_password
+      protect_disk "$password"
+      unset password
+    fi
+  fi
+  allow_wheel
+  install_authorized_key "$owner"
+  printf '%s\n' "$owner" > "$state/complete"
+  label "$state/complete"
+  sync "$state/complete"
+  if [[ $follow != account && -f ${recovery_key:-$state/recovery-key} && ! -L ${recovery_key:-$state/recovery-key} && ! -e ${recovery_shown:-$state/recovery-key-shown} ]]; then
+    [[ -f ${recovery_key:-$state/recovery-key}-user ]] || write_recovery_owner "$owner"
+    if [[ -t 0 ]]; then
+      "$(dirname -- "${BASH_SOURCE[0]}")/aurora-recovery-key" --console
+    fi
+    if [[ -f ${recovery_key:-$state/recovery-key} && ! -e ${recovery_shown:-$state/recovery-key-shown} ]]; then
+      [[ -e ${nixos_marker:-/etc/NIXOS} ]] ||
+        systemctl enable aurora-recovery-key.service aurora-recovery-key-done.path 2>/dev/null || true
+      systemctl start --no-block aurora-recovery-key-done.path aurora-recovery-key.service 2>/dev/null || true
+    fi
+  fi
+  rm -- "$state/pending"
+  sync "$state"
 }
 
 # Each attempt runs as its own process: errexit stays in force there, and a
@@ -839,6 +1418,8 @@ if [[ ${1:-} == --attempt ]]; then
   case ${2:-text} in
     account) setup_desktop account ;;
     desktop) setup_desktop ;;
+    preprovisioned-account) setup_preprovisioned account ;;
+    preprovisioned | preprovisioned-disk) setup_preprovisioned ;;
     *) setup_text ;;
   esac
   exit 0
@@ -853,6 +1434,26 @@ mode=$(choose_mode)
 # The account password the desktop's setup sets also unlocks the disk, so
 # nothing is asked on the splash.
 [[ $mode != desktop ]] || ! password_hooks_available || mode=account
+if [[ $mode == preprovisioned ]]; then
+  # Peek at whether the disk still needs a password (or still has an unshown
+  # recovery key from an interrupted console setup) without failing before the
+  # retry loop; when a password is needed, prefer PAM hooks on a graphical
+  # desktop.
+  pre_phase=$(setting "$journal" phase 2>/dev/null || true)
+  if [[ -n $pre_phase && $pre_phase != declined ]] &&
+     [[ $pre_phase != finished || -e $state/luks-key || -e $boot_key ]]; then
+    pre_target=$(systemctl show --property=Id --value default.target 2>/dev/null || true)
+    if ! text_requested && [[ $pre_target == graphical.target ]] &&
+       systemctl cat display-manager.service >/dev/null 2>&1 &&
+       password_hooks_available; then
+      mode=preprovisioned-account
+    else
+      mode=preprovisioned-disk
+    fi
+  elif [[ -f $recovery_key && ! -L $recovery_key && ! -e $recovery_shown ]]; then
+    mode=preprovisioned-disk
+  fi
+fi
 log "first-boot mode: $mode"
 quiet_console
 trap restore_console EXIT
@@ -860,6 +1461,9 @@ trap restore_console EXIT
 # system has started, so nothing is ever asked on it: the text wizard and a
 # desktop that must ask for a disk password use the console.
 if [[ $mode == text || $mode == desktop ]]; then
+  release_splash
+  show_text_console
+elif [[ $mode == preprovisioned-disk ]]; then
   release_splash
   show_text_console
 fi
