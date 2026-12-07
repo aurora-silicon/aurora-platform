@@ -426,6 +426,17 @@ class UsbGadget(unittest.TestCase):
         self.assertRegex(self.nm_profile()[1], r'\[ipv4\]\nmethod=shared')
         self.assertIn('\nzone=aurora-usb-share\n', self.nm_profile()[1])
 
+    def test_networkmanager_shared_with_legacy_zone(self):
+        self.udc('a.usb')
+        (self.run_dir / 'NetworkManager').mkdir()
+        self.config('IPV4=shared\nFIREWALL_ZONE=aurora-usb-gadget\n')
+        self.run_gadget('up')
+        self.assertIn('\nzone=aurora-usb-share\n', self.nm_profile()[1])
+        self.run_gadget('down')
+        self.config('IPV4=shared\nFIREWALL_ZONE=work\n')
+        self.run_gadget('up')
+        self.assertIn('\nzone=work\n', self.nm_profile()[1])
+
     def test_networkd(self):
         self.udc('a.usb')
         (self.run_dir / 'systemd/netif').mkdir(parents=True)

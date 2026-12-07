@@ -67,7 +67,8 @@ To log in over the network, the Mac must run an SSH server. On Fedora:
 `sudo systemctl enable --now sshd`. Under NetworkManager the interface goes in
 the firewalld zone `aurora-usb-gadget` for SSH, mDNS and ICMP without
 forwarding. `IPV4=shared` selects `aurora-usb-share`, which also allows DHCP,
-DNS and forwarding. `FIREWALL_ZONE` overrides the automatic choice.
+DNS and forwarding. `FIREWALL_ZONE` overrides the automatic choice. A retained
+`FIREWALL_ZONE=aurora-usb-gadget` setting follows the selected IPv4 mode.
 `firewall-cmd --get-active-zones` shows it. To offer more, for example a web
 server: `sudo firewall-cmd --permanent --zone=aurora-usb-gadget
 --add-service=http && sudo firewall-cmd --reload`. systemd-networkd sets no

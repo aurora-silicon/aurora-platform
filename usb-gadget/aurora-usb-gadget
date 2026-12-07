@@ -292,6 +292,11 @@ write_network() {
     case $ipv4 in shared) method=shared ;; off|none|disabled) method=disabled ;; esac
     [[ $method == shared ]] && default_zone=aurora-usb-share
     zone=${CFG[FIREWALL_ZONE]:-$default_zone}
+    # Preserve sharing when an upgrade retains the old shipped zone setting.
+    if [[ $method == shared && $zone == aurora-usb-gadget ]]; then
+      log "using $default_zone in place of the legacy sharing zone"
+      zone=$default_zone
+    fi
     # firewalld zone names are letters, digits, '_' and '-'; anything else
     # would corrupt the profile, so use the default zone instead.
     if [[ ! $zone =~ ^[A-Za-z0-9_-]{1,17}$ ]]; then
