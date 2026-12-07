@@ -123,9 +123,9 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   update-m1n1 writes. The signature then covers the keys, so Stage 1 checks them with the rest. Signing is refused
   unless the Stage 2 holds exactly one such region, well formed; without UEFI keys the region is left empty, with a
   warning, and under an enforcing Stage 1 that U-Boot boots nothing.
-  Also refused (and `stage2 hook` leaves Stage 2 unsigned, or fails under `STAGE2_SIGN=yes`) when this Mac's Stage 1
+  Every file (Stage 2 and a staged `.next`) is checked before any is written. Also refused (and `stage2 hook` leaves Stage 2 unsigned, or fails under `STAGE2_SIGN=yes`) when this Mac's Stage 1
   (`asahi,m1n1-stage1-version`) is older than aura 1.0.0b11 and the Stage 2 does not step over an image trailer
-  (aura#710): such a Stage 1 appends its ESP, NVMe and trial lines after the trailer, and an older Stage 2 stops there.
+  (aura#710; it looks for the line aura#711 logs, or #710's own): such a Stage 1 appends its ESP, NVMe and trial lines after the trailer, and an older Stage 2 stops there.
 - `stage2 verify [--path P]`: each file's verdict against `stage2.pub` and what its U-Boot seed holds (`owner keys`,
   `empty`, `none` or `unreadable`); exit 1 unless all verify.
 - `stage2 hook IN OUT`: for updaters (update-m1n1's `bootchain.py`): write `IN` to `OUT`, signed when Stage 2

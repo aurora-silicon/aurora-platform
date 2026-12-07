@@ -1407,7 +1407,8 @@ class Stage1Tests(TempCase):
         version = fx.root / 'proc/device-tree/chosen/asahi,m1n1-stage1-version'
         boot = fx.esp / 'm1n1/boot.bin'
         stops = stage2_image()
-        steps = stage2_image(lines=b'chosen.x=1\n' + sb.TRAILER_SKIP)
+        steps = stage2_image(lines=b'chosen.x=1\n' + sb.TRAILER_SKIP[1])
+        steps_off = stage2_image(lines=b'chosen.x=1\n' + sb.TRAILER_SKIP[0])
         src, dst = fx.root / 'in.bin', fx.root / 'out.bin'
         for v in ('1.0.0b10-gdab56f2f', '0.9.4'):
             with self.subTest(stage1=v):
@@ -1422,10 +1423,21 @@ class Stage1Tests(TempCase):
                 r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
                 self.assertEqual((r.returncode, dst.read_bytes()), (0, stops), r.stderr)
                 self.assertIn('left unsigned', r.stdout)
-                boot.write_bytes(steps)
-                r = fx.run('stage2', 'sign')
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertIsNotNone(sb.read_trailer(boot.read_bytes()))
+                for ok in (steps, steps_off):
+                    boot.write_bytes(ok)
+                    r = fx.run('stage2', 'sign')
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIsNotNone(sb.read_trailer(boot.read_bytes()))
+        # A staged .next that would strand the Mac: nothing is written, the active image either.
+        version.write_bytes(b'1.0.0b10-gdab56f2f\0')
+        boot.write_bytes(steps)
+        nxt = fx.esp / 'm1n1/boot.bin.next'
+        nxt.write_bytes(stops)
+        r = fx.run('stage2', 'sign')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('boot.bin.next', r.stderr)
+        self.assertEqual((boot.read_bytes(), nxt.read_bytes()), (steps, stops))
+        nxt.unlink()
         fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SIGN=yes\n')
         version.write_bytes(b'1.0.0b10-gdab56f2f\0')
         src.write_bytes(stops)

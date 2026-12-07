@@ -1399,9 +1399,11 @@ def stage2_target(sysobj, cfg, args):
     return os.path.join(sysobj.esp(cfg), STAGE2_CONFINED if uses_execute_window(chip) else STAGE2_STANDARD)
 
 
-# Text an aura Stage 2 with aura#710 prints when it steps over an image trailer to the lines a
-# Stage 1 appended after it. Older Stage 2s stop reading at the trailer.
-TRAILER_SKIP = b'skipping an image trailer after the signed payloads'
+# Text an ESP Stage 2 that steps over an image trailer to the lines a Stage 1 appended after it
+# prints: payload.c's line (aura#711, every ESP Stage 2 build) or secboot.c's (aura#710, builds
+# with a boot policy). Older Stage 2s stop reading at the trailer.
+TRAILER_SKIP = (b'Found an image trailer, reading the loader lines after it',
+                b'skipping an image trailer after the signed payloads')
 
 
 def stage1_before_trailer(sysobj):
@@ -1422,7 +1424,7 @@ def stage1_before_trailer(sysobj):
 def trailer_strands(sysobj, data):
     """Why signing this Stage 2 would strand the Mac, or None."""
     s1 = stage1_before_trailer(sysobj)
-    if s1 and TRAILER_SKIP not in data:
+    if s1 and not any(m in data for m in TRAILER_SKIP):
         return (f'this Mac\'s Stage 1 ({s1}) is older than image trailers and appends its lines after '
                 'them, and this Stage 2 stops reading at the trailer: signed, it would lose the ESP and '
                 'NVMe lines and not boot. Update Stage 2 to an aura that steps over the trailer (aura#710) '
@@ -1437,16 +1439,20 @@ def cmd_stage2_sign(sysobj, cfg, args):
     secver = stage2_secver(cfg)
     target = stage2_target(sysobj, cfg, args)
     paths = [target] + [p for p in (target + '.next',) if os.path.exists(p) and not args.path]
+    images = []
+    # Check every file before writing any, so a refusal leaves all of them as they were.
     for p in paths:
         if not os.path.exists(p):
             raise Refusal(f'{p} does not exist.')
         with open(p, 'rb') as f:
             data = f.read()
-        if TRAILER not in data[:-16] and b'aurora,boot-security-v1' not in data:
-            warn(f'{p} looks older than aura 1.0.0b11: it neither skips a trailer nor writes the boot record')
         why = trailer_strands(sysobj, data)
         if why:
             raise Refusal(f'{p}: {why}')
+        images.append((p, data))
+    for p, data in images:
+        if TRAILER not in data[:-16] and b'aurora,boot-security-v1' not in data:
+            warn(f'{p} looks older than aura 1.0.0b11: it neither skips a trailer nor writes the boot record')
         out = sign_stage2_bytes(sysobj, cfg, args, data, key, secver)
         if out == data:
             print(f'{p}: already signed with this key (key id {trailer_key_id(out)}, secver {secver})')
