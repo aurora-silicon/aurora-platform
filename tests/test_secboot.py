@@ -204,7 +204,7 @@ class CmdlineTests(TempCase):
             self.assertIsNotNone(sb.refused(token, True), token)
 
     def test_verity_cannot_be_switched_off_or_weakened(self):
-        for token in ('systemd.verity=0', 'systemd.verity=no', 'rd.systemd.verity=false', 'systemd.verity=off',
+        for token in ('systemd.verity=0', 'systemd.verity=no', 'rd.systemd.verity=false', 'systemd.verity=off', 'systemd.verity=f', 'systemd.verity=F',
                       'systemd.verity_usr_options=ignore-corruption',
                       'systemd.verity-root-options=panic-on-corruption,ignore-zero-blocks',
                       'rd.systemd.verity_usr_options=ignore_corruption'):

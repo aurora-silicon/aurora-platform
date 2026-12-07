@@ -83,7 +83,7 @@ LAB_KEYS = ('panic', 'systemd.watchdog_sec')
 VERITY_SWITCH = ('systemd.verity', 'rd.systemd.verity')
 VERITY_OPTIONS = ('systemd.verity_', 'rd.systemd.verity_')
 VERITY_WEAK = ('ignore-corruption', 'ignore_corruption', 'ignore-zero-blocks', 'ignore_zero_blocks')
-OFF_WORDS = ('0', 'no', 'n', 'false', 'off')
+OFF_WORDS = ('0', 'no', 'n', 'false', 'f', 'off')  # systemd parse_boolean()'s false words
 DROPPED_FROM_PROC = ('BOOT_IMAGE', 'initrd')
 
 
