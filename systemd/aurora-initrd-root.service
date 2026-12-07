@@ -16,6 +16,8 @@ Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
+# Possess the root user keyring so its cache keys can be expired or revoked.
+KeyringMode=shared
 RemainAfterExit=yes
 TimeoutStartSec=infinity
 ExecStartPre=-/usr/bin/modprobe apple_wdt
