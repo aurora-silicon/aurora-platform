@@ -1346,7 +1346,7 @@ def uboot_image(size=None):
 def stage2_image(old=False, lines=b'chosen.x=1\n', uboot='gzip'):
     """An aura Stage 2 laid out like the build (footprint = image size, STACKBOT at its end); a
     current one holds the measure line format string in its code, as aura's does. U-Boot follows
-    the DTBs gzipped, as update-m1n1 writes it."""
+    the DTBs gzipped, as update-aura writes it."""
     head = bytearray(0x10000)
     head[0x808:0x810] = b'AURALOAD'
     struct.pack_into('<IIQ', head, 0x810, 1, 1, len(head))
@@ -1765,6 +1765,36 @@ class Stage1Tests(TempCase):
                 boot.write_bytes(stops)
                 self.assertEqual(fx.run('stage2', 'sign').returncode, 0, v)
 
+    def test_stage1_version_prefers_aurora_property_with_legacy_fallback(self):
+        fx = self.ready()
+        chosen = fx.root / 'proc/device-tree/chosen'
+        new_prop = chosen / 'aurora,aura-stage1-version'
+        old_prop = chosen / 'asahi,m1n1-stage1-version'
+        boot = fx.esp / 'm1n1/boot.bin'
+        stops = stage2_image()
+        # Preferred aurora,aura-stage1-version alone (post-rename aura) refuses pre-trailer Stage 1.
+        old_prop.unlink(missing_ok=True)
+        new_prop.write_bytes(b'1.0.0b10-gdab56f2f\0')
+        boot.write_bytes(stops)
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 1)
+        # Preferred aurora,aura-stage1-version wins over legacy when both exist.
+        old_prop.write_bytes(b'1.0.0b17\0')
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 1)
+        new_prop.write_bytes(b'1.0.0b20\0')
+        old_prop.write_bytes(b'1.0.0b10\0')
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 0)
+        # Empty/NUL/whitespace preferred property does not mask a legacy pre-trailer Stage 1.
+        for blank in (b'', b'\0', b'   \n\0'):
+            with self.subTest(blank=blank):
+                new_prop.write_bytes(blank)
+                old_prop.write_bytes(b'1.0.0b10\0')
+                boot.write_bytes(stops)
+                self.assertEqual(fx.run('stage2', 'sign').returncode, 1)
+        # Trailing garbage after first NUL does not defeat version parsing.
+        new_prop.write_bytes(b'1.0.0b10\0trailing-bytes')
+        old_prop.unlink()
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 1)
+
     def test_stage2_hook(self):
         fx = self.ready()
         src, dst = fx.root / 'in.bin', fx.root / 'out.bin'
@@ -1773,7 +1803,7 @@ class Stage1Tests(TempCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('signed', r.stdout)
         self.assertEqual(sb.read_trailer(dst.read_bytes())[0], len(src.read_bytes()))
-        # Deterministic: the same input gives the same bytes (update-m1n1 compares them).
+        # Deterministic: the same input gives the same bytes (update-aura compares them).
         first = dst.read_bytes()
         fx.run('stage2', 'hook', '/in.bin', '/out.bin')
         self.assertEqual(dst.read_bytes(), first)
