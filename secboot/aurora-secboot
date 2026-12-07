@@ -77,6 +77,13 @@ SET_BY_SECURE_PATH = ('lockdown', 'module.sig_enforce', 'efi',
 # Bare words that systemd reads as rescue.target or emergency.target.
 REFUSED_WORD = ('single', 'emergency', 'rescue', 's', 'S', '1', '-s', '-b')
 LAB_KEYS = ('panic', 'systemd.watchdog_sec')
+# dm-verity: a hash on the signed command line (usrhash=, roothash=) only protects when
+# verification stays on and refuses corrupted blocks. Drop the switches that turn it off and
+# the options that let corruption through.
+VERITY_SWITCH = ('systemd.verity', 'rd.systemd.verity')
+VERITY_OPTIONS = ('systemd.verity_', 'rd.systemd.verity_')
+VERITY_WEAK = ('ignore-corruption', 'ignore_corruption', 'ignore-zero-blocks', 'ignore_zero_blocks')
+OFF_WORDS = ('0', 'no', 'n', 'false', 'off')
 DROPPED_FROM_PROC = ('BOOT_IMAGE', 'initrd')
 
 
@@ -425,6 +432,12 @@ def refused(token, lab):
     if token in REFUSED_WORD:
         return 'starts a rescue or emergency shell'
     key = token.split('=', 1)[0].replace('-', '_')
+    value = token.split('=', 1)[1] if '=' in token else ''
+    if key in VERITY_SWITCH and value.lower() in OFF_WORDS:
+        return 'turns dm-verity off'
+    if key.startswith(VERITY_OPTIONS) and key.endswith('_options') and \
+            any(o.strip() in VERITY_WEAK for o in value.split(',')):
+        return 'lets dm-verity accept corrupted blocks'
     if key.startswith('sysctl.'):
         key = key.replace('/', '.')
     if lab and key in LAB_KEYS:
@@ -1386,6 +1399,37 @@ def stage2_target(sysobj, cfg, args):
     return os.path.join(sysobj.esp(cfg), STAGE2_CONFINED if uses_execute_window(chip) else STAGE2_STANDARD)
 
 
+# Text an aura Stage 2 with aura#710 prints when it steps over an image trailer to the lines a
+# Stage 1 appended after it. Older Stage 2s stop reading at the trailer.
+TRAILER_SKIP = b'skipping an image trailer after the signed payloads'
+
+
+def stage1_before_trailer(sysobj):
+    """The running Stage 1's version when it is older than image trailers (aura 1.0.0b11), else None.
+
+    Such a Stage 1 appends its lines (ESP, NVMe hand-over, trial) after the whole Stage 2 file,
+    that is after a trailer."""
+    v = dt_str(sysobj, '/chosen/asahi,m1n1-stage1-version') or ''
+    m = re.match(r'v?(\d+)\.(\d+)\.(\d+)(?:b(\d+))?', v)
+    if not m:
+        return None
+    base = tuple(int(x) for x in m.group(1, 2, 3))
+    beta = int(m.group(4)) if m.group(4) else None
+    old = base < (1, 0, 0) or (base == (1, 0, 0) and beta is not None and beta < 11)
+    return v if old else None
+
+
+def trailer_strands(sysobj, data):
+    """Why signing this Stage 2 would strand the Mac, or None."""
+    s1 = stage1_before_trailer(sysobj)
+    if s1 and TRAILER_SKIP not in data:
+        return (f'this Mac\'s Stage 1 ({s1}) is older than image trailers and appends its lines after '
+                'them, and this Stage 2 stops reading at the trailer: signed, it would lose the ESP and '
+                'NVMe lines and not boot. Update Stage 2 to an aura that steps over the trailer (aura#710) '
+                'or update Stage 1 first.')
+    return None
+
+
 def cmd_stage2_sign(sysobj, cfg, args):
     key, why = stage2_signing(sysobj, cfg)
     if key is None:
@@ -1400,6 +1444,9 @@ def cmd_stage2_sign(sysobj, cfg, args):
             data = f.read()
         if TRAILER not in data[:-16] and b'aurora,boot-security-v1' not in data:
             warn(f'{p} looks older than aura 1.0.0b11: it neither skips a trailer nor writes the boot record')
+        why = trailer_strands(sysobj, data)
+        if why:
+            raise Refusal(f'{p}: {why}')
         out = sign_stage2_bytes(sysobj, cfg, args, data, key, secver)
         if out == data:
             print(f'{p}: already signed with this key (key id {trailer_key_id(out)}, secver {secver})')
@@ -1434,6 +1481,11 @@ def cmd_stage2_hook(sysobj, cfg, args):
         if cfg.get('STAGE2_SIGN') == 'yes':
             raise Refusal('this Stage 2\'s aura does not know image trailers (older than aura 1.0.0b11).')
         key, why = None, 'this Stage 2\'s aura is older than aura 1.0.0b11'
+    strand = trailer_strands(sysobj, data) if key is not None else None
+    if strand:
+        if cfg.get('STAGE2_SIGN') == 'yes':
+            raise Refusal(strand)
+        key, why = None, strand
     out = data if key is None else sign_stage2_bytes(sysobj, cfg, args, data, key, stage2_secver(cfg))
     atomic_write(args.output, out, 0o644)
     if key is None:

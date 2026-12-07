@@ -203,6 +203,18 @@ class CmdlineTests(TempCase):
                       'sysctl.kernel.kexec_load_disabled=0', 'iommu.passthrough=1'):
             self.assertIsNotNone(sb.refused(token, True), token)
 
+    def test_verity_cannot_be_switched_off_or_weakened(self):
+        for token in ('systemd.verity=0', 'systemd.verity=no', 'rd.systemd.verity=false', 'systemd.verity=off',
+                      'systemd.verity_usr_options=ignore-corruption',
+                      'systemd.verity-root-options=panic-on-corruption,ignore-zero-blocks',
+                      'rd.systemd.verity_usr_options=ignore_corruption'):
+            self.assertIsNotNone(sb.refused(token, False), token)
+            self.assertIsNotNone(sb.refused(token, True), token)
+        for token in ('usrhash=' + 'a' * 64, 'roothash=' + 'b' * 64, 'systemd.verity=1', 'systemd.verity',
+                      'systemd.verity_usr_options=restart-on-corruption',
+                      'systemd.verity_usr_data=PARTUUID=x'):
+            self.assertIsNone(sb.refused(token, False), token)
+
     def test_secure_tokens_follow_lockdown_and_replace_user_values(self):
         cfg = {'LOCKDOWN': 'integrity'}
 
@@ -1387,6 +1399,44 @@ class Stage1Tests(TempCase):
         data = boot.read_bytes()
         self.assertEqual(uboot_seed(data[:sb.read_trailer(data)[0]]), {})
         self.assertIn('U-Boot Secure Boot seed: empty', fx.run('stage2', 'verify').stdout)
+
+    def test_a_pre_trailer_stage1_is_not_given_a_stage2_that_stops_at_the_trailer(self):
+        """A Stage 1 older than aura 1.0.0b11 appends its lines after the trailer; only a Stage 2
+        that steps over it (aura#710) may be signed there."""
+        fx = self.ready()
+        version = fx.root / 'proc/device-tree/chosen/asahi,m1n1-stage1-version'
+        boot = fx.esp / 'm1n1/boot.bin'
+        stops = stage2_image()
+        steps = stage2_image(lines=b'chosen.x=1\n' + sb.TRAILER_SKIP)
+        src, dst = fx.root / 'in.bin', fx.root / 'out.bin'
+        for v in ('1.0.0b10-gdab56f2f', '0.9.4'):
+            with self.subTest(stage1=v):
+                version.write_bytes(v.encode() + b'\0')
+                boot.write_bytes(stops)
+                r = fx.run('stage2', 'sign')
+                self.assertEqual(r.returncode, 1)
+                self.assertIn('older than image trailers', r.stderr)
+                self.assertEqual(boot.read_bytes(), stops)
+                src.write_bytes(stops)
+                dst.unlink(missing_ok=True)
+                r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+                self.assertEqual((r.returncode, dst.read_bytes()), (0, stops), r.stderr)
+                self.assertIn('left unsigned', r.stdout)
+                boot.write_bytes(steps)
+                r = fx.run('stage2', 'sign')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIsNotNone(sb.read_trailer(boot.read_bytes()))
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SIGN=yes\n')
+        version.write_bytes(b'1.0.0b10-gdab56f2f\0')
+        src.write_bytes(stops)
+        dst.unlink(missing_ok=True)
+        self.assertEqual(fx.run('stage2', 'hook', '/in.bin', '/out.bin').returncode, 1)
+        self.assertFalse(dst.exists())
+        for v in ('1.0.0b11', '1.0.0b17-g5a244b5b', '1.0.0', '1.1.0b2'):
+            with self.subTest(stage1=v):
+                version.write_bytes(v.encode() + b'\0')
+                boot.write_bytes(stops)
+                self.assertEqual(fx.run('stage2', 'sign').returncode, 0, v)
 
     def test_stage2_hook(self):
         fx = self.ready()
