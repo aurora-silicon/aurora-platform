@@ -1564,14 +1564,18 @@ TRAILER_SKIP = (b'Found an image trailer, reading the loader lines after it',
 
 
 def stage1_before_trailer(sysobj):
-    """The running Stage 1's version when it is older than image trailers (aura 1.0.0b11), else None.
+    """The running Stage 1's version when it may be older than image trailers (aura 1.0.0b11), else None.
 
     Such a Stage 1 appends its lines (ESP, NVMe hand-over, trial) after the whole Stage 2 file,
-    that is after a trailer."""
+    that is after a trailer. A version without a release number (a development build such as
+    'dev-33ec969c97d2') can't be placed, so it counts as possibly older. No version at all (no
+    Apple device tree, e.g. an image build) is not a Mac's Stage 1 and counts as new enough."""
     v = dt_str(sysobj, '/chosen/asahi,m1n1-stage1-version') or ''
+    if not v:
+        return None
     m = re.match(r'v?(\d+)\.(\d+)\.(\d+)(?:b(\d+))?', v)
     if not m:
-        return None
+        return v
     base = tuple(int(x) for x in m.group(1, 2, 3))
     beta = int(m.group(4)) if m.group(4) else None
     old = base < (1, 0, 0) or (base == (1, 0, 0) and beta is not None and beta < 11)
@@ -1579,14 +1583,18 @@ def stage1_before_trailer(sysobj):
 
 
 def trailer_strands(sysobj, data):
-    """Why signing this Stage 2 would strand the Mac, or None."""
+    """Why signing this Stage 2 would strand the Mac (or might), or None."""
     s1 = stage1_before_trailer(sysobj)
-    if s1 and not any(m in data for m in TRAILER_SKIP):
-        return (f'this Mac\'s Stage 1 ({s1}) is older than image trailers and appends its lines after '
-                'them, and this Stage 2 stops reading at the trailer: signed, it would lose the ESP and '
-                'NVMe lines and not boot. Update Stage 2 to an aura that steps over the trailer (aura#710) '
-                'or update Stage 1 first.')
-    return None
+    if not s1 or any(m in data for m in TRAILER_SKIP):
+        return None
+    if re.match(r'v?\d+\.\d+\.\d+', s1):
+        age = 'is older than image trailers and appends its lines after them'
+    else:
+        age = ('has no release number, so it may be older than image trailers and append its lines '
+               'after them')
+    return (f'this Mac\'s Stage 1 ({s1}) {age}, and this Stage 2 stops reading at the trailer: signed, '
+            'it would lose the ESP and NVMe lines and not boot. Update Stage 2 to an aura that steps over '
+            'the trailer (aura#710) or update Stage 1 first.')
 
 
 def cmd_stage2_sign(sysobj, cfg, args):
