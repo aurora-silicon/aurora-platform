@@ -81,9 +81,14 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   UKIs keep the pinned value, so an archive that is changed, or that appears where `none` was pinned, is refused at
   boot (with a warning when the UKI is built) until the owner removes that file and builds the UKI again. The first
   build trusts whatever archive the ESP holds at that moment: nothing earlier recorded one to check it against.
-  `cmdline` only reports the binding; `uki build` pins it. The pin is the only source of the binding: an
-  `aurora.vendorfw=` already on the command line it starts from (`/etc/kernel/cmdline`, `/proc/cmdline` or
-  `--cmdline-file`) is removed, with a warning unless it names the pinned value. A tool that rewrites the archive on
+  `cmdline` only reports the binding; `uki build` pins it, and only once the UKI is built and signed, just before
+  it is put in place: a build that fails pins nothing. Under a lock in `KEY_DIR` the build reads the pin again and
+  creates a first pin exclusively, so of two first builds one pin wins and the other build installs nothing and
+  fails. Only a missing archive or pin counts as absent: one that cannot be read, a symlink, anything but a regular
+  file, or a pin that holds anything but `none` or `sha256:<64 hex>` stops `cmdline` and `uki build` and is left as
+  it is. The pin is the only source of the binding: an `aurora.vendorfw` token already on the command line it starts
+  from (`/etc/kernel/cmdline`, `/proc/cmdline` or `--cmdline-file`; bare or quoted too) is removed, with a warning
+  unless it names the pinned value. A tool that rewrites the archive on
   purpose (a firmware refresh) re-pins it from files it has checked and builds the UKIs again.
 - `uki build KVER [--image P] [--initrd P]... [--cmdline-file P] [--init P] [--stub P] [--os-release P] [--lab] [--output P] [--no-sign]`:
   `ukify build` with the stub (`--stub`, else `$AURORA_SECBOOT_STUB`, else

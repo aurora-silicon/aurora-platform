@@ -32,6 +32,13 @@ vendorfw=sha256:$(sha256sum < "$root/boot/efi/vendorfw/firmware.cpio" | cut -d' 
 run() { "${cli[@]}" --root "$root" "$@"; }
 
 run keys create
+# A first build that fails (here: a command line with an unclosed quote) pins nothing.
+printf 'root=UUID=x foo="bar\n' > "$root/bad-cmdline"
+if run uki build "$kver" --cmdline-file "$root/bad-cmdline" 2> "$work/bad.err"; then
+  fail 'a command line with an unclosed quote was accepted'
+fi
+grep -q 'unclosed quote' "$work/bad.err" || fail "the bad command line failed for another reason: $(cat "$work/bad.err")"
+[[ ! -e $root/var/lib/aurora/secboot/keys/vendorfw.sha256 ]] || fail 'a failed first build pinned the vendor firmware'
 run uki build "$kver" 2> "$work/build.err"
 cat "$work/build.err"
 uki=$root/boot/efi/EFI/Linux/aurora-0123456789abcdef0123456789abcdef-$kver.efi

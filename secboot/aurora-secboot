@@ -10,12 +10,14 @@ See secboot/README.md.
 import argparse
 import base64
 import errno
+import fcntl
 import gzip
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -445,40 +447,141 @@ VENDORFW = 'vendorfw/firmware.cpio'
 VENDORFW_PIN = 'vendorfw.sha256'
 
 
-def vendorfw_binding(sysobj, cfg, pin=True):
-    """The aurora.vendorfw= value of the secure-path command line.
+VENDORFW_LOCK = '.vendorfw.lock'
+VENDORFW_PIN_MAX = 4096
+
+
+def open_regular(path, what):
+    """Open path read-only without following a symlink; None if it does not exist.
+
+    Only a missing file counts as absent. Any other error, a symlink or
+    anything that is not a regular file is refused: an unreadable ESP or
+    KEY_DIR must never read as no archive or no pin."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise Refusal(f'{what} {path} is a symlink.')
+        raise Refusal(f'cannot read {what} {path}: {e.strerror}.')
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Refusal(f'{what} {path} is not a regular file.')
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, 'rb')
+
+
+def vendorfw_current(sysobj, cfg):
+    """sha256:<hex> of the ESP's vendor firmware archive, or none without one."""
+    path = os.path.join(sysobj.esp(cfg), VENDORFW)
+    f = open_regular(path, 'the vendor firmware archive')
+    if f is None:
+        return 'none'
+    h = hashlib.sha256()
+    try:
+        with f:
+            for chunk in iter(lambda: f.read(1 << 20), b''):
+                h.update(chunk)
+    except OSError as e:
+        raise Refusal(f'cannot read the vendor firmware archive {path}: {e.strerror}.')
+    if h.digest() == hashlib.sha256(b'').digest():
+        return 'none'
+    return 'sha256:' + h.hexdigest()
+
+
+def vendorfw_read_pin(path):
+    """The pinned binding, or None if there is no pin. A pin that cannot be
+    read or holds anything but none or sha256:<64 hex> is refused, never
+    replaced."""
+    f = open_regular(path, 'the vendor firmware pin')
+    if f is None:
+        return None
+    try:
+        with f:
+            raw = f.read(VENDORFW_PIN_MAX + 1)
+    except OSError as e:
+        raise Refusal(f'cannot read the vendor firmware pin {path}: {e.strerror}.')
+    value = raw.strip(b' \t\r\n')
+    if len(raw) > VENDORFW_PIN_MAX or not re.fullmatch(rb'none|sha256:[0-9a-f]{64}', value):
+        raise Refusal(f'{path} holds no vendor firmware digest; check it, remove it and build the UKI again.')
+    return value.decode('ascii')
+
+
+def vendorfw_binding(sysobj, cfg):
+    """The aurora.vendorfw= value of the secure-path command line, and
+    whether it still has to be pinned.
 
     This Mac's vendor firmware archive stays on the ESP, which the UKI's
     signature does not cover, so the signed command line names the archive
     the initrd may use: its SHA-256, or none without one. The first UKI
-    built (pin=True) pins that value in KEY_DIR, none included, and the pin
-    is the only source of it from then on: an archive that is changed, or
-    that appears where none was pinned, is refused at boot until the owner
-    removes the pin."""
-    current = 'none'
-    try:
-        with open(os.path.join(sysobj.esp(cfg), VENDORFW), 'rb') as f:
-            h = hashlib.sha256()
-            for chunk in iter(lambda: f.read(1 << 20), b''):
-                h.update(chunk)
-        if h.digest() != hashlib.sha256(b'').digest():
-            current = 'sha256:' + h.hexdigest()
-    except OSError:
-        pass
+    built pins that value in KEY_DIR (vendorfw_commit_and_publish), none
+    included, and the pin is the only source of it from then on: an archive
+    that is changed, or that appears where none was pinned, is refused at
+    boot until the owner removes the pin. Nothing is written here."""
+    current = vendorfw_current(sysobj, cfg)
     path = os.path.join(sysobj.key_dir(cfg), VENDORFW_PIN)
-    pinned = sysobj.read(os.path.join(cfg['KEY_DIR'], VENDORFW_PIN))
+    pinned = vendorfw_read_pin(path)
     if pinned is None:
-        if pin and os.path.isdir(sysobj.key_dir(cfg)):
-            atomic_write(path, (current + '\n').encode(), 0o600)
-        return current
-    pinned = pinned.strip()
-    if pinned != 'none' and not re.fullmatch(r'sha256:[0-9a-f]{64}', pinned):
-        warn(f'{path} holds no vendor firmware digest: boots refuse the archive on the ESP')
-        return 'none'
+        return current, True
     if current not in ('none', pinned):
         warn(f'the vendor firmware on the ESP is not the one pinned in {path}: boots refuse it '
              'until that file is removed and the UKI is built again')
-    return pinned
+    return pinned, False
+
+
+def vendorfw_commit_and_publish(sysobj, cfg, binding, needs_pin, publish):
+    """Publish a built UKI whose command line carries binding.
+
+    Under a lock in KEY_DIR the pin is read again: a pin that another build
+    committed meanwhile, or removed, and that disagrees with binding stops
+    this build before its UKI is published. A first pin is created with
+    O_EXCL semantics (link of a complete file), so exactly one build wins,
+    and it is removed again if the UKI cannot be published."""
+    kd = sysobj.key_dir(cfg)
+    if not os.path.isdir(kd):
+        publish()
+        return
+    path = os.path.join(kd, VENDORFW_PIN)
+    lock = os.open(os.path.join(kd, VENDORFW_LOCK), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        pinned = vendorfw_read_pin(path)
+        if pinned is not None and pinned != binding:
+            raise Refusal(f'{path} now pins {pinned}, not the {binding} this UKI was built with; '
+                          'nothing was installed, build it again.')
+        if pinned is None and not needs_pin:
+            raise Refusal(f'{path} was removed while this UKI was built with {binding}; '
+                          'nothing was installed, build it again.')
+        created = False
+        if pinned is None:
+            fd, tmp = tempfile.mkstemp(prefix='.' + VENDORFW_PIN + '.', suffix='.tmp', dir=kd)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, 'wb') as f:
+                    f.write((binding + '\n').encode())
+                    f.flush()
+                    os.fsync(f.fileno())
+                try:
+                    os.link(tmp, path)
+                except FileExistsError:
+                    raise Refusal(f'{path} was pinned by another build meanwhile; nothing was installed, '
+                                  'build it again.')
+            finally:
+                os.unlink(tmp)
+            fsync_dir(kd)
+            created = True
+        try:
+            publish()
+        except BaseException:
+            if created:
+                os.unlink(path)
+                fsync_dir(kd)
+            raise
+    finally:
+        os.close(lock)
 
 
 def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None, vendorfw=None):
@@ -505,8 +608,8 @@ def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None, vendorfw=None
             continue
         # The binding comes from the pin alone, never from the command line
         # this one starts from (after a GRUB boot, /proc/cmdline is the ESP's).
-        if t.startswith('aurora.vendorfw='):
-            if t != f'aurora.vendorfw={vendorfw}':
+        if t.strip('"').split('=', 1)[0].replace('-', '_') == 'aurora.vendorfw':
+            if vendorfw is None or t != f'aurora.vendorfw={vendorfw}':
                 warnings.append(f"removed '{t}' from the secure-path command line: the vendor firmware "
                                 f"binding comes from {VENDORFW_PIN} in KEY_DIR")
             continue
@@ -740,8 +843,8 @@ def cmd_uki_build(sysobj, cfg, args):
             raise Refusal(f'{osrel} does not exist.')
     else:
         osrel = find_first(sysobj, ('/etc/os-release', '/usr/lib/os-release'))
-    cmdline, warnings = secure_cmdline(sysobj, cfg, args.lab, args.cmdline_file, args.init,
-                                       vendorfw_binding(sysobj, cfg))
+    binding, needs_pin = vendorfw_binding(sysobj, cfg)
+    cmdline, warnings = secure_cmdline(sysobj, cfg, args.lab, args.cmdline_file, args.init, binding)
     for w in warnings:
         warn(w)
     if args.lab:
@@ -779,8 +882,12 @@ def cmd_uki_build(sysobj, cfg, args):
         with open(final, 'rb') as f:
             os.fsync(f.fileno())
         os.chmod(final, 0o644)
-        os.replace(final, out)
-        fsync_dir(outdir)
+
+        def publish():
+            os.replace(final, out)
+            fsync_dir(outdir)
+        # The first pin is committed only now, with a UKI that carries it ready to go in.
+        vendorfw_commit_and_publish(sysobj, cfg, binding, needs_pin, publish)
     finally:
         for t in (unsigned, signed):
             if os.path.exists(t):
@@ -2044,7 +2151,7 @@ def parser():
 
 
 def print_cmdline(sysobj, cfg, args):
-    line, warnings = secure_cmdline(sysobj, cfg, args.lab, vendorfw=vendorfw_binding(sysobj, cfg, pin=False))
+    line, warnings = secure_cmdline(sysobj, cfg, args.lab, vendorfw=vendorfw_binding(sysobj, cfg)[0])
     for w in warnings:
         warn(w)
     if args.lab:
