@@ -1721,13 +1721,14 @@ class Stage1Tests(TempCase):
         steps = stage2_image(lines=b'chosen.x=1\n' + sb.TRAILER_SKIP[1])
         steps_off = stage2_image(lines=b'chosen.x=1\n' + sb.TRAILER_SKIP[0])
         src, dst = fx.root / 'in.bin', fx.root / 'out.bin'
-        for v in ('1.0.0b10-gdab56f2f', '0.9.4'):
+        for v in ('1.0.0b10-gdab56f2f', '0.9.4', 'dev-33ec969c97d2'):
             with self.subTest(stage1=v):
                 version.write_bytes(v.encode() + b'\0')
                 boot.write_bytes(stops)
                 r = fx.run('stage2', 'sign')
                 self.assertEqual(r.returncode, 1)
                 self.assertIn('older than image trailers', r.stderr)
+                self.assertEqual('no release number' in r.stderr, v.startswith('dev-'))
                 self.assertEqual(boot.read_bytes(), stops)
                 src.write_bytes(stops)
                 dst.unlink(missing_ok=True)
@@ -1755,9 +1756,12 @@ class Stage1Tests(TempCase):
         dst.unlink(missing_ok=True)
         self.assertEqual(fx.run('stage2', 'hook', '/in.bin', '/out.bin').returncode, 1)
         self.assertFalse(dst.exists())
-        for v in ('1.0.0b11', '1.0.0b17-g5a244b5b', '1.0.0', '1.1.0b2'):
+        for v in ('1.0.0b11', '1.0.0b17-g5a244b5b', '1.0.0', '1.1.0b2', None):
             with self.subTest(stage1=v):
-                version.write_bytes(v.encode() + b'\0')
+                if v is None:
+                    version.unlink()  # no Apple device tree: not a Mac's Stage 1
+                else:
+                    version.write_bytes(v.encode() + b'\0')
                 boot.write_bytes(stops)
                 self.assertEqual(fx.run('stage2', 'sign').returncode, 0, v)
 
