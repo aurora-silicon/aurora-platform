@@ -1,0 +1,11 @@
+[Unit]
+Description=Show the disk recovery key once
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+# Stays active for the rest of the session, so the key is offered once per
+# session and the path unit does not start it again while the copy remains.
+RemainAfterExit=yes
+ExecStart=/usr/lib/aurora/aurora-recovery-key --show
