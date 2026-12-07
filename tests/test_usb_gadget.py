@@ -265,6 +265,9 @@ class UsbGadget(unittest.TestCase):
         (self.g / lun / 'file').write_text('\n')
         r = self.run_gadget('status')
         self.assertIn('disk: no medium (ejected by the host', r.stdout)
+        self.udc('b.usb')
+        self.run_gadget('up', 'b.usb')
+        self.assertEqual(self.read(f'{lun}/file'), '')
         r = self.run_gadget('up')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('already bound to a.usb', r.stdout)
@@ -303,8 +306,14 @@ class UsbGadget(unittest.TestCase):
         image.write_bytes(b'\0' * 4096)
         self.config(f'STORAGE_IMAGE={image}\nSTORAGE_READONLY=no\nSTORAGE_CDROM=yes\n')
         self.run_gadget('up')
-        self.assertEqual(self.read('functions/mass_storage.usb0/lun.0/ro'), '0')
-        self.assertEqual(self.read('functions/mass_storage.usb0/lun.0/cdrom'), '1')
+        lun = 'functions/mass_storage.usb0/lun.0'
+        self.assertEqual(self.read(f'{lun}/ro'), '1')
+        self.assertEqual(self.read(f'{lun}/cdrom'), '1')
+        self.run_gadget('down', 'a.usb')
+        self.config(f'STORAGE_IMAGE={image}\nSTORAGE_READONLY=no\n')
+        self.run_gadget('up')
+        self.assertEqual(self.read(f'{lun}/cdrom'), '0')
+        self.assertEqual(self.read(f'{lun}/ro'), '0')
 
     def test_storage_image_refused(self):
         self.udc('a.usb')
@@ -321,7 +330,11 @@ class UsbGadget(unittest.TestCase):
     def test_storage_image_in_home_refused(self):
         # The service cannot see /home (ProtectHome=yes): refused by hand too.
         self.udc('a.usb')
-        for image in ('/home/user/disk.img', '/root/disk.img', '/run/user/1000/disk.img'):
+        home_link = Path(self.tmp.name) / 'home-link'
+        home_link.symlink_to('/home')
+        for image in ('/home/user/disk.img', '/root/disk.img',
+                      '/run/user/1000/disk.img', '//home/user/disk.img',
+                      '/var/../home/user/disk.img', f'{home_link}/user/disk.img'):
             self.config(f'STORAGE_IMAGE={image}\n')
             r = self.run_gadget('up')
             self.assertIn('which the service cannot see', r.stdout)
@@ -376,16 +389,34 @@ class UsbGadget(unittest.TestCase):
 
     def test_firewall_zone_file(self):
         import xml.etree.ElementTree as ET
-        zone = ET.parse(ROOT / 'usb-gadget/aurora-usb-gadget.xml').getroot()
-        services = {e.get('name') for e in zone.findall('service')}
-        self.assertEqual(services, {'ssh', 'mdns', 'dhcp', 'dns'})
-        # Everything else to this Mac is refused; forwarding (IPV4=shared) is not.
-        self.assertEqual(zone.get('target'), 'ACCEPT')
-        rule = zone.find('rule')
+        local = ET.parse(ROOT / 'usb-gadget/aurora-usb-gadget.xml').getroot()
+        shared = ET.parse(ROOT / 'usb-gadget/aurora-usb-share.xml').getroot()
+        self.assertEqual(local.get('target'), 'default')
+        self.assertEqual({e.get('name') for e in local.findall('service')},
+                         {'ssh', 'mdns'})
+        self.assertEqual(shared.get('target'), 'ACCEPT')
+        self.assertEqual({e.get('name') for e in shared.findall('service')},
+                         {'ssh', 'mdns', 'dhcp', 'dns'})
+        rule = shared.find('rule')
         self.assertEqual(rule.get('priority'), '32767')
         self.assertIsNotNone(rule.find('reject'))
-        self.assertIn('aurora-usb-gadget.xml $(DESTDIR)$(LIBDIR)/firewalld/zones/',
-                      (ROOT / 'Makefile').read_text())
+        makefile = (ROOT / 'Makefile').read_text()
+        for zone in ('aurora-usb-gadget', 'aurora-usb-share'):
+            self.assertIn(f'{zone}.xml $(DESTDIR)$(LIBDIR)/firewalld/zones/', makefile)
+
+    def test_failed_bind_releases_storage_and_network(self):
+        self.udc('a.usb')
+        (self.run_dir / 'NetworkManager').mkdir()
+        image = Path(self.tmp.name) / 'disk.img'
+        image.touch()
+        self.config(f'STORAGE_IMAGE={image}\nCONSOLE=yes\n')
+        (self.g / 'UDC').mkdir(parents=True)
+        result = self.run_gadget('up')
+        self.assertIn('cannot bind', result.stdout)
+        self.assertEqual(self.read('functions/mass_storage.usb0/lun.0/file'), '')
+        profiles = self.run_dir / 'NetworkManager/system-connections'
+        self.assertFalse(list(profiles.glob('*.nmconnection')))
+        self.assertNotIn('systemctl --no-block start serial-getty@ttyGS0.service', self.calls())
 
     def test_networkmanager_shared(self):
         self.udc('a.usb')
@@ -393,6 +424,7 @@ class UsbGadget(unittest.TestCase):
         self.config('IPV4=shared\n')
         self.run_gadget('up')
         self.assertRegex(self.nm_profile()[1], r'\[ipv4\]\nmethod=shared')
+        self.assertIn('\nzone=aurora-usb-share\n', self.nm_profile()[1])
 
     def test_networkd(self):
         self.udc('a.usb')
@@ -442,6 +474,16 @@ class UsbGadget(unittest.TestCase):
         self.run_gadget('console', 'disable')
         self.assertIn('CONSOLE=no\n', self.conf.read_text())
         self.assertEqual(self.calls()[-1], 'systemctl --no-block stop serial-getty@ttyGS0.service')
+
+    def test_console_enable_unbound_preserves_unterminated_config(self):
+        self.udc('a.usb')
+        self.run_gadget('up')
+        self.run_gadget('down', 'a.usb')
+        self.config('IPV4=off')
+        result = self.run_gadget('console', 'enable')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.conf.read_text(), 'IPV4=off\nCONSOLE=yes\n')
+        self.assertNotIn('systemctl --no-block start serial-getty@ttyGS0.service', self.calls())
 
     def test_console_enable_without_config_file(self):
         r = self.run_gadget('console', 'enable')
@@ -569,7 +611,7 @@ class Integration(unittest.TestCase):
     def test_shipped_config_matches_defaults(self):
         conf = (ROOT / 'usb-gadget/usb-gadget.conf').read_text()
         keys = dict(re.findall(r'^([A-Z0-9_]+)=(.*)$', conf, re.M))
-        self.assertEqual(keys, {'ENABLED': 'yes', 'FUNCTIONS': '"ncm acm"', 'IPV4': 'link-local', 'FIREWALL_ZONE': 'aurora-usb-gadget',
+        self.assertEqual(keys, {'ENABLED': 'yes', 'FUNCTIONS': '"ncm acm"', 'IPV4': 'link-local', 'FIREWALL_ZONE': '',
                                 'CONSOLE': 'no', 'STORAGE_IMAGE': '', 'STORAGE_READONLY': 'yes',
                                 'STORAGE_CDROM': 'no'})
 

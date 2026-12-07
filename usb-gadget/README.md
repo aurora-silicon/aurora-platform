@@ -65,9 +65,9 @@ stay the same across reboots.
 
 To log in over the network, the Mac must run an SSH server. On Fedora:
 `sudo systemctl enable --now sshd`. Under NetworkManager the interface goes in
-the firewalld zone `aurora-usb-gadget` (`FIREWALL_ZONE`), not the default zone:
-the host reaches only SSH, mDNS, DHCP, DNS and ICMP on the Mac, and every other
-port is refused. Forwarded traffic is accepted, for `IPV4=shared`.
+the firewalld zone `aurora-usb-gadget` for SSH, mDNS and ICMP without
+forwarding. `IPV4=shared` selects `aurora-usb-share`, which also allows DHCP,
+DNS and forwarding. `FIREWALL_ZONE` overrides the automatic choice.
 `firewall-cmd --get-active-zones` shows it. To offer more, for example a web
 server: `sudo firewall-cmd --permanent --zone=aurora-usb-gadget
 --add-service=http && sudo firewall-cmd --reload`. systemd-networkd sets no
@@ -123,7 +123,7 @@ aurora-usb-gadget up`.
 | `ENABLED` | `yes` | `no` turns device mode off. `systemctl mask aurora-usb-gadget@.service` also does. |
 | `FUNCTIONS` | `"ncm acm"` | Functions offered: `ncm` (network) and `acm` (serial port). |
 | `IPV4` | `link-local` | `link-local`: 169.254.x.x on both sides, as macOS does. `shared`: the Mac is 10.42.0.1, gives the host an address by DHCP and shares its own connection with it (NAT); NetworkManager needs `dnsmasq` for this. `off`: IPv6 link-local only. |
-| `FIREWALL_ZONE` | `aurora-usb-gadget` | firewalld zone of the NetworkManager profile (see above). |
+| `FIREWALL_ZONE` | Automatic | firewalld zone of the NetworkManager profile (see above). |
 | `CONSOLE` | `no` | Login prompt on the serial port. |
 | `STORAGE_IMAGE` | empty | Image file offered as a USB disk. Keep it outside `/home`, `/root` and `/run/user` (for example in `/var/lib/aurora-usb-gadget/`): the service runs with `ProtectHome=yes` and cannot see those, so an image there is refused, by hand too. |
 | `STORAGE_READONLY` | `yes` | `no` lets the host write. Never do that with an image that is mounted on the Mac at the same time. |

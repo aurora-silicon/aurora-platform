@@ -51,6 +51,7 @@ install-usb-gadget:
 	install -Dm644 usb-gadget/86-aurora-usb-gadget.rules $(DESTDIR)$(LIBDIR)/udev/rules.d/86-aurora-usb-gadget.rules
 	install -Dm644 usb-gadget/usb-gadget.conf $(DESTDIR)$(SYSCONFDIR)/aurora/usb-gadget.conf
 	install -Dm644 usb-gadget/aurora-usb-gadget.xml $(DESTDIR)$(LIBDIR)/firewalld/zones/aurora-usb-gadget.xml
+	install -Dm644 usb-gadget/aurora-usb-share.xml $(DESTDIR)$(LIBDIR)/firewalld/zones/aurora-usb-share.xml
 	install -Dm644 usb-gadget/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-usb-gadget/README.md
 
 # Charge to Full Now (power/README.md): the command, the one-shot service, the

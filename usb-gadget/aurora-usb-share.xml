@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<zone target="ACCEPT">
+  <short>Aurora USB connection sharing</short>
+  <description>USB network for explicitly enabled IPv4 connection sharing.</description>
+  <rule priority="32767">
+    <reject/>
+  </rule>
+  <protocol value="icmp"/>
+  <protocol value="ipv6-icmp"/>
+  <service name="ssh"/>
+  <service name="mdns"/>
+  <service name="dhcp"/>
+  <service name="dns"/>
+</zone>

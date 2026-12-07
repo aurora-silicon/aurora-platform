@@ -74,7 +74,7 @@ get() {   # the first line of a file; fails quietly if it cannot be read
 # --- configuration ------------------------------------------------------
 
 declare -A CFG=([ENABLED]=yes [FUNCTIONS]="ncm acm" [IPV4]=link-local [CONSOLE]=no
-                [FIREWALL_ZONE]=aurora-usb-gadget
+                [FIREWALL_ZONE]=""
                 [STORAGE_IMAGE]="" [STORAGE_READONLY]=yes [STORAGE_CDROM]=no)
 
 load_conf() {
@@ -154,7 +154,7 @@ acm_tty() {
 drop_function() { rmnode "$G/functions/$1"; }
 
 build() {
-  local s f m l image lun
+  local s f m l image lun cdrom=0 readonly=0
   mkdir -p "$G/strings/0x409" "$C/strings/0x409" || return 1
   for l in "$C"/*; do
     [[ -L $l ]] && rm -f "$l"
@@ -204,9 +204,13 @@ build() {
     lun=$G/functions/mass_storage.usb0/lun.0
     mkdir -p "$lun" || return 1
     put "" "$lun/file"
-    put "$(truthy "${CFG[STORAGE_READONLY]}" && echo 1 || echo 0)" "$lun/ro"
     put 1 "$lun/removable"
-    put "$(truthy "${CFG[STORAGE_CDROM]}" && echo 1 || echo 0)" "$lun/cdrom"
+    truthy "${CFG[STORAGE_CDROM]}" && cdrom=1
+    if [[ $cdrom == 1 ]] || truthy "${CFG[STORAGE_READONLY]}"; then
+      readonly=1
+    fi
+    put "$cdrom" "$lun/cdrom"
+    put "$readonly" "$lun/ro"
     put "$image" "$lun/file"
     [[ $(get "$lun/file") == "$image" ]] ||
       log "the kernel did not take $image as the disk; the host sees no medium"
@@ -262,7 +266,9 @@ insert_storage() {
 
 # The paths ProtectHome= hides from the service.
 in_home() {
-  case $1 in
+  local resolved
+  resolved=$(realpath -m -- "$1") || return 1
+  case $resolved in
     /home|/home/*|/root|/root/*|/run/user|/run/user/*) return 0 ;;
   esac
   return 1
@@ -282,13 +288,15 @@ write_network() {
   local ipv4=${CFG[IPV4]} tmp
   has_function ncm || return 0
   if [[ -d $RUN/NetworkManager ]] && command -v nmcli >/dev/null; then
-    local method=link-local zone=${CFG[FIREWALL_ZONE]}
+    local method=link-local default_zone=aurora-usb-gadget zone
     case $ipv4 in shared) method=shared ;; off|none|disabled) method=disabled ;; esac
+    [[ $method == shared ]] && default_zone=aurora-usb-share
+    zone=${CFG[FIREWALL_ZONE]:-$default_zone}
     # firewalld zone names are letters, digits, '_' and '-'; anything else
     # would corrupt the profile, so use the default zone instead.
     if [[ ! $zone =~ ^[A-Za-z0-9_-]{1,17}$ ]]; then
-      log "FIREWALL_ZONE '$zone' is not a firewalld zone name; using aurora-usb-gadget"
-      zone=aurora-usb-gadget
+      log "FIREWALL_ZONE '$zone' is not a firewalld zone name; using $default_zone"
+      zone=$default_zone
     fi
     mkdir -p "${NM_FILE%/*}" || return 0
     tmp=$(mktemp "${NM_FILE%/*}/.aurora-usb-gadget.XXXXXX") || return 0
@@ -374,7 +382,7 @@ console_sync() {
   local tty
   tty=$(acm_tty) || return 0
   command -v systemctl >/dev/null || return 0
-  if truthy "${CFG[CONSOLE]}"; then
+  if truthy "${CFG[CONSOLE]}" && [[ -n $(bound_udc) ]]; then
     systemctl --no-block start "serial-getty@$tty.service" 2>/dev/null
   else
     systemctl --no-block stop "serial-getty@$tty.service" 2>/dev/null
@@ -409,10 +417,10 @@ cmd_up() {
   if [[ -n $cur ]]; then
     if [[ $cur == "$want" ]]; then
       log "already bound to $cur"
+      insert_storage
     else
       log "bound to $cur; $want left free"
     fi
-    insert_storage
     return 0
   fi
   # Unbound, or bound to a controller that went away: build afresh.
@@ -420,8 +428,11 @@ cmd_up() {
   load_modules
   build || { log "cannot create $G"; return 0; }
   write_network
-  if ! printf '%s\n' "$want" > "$G/UDC" 2>/dev/null; then
+  if ! { printf '%s\n' "$want" > "$G/UDC"; } 2>/dev/null; then
     log "cannot bind to $want"
+    release_storage
+    remove_network
+    console_sync
     return 0
   fi
   log "bound to $want"
@@ -512,8 +523,10 @@ cmd_console() {
   tmp=$(mktemp "$dir/.usb-gadget.conf.XXXXXX") || return 1
   if [[ -f $CONF ]] && grep -q '^[[:space:]]*CONSOLE[[:space:]]*=' "$CONF"; then
     sed "s/^[[:space:]]*CONSOLE[[:space:]]*=.*/CONSOLE=$value/" "$CONF" > "$tmp"
+  elif [[ -s $CONF ]]; then
+    sed "\$aCONSOLE=$value" "$CONF" > "$tmp"
   else
-    { [[ -f $CONF ]] && cat "$CONF"; echo "CONSOLE=$value"; } > "$tmp"
+    echo "CONSOLE=$value" > "$tmp"
   fi
   chmod 644 "$tmp"
   mv -f "$tmp" "$CONF"
@@ -616,6 +629,12 @@ Configuration: $CONF
 EOF
 }
 
+# Lock once at the CLI boundary so down can call up during handover.
+case ${1:-} in
+  up|down|console)
+    exec 9> "$RUN/aurora-usb-gadget.lock" && flock -x 9 || exit 1
+    ;;
+esac
 load_conf
 case ${1:-} in
   up) cmd_up "${2:-}"; exit 0 ;;
