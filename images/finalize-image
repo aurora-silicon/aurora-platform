@@ -165,9 +165,20 @@ stage1_secure=$scratch/root/usr/share/aura/stage1/aura-secure-boot.macho
 if [[ -s $stage1_secure && -s $stage1_macho ]]; then
   install -Dm644 "$stage1_secure" "$output/esp/aurora/stage1-secure.macho"
 fi
+# BEGIN stage2 aura
+aura_bin=$scratch/root/usr/lib/aurora-boot/aura.bin
+if [[ ! -f $aura_bin || ! -s $aura_bin ]]; then
+  # LEGACY-ASAHI(2027-02-28): aura packages before the aurora-boot migration install here.
+  aura_bin=$scratch/root/usr/lib/asahi-boot/m1n1.bin
+fi
+if [[ ! -f $aura_bin || ! -s $aura_bin ]]; then
+  echo "finalize-image: missing /usr/lib/aurora-boot/aura.bin (and legacy /usr/lib/asahi-boot/m1n1.bin)" >&2
+  exit 1
+fi
+# END stage2 aura
 python3 "$(dirname -- "${BASH_SOURCE[0]}")/prepare-stage2.py" \
   --combined "$output/esp/m1n1/boot.bin" \
-  --aura "$scratch/root/usr/lib/asahi-boot/m1n1.bin" \
+  --aura "$aura_bin" \
   --output "$output/esp/m1n1" --manifest "$output/stage2.json"
 cp "$scratch/root/etc/aurora/image-layout" "$output/image-layout"
 cp "$scratch/root/etc/fstab" "$output/fstab"
