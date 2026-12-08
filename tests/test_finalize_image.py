@@ -19,7 +19,7 @@ def stage1_block():
     """The finalizer's Stage 1 step: from stage1.bin up to the Stage 2 preparation."""
     text = FINALIZE.read_text()
     start = text.index('install -Dm644 "$scratch/root/usr/share/aura/stage1/aura-raw.bin"')
-    return text[start:text.index('python3 "$(dirname -- "${BASH_SOURCE[0]}")/prepare-stage2.py"', start)]
+    return text[start:text.index('# BEGIN stage2 aura\n', start)]
 
 
 @unittest.skipUnless(gnu_install(), 'GNU install is required')
@@ -248,6 +248,59 @@ class StepTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('${db:Status-Abbrev}', log[0])
         self.assertEqual(packages, 'bash 5.3 arm64\nzstd 1.5 arm64\n')
+
+
+class Stage2AuraTests(unittest.TestCase):
+    def run_selector(self, setup):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'scratch/root').mkdir(parents=True)
+            setup(root / 'scratch/root')
+            script = 'set -euo pipefail\nscratch=$1\n' + block('stage2 aura') + 'printf "%s\\n" "$aura_bin"\n'
+            return subprocess.run(['bash', '-c', script, 'finalize', str(root / 'scratch')],
+                                  capture_output=True, text=True)
+
+    def test_prefers_aurora_boot_aura_bin(self):
+        def setup(sysroot):
+            (sysroot / 'usr/lib/aurora-boot').mkdir(parents=True)
+            (sysroot / 'usr/lib/aurora-boot/aura.bin').write_bytes(b'AURA-NEW')
+            (sysroot / 'usr/lib/asahi-boot').mkdir(parents=True)
+            (sysroot / 'usr/lib/asahi-boot/m1n1.bin').write_bytes(b'AURA-OLD')
+
+        result = self.run_selector(setup)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.strip().endswith('/usr/lib/aurora-boot/aura.bin'))
+
+    def test_falls_back_to_legacy_asahi_boot_m1n1_bin(self):
+        def setup(sysroot):
+            (sysroot / 'usr/lib/asahi-boot').mkdir(parents=True)
+            (sysroot / 'usr/lib/asahi-boot/m1n1.bin').write_bytes(b'AURA-OLD')
+
+        result = self.run_selector(setup)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.strip().endswith('/usr/lib/asahi-boot/m1n1.bin'))
+
+    def test_empty_or_directory_preferred_path_falls_back_to_legacy(self):
+        for kind in ('empty', 'dir'):
+            with self.subTest(kind=kind):
+                def setup(sysroot, kind=kind):
+                    if kind == 'empty':
+                        (sysroot / 'usr/lib/aurora-boot').mkdir(parents=True)
+                        (sysroot / 'usr/lib/aurora-boot/aura.bin').write_bytes(b'')
+                    else:
+                        (sysroot / 'usr/lib/aurora-boot/aura.bin').mkdir(parents=True)
+                    (sysroot / 'usr/lib/asahi-boot').mkdir(parents=True)
+                    (sysroot / 'usr/lib/asahi-boot/m1n1.bin').write_bytes(b'AURA-OLD')
+
+                result = self.run_selector(setup)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(result.stdout.strip().endswith('/usr/lib/asahi-boot/m1n1.bin'))
+
+    def test_missing_both_paths_fails_cleanly(self):
+        result = self.run_selector(lambda sysroot: None)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('/usr/lib/aurora-boot/aura.bin', result.stderr)
+        self.assertIn('/usr/lib/asahi-boot/m1n1.bin', result.stderr)
 
 
 if __name__ == '__main__':
