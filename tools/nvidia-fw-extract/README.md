@@ -18,18 +18,29 @@ License: GPL-2.0-or-later (this directory and `tests/test_nvidia_fw_extract.py`)
 sudo nvidia-fw-extract NVIDIA-Linux-x86_64-580.196.07.run
 
 # or download NVIDIA's installer on this machine and read it
-sudo nvidia-fw-extract --download            # 580.196.07
+sudo nvidia-fw-extract --download            # newest 580.x NVIDIA lists
 sudo nvidia-fw-extract --download 580.178.04
 
 # or from an installed driver source tree (DKMS: /usr/src/nvidia-<version>/) or an extracted installer
-sudo nvidia-fw-extract                       # searches /usr/src
+sudo nvidia-fw-extract                       # searches /usr/src, newest version first
 sudo nvidia-fw-extract /path/to/NVIDIA-Linux-x86_64-580.196.07/
 
 # check what is installed
 nvidia-fw-extract --verify
 ```
 
-Options: `--prefix DIR` (default `/lib/firmware`), `--dry-run`.
+Options: `--prefix DIR` (default `/lib/firmware`), `--dry-run`, `--tmpdir DIR`
+(where a download is kept while it is read; default `$TMPDIR`, else `/var/tmp`,
+because the installer is about 400 MB and `/tmp` is often a small tmpfs).
+
+A plain `--download` reads NVIDIA's download index at run time and takes the
+newest 580.x release (580 is the last driver branch for Pascal). If that release
+does not carry the firmware, or the index cannot be read, it falls back to
+580.196.07. Downloads time out after 60 s without data. Several installed driver
+trees are tried newest version first; the first one that carries every file wins.
+
+Exit status: 0 all files written, 2 some engine skipped because the driver lacks
+part of its files (the others are written), 1 nothing written (error).
 
 Unpacking an installer needs `zstd` (580 series), `xz` or `gzip`, depending on
 how NVIDIA compressed it.
@@ -57,10 +68,27 @@ same way linux-firmware shares files between chips).
   says where the bootloader, code and data sit in `image.bin`.
 
 The tool finds every file by its size and SHA-256 and writes nothing that does
-not match the table above, so a driver that carries different firmware is
-refused rather than half-installed. Checked against NVIDIA 580.178.04 and
-580.196.07 (both carry identical firmware); other 580-series drivers work if
-their firmware is the same.
+not match the table above. An engine directory is written only when all of its
+files are found, so nouveau never sees an image without its signature or
+descriptor. Checked against NVIDIA 580.178.04, 580.196.07 and 580.196.11 (all
+carry identical firmware); other 580-series drivers work if their firmware is
+the same. Existing files are replaced atomically; a chip directory that is
+already a symlink to the shared one (as in deduplicated firmware trees) is left
+alone.
+
+## Updating the pinned firmware
+
+Only the exact bytes listed in `RECORDS` are accepted. The firmware is signed
+and nouveau's loader is written against this build, so a driver release that
+changes it is refused rather than picked up silently. To add a new build:
+
+1. Find its records in the new driver object (same packed-record format) and
+   add their size and SHA-256 to `RECORDS`, keeping the old ones.
+2. Check the layout table still parses (`make_ls_desc`) and add the new
+   outputs to `OUTPUT_SHA256` and the table above.
+3. Boot the new files through nouveau on real hardware (NVDEC object
+   creation and a decode) before merging, and add the driver's object hash to
+   `TESTED_DRIVERS`.
 
 ## Tests
 

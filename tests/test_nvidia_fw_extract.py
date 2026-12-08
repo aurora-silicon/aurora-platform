@@ -110,8 +110,7 @@ class NvidiaFwExtractTests(unittest.TestCase):
         self.enc = bytes(rng.getrandbits(8) for _ in range(0x3000))
         self.enc_layout, _ = layout_table(len(self.enc), bl=0x400, n=2)
         h = lambda b: (len(b), hashlib.sha256(b).hexdigest())
-        # The 364-byte layout record and the 236-byte one share a size key in the real list;
-        # here each gets its own synthetic size, which is the point of matching by content.
+        # Synthetic stand-ins with their own sizes; records are matched by size + content.
         self.t.RECORDS = {
             'nvdec-gp102-image': h(self.image), 'nvdec-gp102-layout': h(self.layout),
             'nvdec-gp102-sig': h(self.sig), 'nvdec-gp107-image': h(self.image7),
@@ -202,6 +201,98 @@ class NvidiaFwExtractTests(unittest.TestCase):
             junk = Path(tmp) / 'junk.run'
             junk.write_bytes(b'hello\n')
             self.assertEqual(self.t.main([str(junk), '--prefix', str(Path(tmp) / 'fw')]), 1)
+
+    def _obj(self, tmp, name, payloads):
+        d = Path(tmp) / name / 'kernel/nvidia'
+        d.mkdir(parents=True)
+        (d / 'nv-kernel.o_binary').write_bytes(build_elf(payloads))
+        return str(d / 'nv-kernel.o_binary')
+
+    def test_directory_link_does_not_clobber_target(self):
+        obj = build_elf(self.payloads)
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / 'NVIDIA-Linux-x86_64-0.0.run'
+            run.write_bytes(build_run(obj))
+            prefix = Path(tmp) / 'fw'
+            (prefix / 'nvidia/gp102/nvdec').mkdir(parents=True)
+            (prefix / 'nvidia/gp104').mkdir(parents=True)
+            os.symlink('../gp102/nvdec', prefix / 'nvidia/gp104/nvdec')
+            for _ in range(2):
+                self.assertEqual(self.t.main([str(run), '--prefix', str(prefix)]), 0)
+                img = prefix / 'nvidia/gp102/nvdec/image.bin'
+                self.assertFalse(img.is_symlink())
+                self.assertEqual(img.read_bytes(), self.image)
+                self.assertEqual((prefix / 'nvidia/gp104/nvdec/sig.bin').read_bytes(), self.sig)
+
+    def test_incomplete_engine_is_not_written(self):
+        payloads = [p for p in self.payloads if p is not self.sig]
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = Path(tmp) / 'nv-kernel.o_binary'
+            obj.write_bytes(build_elf(payloads))
+            prefix = Path(tmp) / 'fw'
+            self.assertEqual(self.t.main([str(obj), '--prefix', str(prefix)]), 2)
+            self.assertFalse((prefix / 'nvidia/gp102/nvdec').exists())
+            self.assertFalse((prefix / 'nvidia/gp104/nvdec').exists())
+            self.assertEqual((prefix / 'nvidia/gp107/nvdec/sig.bin').read_bytes(), self.sig7)
+
+    def test_malformed_inputs_fail_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fw = str(Path(tmp) / 'fw')
+            elf = Path(tmp) / 'short.o'
+            elf.write_bytes(b'\x7fELF\x02\x01' + b'\0' * 10)
+            self.assertEqual(self.t.main([str(elf), '--prefix', fw]), 1)
+            bad = Path(tmp) / 'shoff.o'
+            bad.write_bytes(b'\x7fELF\x02\x01' + b'\0' * 34 + struct.pack('<Q', 1 << 62) + b'\0' * 30)
+            self.assertEqual(self.t.main([str(bad), '--prefix', fw]), 1)
+            run = build_run(build_elf(self.payloads))
+            trunc = Path(tmp) / 'NVIDIA-Linux-x86_64-0.1.run'
+            trunc.write_bytes(run[:len(run) // 2])
+            self.assertEqual(self.t.main([str(trunc), '--prefix', fw]), 1)
+            self.assertFalse(Path(fw).exists())
+        zero = struct.pack('<7I', 0, 0x500, 0x100, 0x500, 0, 0, 0)
+        with self.assertRaises(self.t.ExtractError):
+            self.t.make_ls_desc(zero, len(self.image))
+
+    def test_installed_drivers_newest_first_and_complete_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = self._obj(tmp, 'nvidia-580.65.06', self.payloads)
+            new = self._obj(tmp, 'nvidia-580.196.07', self.payloads)
+            newer = self._obj(tmp, 'nvidia-590.44.01', [b'y' * 64])
+            self.assertEqual(self.t.find_installed((tmp,)), [newer, new, old])
+            self.t.find_installed = lambda: [newer, new, old]
+            prefix = Path(tmp) / 'fw'
+            self.assertEqual(self.t.main(['--prefix', str(prefix)]), 0)
+            self.assertEqual((prefix / 'nvidia/gp102/nvdec/image.bin').read_bytes(), self.image)
+
+    def test_newest_release_from_index(self):
+        html = ("<a href='570.211.01/'>x</a><a href='580.65.06/'>x</a>"
+                "<a href='580.196.11/'>x</a><a href='580.196.7/'>x</a><a href='590.48.01/'>x</a>")
+        self.assertEqual(self.t.newest_release(html), '580.196.11')
+        with self.assertRaises(self.t.ExtractError):
+            self.t.newest_release("<a href='590.48.01/'>")
+
+    def test_download_newest_falls_back_when_ucode_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = {'580.999.01': build_run(build_elf([b'z' * 64])),
+                    self.t.FALLBACK_DOWNLOAD: build_run(build_elf(self.payloads))}
+            fetched = []
+
+            def fake_download(version, dest):
+                fetched.append(version)
+                out = Path(dest) / ('NVIDIA-Linux-x86_64-%s.run' % version)
+                out.write_bytes(runs[version])
+                return str(out)
+            self.t.resolve_download = lambda: '580.999.01'
+            self.t.download = fake_download
+            prefix = Path(tmp) / 'fw'
+            self.assertEqual(self.t.main(['--download', '--tmpdir', tmp, '--prefix', str(prefix)]), 0)
+            self.assertEqual(fetched, ['580.999.01', self.t.FALLBACK_DOWNLOAD])
+            self.assertEqual((prefix / 'nvidia/gp102/nvenc/image.bin').read_bytes(), self.enc)
+            # an explicit version is used alone
+            fetched.clear()
+            self.assertEqual(self.t.main(['--download', '580.999.01', '--tmpdir', tmp,
+                                          '--prefix', str(prefix)]), 1)
+            self.assertEqual(fetched, ['580.999.01'])
 
     def test_make_install(self):
         with tempfile.TemporaryDirectory() as tmp:
