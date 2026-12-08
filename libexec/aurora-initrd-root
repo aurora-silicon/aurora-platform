@@ -58,9 +58,18 @@ omarchy_mac_encrypt_say() { printf 'aurora-root: %s\n' "$*"; }
 # is fixed at format time, so it is decided here for every install, also on
 # Macs that start with a plain password, so a later Secure Enclave enrolment
 # never needs a re-encryption.
+#
+# The one keyslot the conversion creates opens with the converter's 64-byte
+# random key on Boot, until the owner's first sign-in replaces it and removes
+# it. A memory-hard KDF protects a guessable password, not a 512-bit random
+# key, yet argon2id cost this slot about 10 s of the conversion and 2 s and
+# 1 GiB of memory at every later unlock with it (M2 mini, 15 GB root). Use
+# PBKDF2 at cryptsetup's minimum for this slot only; the password and
+# recovery keyslots added later keep cryptsetup's default KDF.
 cryptsetup() {
   if [[ ${1:-} == reencrypt && ${2:-} == --encrypt ]]; then
-    command cryptsetup reencrypt --encrypt --luks2-metadata-size 256k "${@:3}"
+    command cryptsetup reencrypt --encrypt --luks2-metadata-size 256k \
+      --pbkdf pbkdf2 --pbkdf-force-iterations 1000 "${@:3}"
   else
     command cryptsetup "$@"
   fi

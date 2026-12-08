@@ -1404,6 +1404,13 @@ class HeaderAndUnlockTests(unittest.TestCase):
     def test_conversion_formats_256k_metadata(self):
         self.assertIn('reencrypt --encrypt --luks2-metadata-size 256k', INITRD)
 
+    def test_conversion_key_slot_uses_pbkdf2_only_for_the_random_key(self):
+        self.assertIn('--pbkdf pbkdf2 --pbkdf-force-iterations 1000 "${@:3}"', INITRD)
+        # Only the conversion's own reencrypt gets the cheap KDF; nothing that
+        # adds a password or recovery keyslot does.
+        self.assertEqual(INITRD.count('--pbkdf pbkdf2'), 1)
+        self.assertNotIn('--pbkdf pbkdf2', FIRSTBOOT)
+
     def test_a_sealed_root_opens_through_systemd_cryptsetup_after_the_enclave_driver(self):
         self.assertLess(INITRD.index('if aurora_sep_sealed; then'), INITRD.index("'Unlock Aurora root:'"))
         self.assertIn('attach root "$ROOT_DEV" - luks,tries=0', INITRD)
