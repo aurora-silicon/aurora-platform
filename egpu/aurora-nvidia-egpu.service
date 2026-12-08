@@ -1,0 +1,13 @@
+[Unit]
+Description=Bring up Thunderbolt/USB4 NVIDIA eGPU before display manager
+After=systemd-udev-settle.service
+Before=display-manager.service
+ConditionPathExists=|/etc/vulkan/icd.d/nvidia_icd.json
+ConditionPathExists=|/usr/share/vulkan/icd.d/nvidia_icd.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/aurora/aurora-nvidia-egpu-up
+
+[Install]
+WantedBy=graphical.target

@@ -80,6 +80,19 @@ install-cec:
 	install -Dm644 cec/70-aurora-cec.rules $(DESTDIR)$(LIBDIR)/udev/rules.d/70-aurora-cec.rules
 	install -Dm644 cec/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-cec/README.md
 
+# Optional, not part of install: Thunderbolt/USB4 NVIDIA eGPU bring-up and
+# session environment selection (egpu/README.md). Packaged opt-in so default
+# images without the NVIDIA stack do not blacklist nouveau.
+install-egpu:
+	install -Dm755 egpu/aurora-nvidia-egpu-up $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-nvidia-egpu-up
+	install -Dm644 egpu/aurora-nvidia-egpu.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-nvidia-egpu.service
+	sed -i 's|/usr/libexec/aurora|$(PREFIX)/libexec/aurora|g' $(DESTDIR)$(LIBDIR)/systemd/system/aurora-nvidia-egpu.service
+	install -Dm644 egpu/aurora-nvidia-egpu.conf $(DESTDIR)$(LIBDIR)/modprobe.d/aurora-nvidia-egpu.conf
+	install -Dm644 egpu/70-aurora-nvidia-egpu.rules $(DESTDIR)$(LIBDIR)/udev/rules.d/70-aurora-nvidia-egpu.rules
+	install -Dm755 egpu/aurora-egpu-env-generator $(DESTDIR)$(LIBDIR)/systemd/user-environment-generators/60-aurora-egpu
+	install -Dm644 egpu/aurora-egpu-profile.sh $(DESTDIR)$(SYSCONFDIR)/profile.d/aurora-egpu.sh
+	install -Dm644 egpu/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-nvidia-egpu/README.md
+
 # GameMode defaults (power/GAMEMODE.md): an administrator-level config that
 # GameMode merges over its shipped one. Packages ship it as a config file.
 install-gamemode:
