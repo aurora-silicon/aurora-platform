@@ -16,6 +16,16 @@ layout=${AURORA_IMAGE_LAYOUT:-/etc/aurora/image-layout}
 [[ -e $layout ]] || exit 0
 [[ -f $layout && ! -L $layout ]] || { echo 'Aurora image layout is not a regular file' >&2; exit 1; }
 source "$library"
+# BEGIN Aurora conversion data shift
+# The converter makes room for the LUKS2 header by moving the data, one
+# hotzone of the reduction size at a time, with a metadata update and sync
+# after each. With 32 MiB hotzones, converting the 14.9 GB Fedora KDE root
+# took 101-113 s on an M2 mini; with 1 GiB it took 30-37 s. The data then
+# starts at 512 MiB and cryptsetup sizes the keyslots area at 128 MiB, so the
+# root gives up about half a GiB. The image's root needs 1 GiB free to shrink.
+REDUCE=1G
+REDUCE_BYTES=$((1024 * 1024 * 1024))
+# END Aurora conversion data shift
 ROOT_PARTLABEL=AURORA_ROOT
 PROVISIONING_DIR=/var/lib/aurora/firstboot
 ROOT_SUBVOLUME=root
@@ -53,8 +63,8 @@ omarchy_mac_encrypt_say() { printf 'aurora-root: %s\n' "$*"; }
 # The converter formats with cryptsetup's default 16 KiB LUKS2 metadata area.
 # That holds about three Secure Enclave password tokens and the recovery key's
 # offline keyslot, too few for a Mac with several users. Format with 256 KiB
-# metadata instead: the data offset stays at 16 MiB (inside the converter's
-# 32 MiB reduction), only the keyslot area gives up 480 KiB. The header size
+# metadata instead; the data offset follows the reduction (512 MiB for 1 GiB,
+# see the data shift above) and the keyslots area fills it. The header size
 # is fixed at format time, so it is decided here for every install, also on
 # Macs that start with a plain password, so a later Secure Enclave enrolment
 # never needs a re-encryption.
