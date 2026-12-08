@@ -45,8 +45,9 @@ done
 
 DRM_DEV="${DEV_ROOT}/dri/${CARD_NAME}"
 
-printf 'AURORA_EGPU_ACTIVE=1\n'
 printf 'AURORA_EGPU_VK_DRIVER_FILES=%s\n' "$ICD"
+printf 'AURORA_EGPU_GLX_VENDOR=nvidia\n'
+printf 'AURORA_EGPU_GBM_BACKEND=nvidia-drm\n'
 printf 'AURORA_EGPU_DRM_DEVICES=%s\n' "$DRM_DEV"
 printf 'VK_DRIVER_FILES=%s\n' "$ICD"
 printf '__GLX_VENDOR_LIBRARY_NAME=nvidia\n'

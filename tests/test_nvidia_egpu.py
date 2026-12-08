@@ -38,8 +38,8 @@ class NvidiaEgpuTests(unittest.TestCase):
             rules = (staged / 'usr/lib/udev/rules.d/70-aurora-nvidia-egpu.rules').read_text()
             self.assertIn('ACTION=="add"', rules)
             self.assertIn('ACTION=="remove"', rules)
-            self.assertIn('DRIVERS=="nvidia"', rules)
-            self.assertIn('systemctl --no-block start aurora-nvidia-egpu.service', rules)
+            self.assertIn('ACTION=="change", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia"', rules)
+            self.assertEqual(rules.count('systemctl --no-block start aurora-nvidia-egpu.service'), 2)
             self.assertNotIn('/usr/libexec', rules)
             self.assertTrue((staged / 'etc/profile.d/aurora-egpu.sh').is_file())
             modprobe = (staged / 'usr/lib/modprobe.d/aurora-nvidia-egpu.conf').read_text()
@@ -132,14 +132,18 @@ class NvidiaEgpuTests(unittest.TestCase):
                 env=env, capture_output=True, text=True, check=True,
             )
             lines = dict(line.split('=', 1) for line in result.stdout.strip().splitlines())
-            self.assertEqual(lines['AURORA_EGPU_ACTIVE'], '1')
             self.assertEqual(lines['VK_DRIVER_FILES'], str(root / 'etc/vulkan/icd.d/nvidia_icd.json'))
+            self.assertEqual(lines['AURORA_EGPU_VK_DRIVER_FILES'], str(root / 'etc/vulkan/icd.d/nvidia_icd.json'))
             self.assertEqual(lines['__GLX_VENDOR_LIBRARY_NAME'], 'nvidia')
+            self.assertEqual(lines['AURORA_EGPU_GLX_VENDOR'], 'nvidia')
             self.assertEqual(lines['__EGL_VENDOR_LIBRARY_FILENAMES'], str(root / 'usr/share/glvnd/egl_vendor.d/10_nvidia.json'))
+            self.assertEqual(lines['AURORA_EGPU_EGL_FILENAMES'], str(root / 'usr/share/glvnd/egl_vendor.d/10_nvidia.json'))
             self.assertEqual(lines['GBM_BACKEND'], 'nvidia-drm')
+            self.assertEqual(lines['AURORA_EGPU_GBM_BACKEND'], 'nvidia-drm')
             self.assertEqual(lines['AQ_DRM_DEVICES'], str(root / 'dev/dri/card1'))
+            self.assertEqual(lines['AURORA_EGPU_DRM_DEVICES'], str(root / 'dev/dri/card1'))
 
-    def test_profile_script_sets_on_dock_and_clears_on_undock_in_posix_sh(self):
+    def test_profile_script_per_variable_ownership_in_posix_sh(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._setup_connected_nvidia(root)
@@ -152,71 +156,66 @@ class NvidiaEgpuTests(unittest.TestCase):
                 'AURORA_EGPU_GENERATOR': str(ROOT / 'egpu/aurora-egpu-env-generator'),
             }
             profile = str(ROOT / 'egpu/aurora-egpu-profile.sh')
-
-            # Docked shell exports NVIDIA variables and AURORA_EGPU_ACTIVE=1
-            docked = subprocess.check_output(
-                ['sh', '-c', f'. "{profile}"; env'],
-                env=base_env, text=True,
-            )
-            docked_env = dict(line.split('=', 1) for line in docked.splitlines() if '=' in line)
-            self.assertEqual(docked_env.get('AURORA_EGPU_ACTIVE'), '1')
-            self.assertEqual(docked_env.get('VK_DRIVER_FILES'), str(root / 'etc/vulkan/icd.d/nvidia_icd.json'))
-            self.assertEqual(docked_env.get('AQ_DRM_DEVICES'), str(root / 'dev/dri/card1'))
-
-            # Undock: shell inheriting docked env clears Aurora-managed overrides
-            (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('disconnected\n')
-            undocked = subprocess.check_output(
-                ['sh', '-c', f'. "{profile}"; env'],
-                env={**base_env, **{k: docked_env[k] for k in docked_env if k.startswith('AURORA_EGPU_') or k in (
-                    'VK_DRIVER_FILES', '__GLX_VENDOR_LIBRARY_NAME',
-                    '__EGL_VENDOR_LIBRARY_FILENAMES', 'GBM_BACKEND', 'AQ_DRM_DEVICES',
-                )}},
-                text=True,
-            )
-            undocked_env = dict(line.split('=', 1) for line in undocked.splitlines() if '=' in line)
-            for key in (
-                'AURORA_EGPU_ACTIVE', 'VK_DRIVER_FILES', '__GLX_VENDOR_LIBRARY_NAME',
+            egpu_keys = (
+                'VK_DRIVER_FILES', '__GLX_VENDOR_LIBRARY_NAME',
                 '__EGL_VENDOR_LIBRARY_FILENAMES', 'GBM_BACKEND', 'AQ_DRM_DEVICES',
-            ):
-                self.assertNotIn(key, undocked_env)
-
-            # User overrides VK_DRIVER_FILES after initial docked import:
-            # 1) re-sourcing while docked keeps /custom/icd.json
-            (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('connected\n')
-            docked_override_in = {
-                **base_env,
-                **{k: docked_env[k] for k in docked_env if k.startswith('AURORA_EGPU_') or k in (
-                    'VK_DRIVER_FILES', '__GLX_VENDOR_LIBRARY_NAME',
-                    '__EGL_VENDOR_LIBRARY_FILENAMES', 'GBM_BACKEND', 'AQ_DRM_DEVICES',
-                )},
-                'VK_DRIVER_FILES': '/custom/icd.json',
-            }
-            docked_re = subprocess.check_output(
-                ['sh', '-c', f'. "{profile}"; env'],
-                env=docked_override_in, text=True,
             )
-            docked_re_env = dict(line.split('=', 1) for line in docked_re.splitlines() if '=' in line)
-            self.assertEqual(docked_re_env.get('VK_DRIVER_FILES'), '/custom/icd.json')
 
-            # 2) sourcing undocked after user overrode VK_DRIVER_FILES keeps /custom/icd.json
+            def run_profile(extra_env):
+                out = subprocess.check_output(
+                    ['sh', '-c', f'. "{profile}"; env'],
+                    env={**base_env, **extra_env}, text=True,
+                )
+                return dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+
+            def pick_carried(env_map):
+                return {k: env_map[k] for k in env_map if k.startswith('AURORA_EGPU_') or k in egpu_keys}
+
+            # 1) Docked fresh shell exports all 5 NVIDIA variables
+            docked = run_profile({})
+            self.assertEqual(docked.get('VK_DRIVER_FILES'), str(root / 'etc/vulkan/icd.d/nvidia_icd.json'))
+            self.assertEqual(docked.get('__GLX_VENDOR_LIBRARY_NAME'), 'nvidia')
+            self.assertEqual(docked.get('GBM_BACKEND'), 'nvidia-drm')
+            self.assertEqual(docked.get('AQ_DRM_DEVICES'), str(root / 'dev/dri/card1'))
+
+            # 2) Undocked clears all 5 Aurora-owned variables and markers
             (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('disconnected\n')
-            undocked_override = subprocess.check_output(
-                ['sh', '-c', f'. "{profile}"; env'],
-                env=docked_override_in, text=True,
-            )
-            undocked_override_env = dict(line.split('=', 1) for line in undocked_override.splitlines() if '=' in line)
-            self.assertEqual(undocked_override_env.get('VK_DRIVER_FILES'), '/custom/icd.json')
-            self.assertNotIn('AURORA_EGPU_ACTIVE', undocked_override_env)
-            self.assertNotIn('AQ_DRM_DEVICES', undocked_override_env)
+            undocked = run_profile(pick_carried(docked))
+            for key in egpu_keys:
+                self.assertNotIn(key, undocked)
+            self.assertFalse([k for k in undocked if k.startswith('AURORA_EGPU_') and k not in base_env])
 
-            # 3) User-configured VK_DRIVER_FILES without AURORA_EGPU_ACTIVE is preserved
-            custom = subprocess.check_output(
-                ['sh', '-c', f'. "{profile}"; env'],
-                env={**base_env, 'VK_DRIVER_FILES': '/custom/icd.json'},
-                text=True,
-            )
-            custom_env = dict(line.split('=', 1) for line in custom.splitlines() if '=' in line)
-            self.assertEqual(custom_env.get('VK_DRIVER_FILES'), '/custom/icd.json')
+            # 3) Post-import user override of VK_DRIVER_FILES survives docked re-source and undock
+            (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('connected\n')
+            override_in = {**pick_carried(docked), 'VK_DRIVER_FILES': '/custom/icd.json'}
+            docked_re = run_profile(override_in)
+            self.assertEqual(docked_re.get('VK_DRIVER_FILES'), '/custom/icd.json')
+            (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('disconnected\n')
+            undocked_ov = run_profile(pick_carried(docked_re))
+            self.assertEqual(undocked_ov.get('VK_DRIVER_FILES'), '/custom/icd.json')
+            self.assertNotIn('AQ_DRM_DEVICES', undocked_ov)
+
+            # 4) Explicit user values equal to NVIDIA defaults set BEFORE docking survive dock + undock
+            (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('connected\n')
+            preset_docked = run_profile({
+                'VK_DRIVER_FILES': '/custom/icd.json',
+                '__GLX_VENDOR_LIBRARY_NAME': 'nvidia',
+                'GBM_BACKEND': 'nvidia-drm',
+            })
+            self.assertEqual(preset_docked.get('VK_DRIVER_FILES'), '/custom/icd.json')
+            self.assertEqual(preset_docked.get('__GLX_VENDOR_LIBRARY_NAME'), 'nvidia')
+            self.assertEqual(preset_docked.get('GBM_BACKEND'), 'nvidia-drm')
+            self.assertEqual(preset_docked.get('AQ_DRM_DEVICES'), str(root / 'dev/dri/card1'))
+            self.assertNotIn('AURORA_EGPU_GLX_VENDOR', preset_docked)
+            self.assertNotIn('AURORA_EGPU_GBM_BACKEND', preset_docked)
+
+            (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('disconnected\n')
+            preset_undocked = run_profile(pick_carried(preset_docked))
+            self.assertEqual(preset_undocked.get('VK_DRIVER_FILES'), '/custom/icd.json')
+            self.assertEqual(preset_undocked.get('__GLX_VENDOR_LIBRARY_NAME'), 'nvidia')
+            self.assertEqual(preset_undocked.get('GBM_BACKEND'), 'nvidia-drm')
+            self.assertNotIn('AQ_DRM_DEVICES', preset_undocked)
+            self.assertNotIn('__EGL_VENDOR_LIBRARY_FILENAMES', preset_undocked)
 
     def test_sync_env_updates_and_clears_active_user_manager(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -273,7 +272,6 @@ elif cmd == 'unset-environment':
                 env=run_env, check=True,
             )
             docked_state = state_file.read_text()
-            self.assertIn('AURORA_EGPU_ACTIVE=1', docked_state)
             self.assertIn('VK_DRIVER_FILES=' + str(root / 'etc/vulkan/icd.d/nvidia_icd.json'), docked_state)
             self.assertIn('AQ_DRM_DEVICES=' + str(root / 'dev/dri/card1'), docked_state)
 
@@ -286,32 +284,33 @@ elif cmd == 'unset-environment':
             undocked_state = state_file.read_text()
             self.assertIn('HOME=/home/test', undocked_state)
             for key in (
-                'AURORA_EGPU_ACTIVE', 'VK_DRIVER_FILES', '__GLX_VENDOR_LIBRARY_NAME',
+                'VK_DRIVER_FILES', '__GLX_VENDOR_LIBRARY_NAME',
                 '__EGL_VENDOR_LIBRARY_FILENAMES', 'GBM_BACKEND', 'AQ_DRM_DEVICES',
             ):
                 self.assertNotIn(key, undocked_state)
 
-            # Re-dock, then user overrides VK_DRIVER_FILES=/custom/icd.json:
-            # detach preserves /custom/icd.json while clearing Aurora-owned vars.
+            # Pre-set user GLX/GBM matching NVIDIA defaults + custom VK_DRIVER_FILES survive dock & undock
+            state_file.write_text(
+                'HOME=/home/test\n'
+                'VK_DRIVER_FILES=/custom/icd.json\n'
+                '__GLX_VENDOR_LIBRARY_NAME=nvidia\n'
+                'GBM_BACKEND=nvidia-drm\n'
+            )
             (root / 'dev/nvidia0').touch()
             subprocess.run(
                 [str(ROOT / 'egpu/aurora-nvidia-egpu-up'), '--sync-env'],
                 env=run_env, check=True,
             )
-            lines = [
-                'VK_DRIVER_FILES=/custom/icd.json' if l.startswith('VK_DRIVER_FILES=') else l
-                for l in state_file.read_text().splitlines()
-            ]
-            state_file.write_text('\n'.join(lines) + '\n')
             (root / 'dev/nvidia0').unlink()
             subprocess.run(
                 [str(ROOT / 'egpu/aurora-nvidia-egpu-up'), '--sync-env'],
                 env=run_env, check=True,
             )
-            override_undocked = state_file.read_text()
-            self.assertIn('VK_DRIVER_FILES=/custom/icd.json', override_undocked)
-            self.assertNotIn('AURORA_EGPU_ACTIVE=', override_undocked)
-            self.assertNotIn('AQ_DRM_DEVICES=', override_undocked)
+            preserved = state_file.read_text()
+            self.assertIn('VK_DRIVER_FILES=/custom/icd.json', preserved)
+            self.assertIn('__GLX_VENDOR_LIBRARY_NAME=nvidia', preserved)
+            self.assertIn('GBM_BACKEND=nvidia-drm', preserved)
+            self.assertNotIn('AQ_DRM_DEVICES=', preserved)
 
 
 if __name__ == '__main__':
