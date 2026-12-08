@@ -93,6 +93,12 @@ install-egpu:
 	install -Dm644 egpu/aurora-egpu-profile.sh $(DESTDIR)$(SYSCONFDIR)/profile.d/aurora-egpu.sh
 	install -Dm644 egpu/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-nvidia-egpu/README.md
 
+# NVIDIA GP10x video firmware extractor (tools/nvidia-fw-extract/README.md): a tool
+# the user runs against their own NVIDIA driver; no firmware is installed by make.
+install-nvidia-fw-extract:
+	install -Dm755 tools/nvidia-fw-extract/nvidia-fw-extract $(DESTDIR)$(PREFIX)/bin/nvidia-fw-extract
+	install -Dm644 tools/nvidia-fw-extract/README.md $(DESTDIR)$(PREFIX)/share/doc/nvidia-fw-extract/README.md
+
 # GameMode defaults (power/GAMEMODE.md): an administrator-level config that
 # GameMode merges over its shipped one. Packages ship it as a config file.
 install-gamemode:
