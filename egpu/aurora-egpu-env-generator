@@ -43,6 +43,7 @@ for candidate in \
 done
 [[ -n "$ICD" ]] || exit 0
 
+printf 'AURORA_EGPU_ACTIVE=1\n'
 printf 'VK_DRIVER_FILES=%s\n' "$ICD"
 printf '__GLX_VENDOR_LIBRARY_NAME=nvidia\n'
 printf 'GBM_BACKEND=nvidia-drm\n'

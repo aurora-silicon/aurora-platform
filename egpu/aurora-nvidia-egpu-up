@@ -3,6 +3,16 @@ set -euo pipefail
 
 SYSFS_ROOT="${AURORA_EGPU_SYSFS:-/sys}"
 DEV_ROOT="${AURORA_EGPU_DEV:-/dev}"
+RUN_ROOT="${AURORA_EGPU_RUN:-/run}"
+GENERATOR="${AURORA_EGPU_GENERATOR:-/usr/lib/systemd/user-environment-generators/60-aurora-egpu}"
+MANAGED_VARS=(
+  AURORA_EGPU_ACTIVE
+  VK_DRIVER_FILES
+  __GLX_VENDOR_LIBRARY_NAME
+  __EGL_VENDOR_LIBRARY_FILENAMES
+  GBM_BACKEND
+  AQ_DRM_DEVICES
+)
 
 find_nvidia_gpu_sysfs() {
   local dev vendor class
@@ -12,19 +22,6 @@ find_nvidia_gpu_sysfs() {
     class=$(<"$dev/class")
     if [[ "$vendor" == "0x10de" && "$class" == 0x03* ]]; then
       printf '%s\n' "$dev"
-      return 0
-    fi
-  done
-  return 1
-}
-
-find_nvidia_drm_card() {
-  local card driver
-  for card in "$SYSFS_ROOT"/class/drm/card[0-9]*; do
-    [[ -d "$card/device" ]] || continue
-    driver=$(basename "$(readlink -f "$card/device/driver" 2>/dev/null || true)")
-    if [[ "$driver" == "nvidia" ]]; then
-      basename "$card"
       return 0
     fi
   done
@@ -65,26 +62,51 @@ ensure_gbm_backend() {
   done
 }
 
-blank_internal_console_if_external_connected() {
-  local card="$1" conn
-  for conn in "$SYSFS_ROOT"/class/drm/"${card}"-*/status; do
-    [[ -r "$conn" ]] || continue
-    if [[ "$(<"$conn")" == "connected" ]]; then
-      [[ -w "$SYSFS_ROOT/class/graphics/fb0/blank" ]] && \
-        printf '1\n' > "$SYSFS_ROOT/class/graphics/fb0/blank" 2>/dev/null || true
-      [[ -w "$SYSFS_ROOT/class/backlight/apple-panel-bl/brightness" ]] && \
-        printf '0\n' > "$SYSFS_ROOT/class/backlight/apple-panel-bl/brightness" 2>/dev/null || true
-      return 0
+sync_user_managers() {
+  [[ -x "$GENERATOR" ]] || return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+
+  local -a desired=()
+  local line
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && desired+=("$line")
+  done < <("$GENERATOR" 2>/dev/null || true)
+
+  local sock uid current
+  for sock in "$RUN_ROOT"/user/*/systemd/private; do
+    [[ -e "$sock" ]] || continue
+    uid="${sock#"$RUN_ROOT"/user/}"
+    uid="${uid%%/*}"
+    [[ "$uid" =~ ^[0-9]+$ ]] || continue
+
+    current=$(systemctl --user --machine="${uid}@.host" show-environment 2>/dev/null || true)
+    if (( ${#desired[@]} > 0 )); then
+      if [[ "$current" != *$'\n'VK_DRIVER_FILES=* && "$current" != VK_DRIVER_FILES=* ]] || \
+         [[ "$current" == *AURORA_EGPU_ACTIVE=1* ]]; then
+        systemctl --user --machine="${uid}@.host" set-environment "${desired[@]}" >/dev/null 2>&1 || true
+      fi
+    elif [[ "$current" == *AURORA_EGPU_ACTIVE=1* ]]; then
+      systemctl --user --machine="${uid}@.host" unset-environment "${MANAGED_VARS[@]}" >/dev/null 2>&1 || true
     fi
   done
-  return 0
 }
 
 main() {
-  find_nvidia_gpu_sysfs >/dev/null || exit 0
+  if [[ "${1:-}" == "--sync-env" ]]; then
+    sync_user_managers
+    exit 0
+  fi
+
+  if ! find_nvidia_gpu_sysfs >/dev/null; then
+    sync_user_managers
+    exit 0
+  fi
 
   modprobe -q drm_ttm_helper 2>/dev/null || true
-  modprobe -q nvidia 2>/dev/null || exit 0
+  if ! modprobe -q nvidia 2>/dev/null; then
+    sync_user_managers
+    exit 0
+  fi
   modprobe -q nvidia_modeset 2>/dev/null || true
   modprobe -q nvidia_drm 2>/dev/null || true
   modprobe -q nvidia_uvm 2>/dev/null || true
@@ -92,11 +114,7 @@ main() {
   ensure_device_nodes
   command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -pm 1 >/dev/null 2>&1 || true
   ensure_gbm_backend
-
-  local card
-  if card=$(find_nvidia_drm_card); then
-    blank_internal_console_if_external_connected "$card"
-  fi
+  sync_user_managers
 }
 
 main "$@"

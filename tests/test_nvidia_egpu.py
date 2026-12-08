@@ -1,5 +1,7 @@
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -8,13 +10,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class NvidiaEgpuTests(unittest.TestCase):
-    def test_scripts_have_valid_bash_syntax(self):
+    def test_scripts_have_valid_shell_syntax(self):
         for rel in (
             'egpu/aurora-nvidia-egpu-up',
             'egpu/aurora-egpu-env-generator',
             'egpu/aurora-egpu-profile.sh',
         ):
-            subprocess.run(['bash', '-n', str(ROOT / rel)], check=True)
+            with self.subTest(shell='bash', script=rel):
+                subprocess.run(['bash', '-n', str(ROOT / rel)], check=True)
+        for sh_bin in ('sh', 'dash'):
+            if shutil.which(sh_bin):
+                with self.subTest(shell=sh_bin, script='egpu/aurora-egpu-profile.sh'):
+                    subprocess.run([sh_bin, '-n', str(ROOT / 'egpu/aurora-egpu-profile.sh')], check=True)
 
     def test_install_egpu_stages_expected_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -24,8 +31,14 @@ class NvidiaEgpuTests(unittest.TestCase):
             gen = staged / 'usr/lib/systemd/user-environment-generators/60-aurora-egpu'
             self.assertTrue(helper.is_file() and os.access(helper, os.X_OK))
             self.assertTrue(gen.is_file() and os.access(gen, os.X_OK))
-            self.assertTrue((staged / 'usr/lib/systemd/system/aurora-nvidia-egpu.service').is_file())
-            self.assertTrue((staged / 'usr/lib/udev/rules.d/70-aurora-nvidia-egpu.rules').is_file())
+            unit = (staged / 'usr/lib/systemd/system/aurora-nvidia-egpu.service').read_text()
+            self.assertIn('Type=oneshot', unit)
+            self.assertNotIn('RemainAfterExit=yes', unit)
+            self.assertIn('ConditionPathExists=|/usr/share/vulkan/icd.d/nvidia_icd.json', unit)
+            rules = (staged / 'usr/lib/udev/rules.d/70-aurora-nvidia-egpu.rules').read_text()
+            self.assertIn('ACTION=="add"', rules)
+            self.assertIn('ACTION=="remove"', rules)
+            self.assertIn('--sync-env', rules)
             self.assertTrue((staged / 'etc/profile.d/aurora-egpu.sh').is_file())
             modprobe = (staged / 'usr/lib/modprobe.d/aurora-nvidia-egpu.conf').read_text()
             self.assertIn('softdep nvidia pre: drm_ttm_helper', modprobe)
@@ -37,13 +50,46 @@ class NvidiaEgpuTests(unittest.TestCase):
             subprocess.run(['make', '-s', 'install', 'DESTDIR=' + tmp], cwd=ROOT, check=True)
             self.assertFalse((Path(tmp) / 'usr/lib/modprobe.d/aurora-nvidia-egpu.conf').exists())
 
-    def test_egpu_up_is_noop_without_nvidia_pci(self):
+    def test_egpu_up_is_noop_without_nvidia_pci_and_leaves_internal_panel_untouched(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'sys/bus/pci/devices').mkdir(parents=True)
-            env = {**os.environ, 'AURORA_EGPU_SYSFS': str(root / 'sys'), 'AURORA_EGPU_DEV': str(root / 'dev')}
+            (root / 'sys/class/graphics/fb0').mkdir(parents=True)
+            (root / 'sys/class/graphics/fb0/blank').write_text('0\n')
+            (root / 'sys/class/backlight/apple-panel-bl').mkdir(parents=True)
+            (root / 'sys/class/backlight/apple-panel-bl/brightness').write_text('48\n')
+            (root / 'run/user').mkdir(parents=True)
+            env = {
+                **os.environ,
+                'AURORA_EGPU_SYSFS': str(root / 'sys'),
+                'AURORA_EGPU_DEV': str(root / 'dev'),
+                'AURORA_EGPU_RUN': str(root / 'run'),
+                'AURORA_EGPU_GENERATOR': str(ROOT / 'egpu/aurora-egpu-env-generator'),
+            }
             result = subprocess.run([str(ROOT / 'egpu/aurora-nvidia-egpu-up')], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root / 'sys/class/graphics/fb0/blank').read_text(), '0\n')
+            self.assertEqual((root / 'sys/class/backlight/apple-panel-bl/brightness').read_text(), '48\n')
+            helper_text = (ROOT / 'egpu/aurora-nvidia-egpu-up').read_text()
+            self.assertNotIn('fb0/blank', helper_text)
+            self.assertNotIn('apple-panel-bl', helper_text)
+
+    def _setup_connected_nvidia(self, root: Path) -> None:
+        (root / 'dev').mkdir(parents=True, exist_ok=True)
+        (root / 'dev/nvidia0').touch()
+        drv = root / 'sys/bus/pci/drivers/nvidia'
+        drv.mkdir(parents=True, exist_ok=True)
+        card = root / 'sys/class/drm/card1'
+        (card / 'device').mkdir(parents=True, exist_ok=True)
+        if not (card / 'device/driver').exists():
+            (card / 'device/driver').symlink_to(drv)
+        conn = root / 'sys/class/drm/card1-HDMI-A-1'
+        conn.mkdir(parents=True, exist_ok=True)
+        (conn / 'status').write_text('connected\n')
+        (root / 'etc/vulkan/icd.d').mkdir(parents=True, exist_ok=True)
+        (root / 'etc/vulkan/icd.d/nvidia_icd.json').write_text('{}')
+        (root / 'usr/share/glvnd/egl_vendor.d').mkdir(parents=True, exist_ok=True)
+        (root / 'usr/share/glvnd/egl_vendor.d/10_nvidia.json').write_text('{}')
 
     def test_env_generator_emits_nothing_when_undocked(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -66,20 +112,7 @@ class NvidiaEgpuTests(unittest.TestCase):
     def test_env_generator_selects_nvidia_when_connected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / 'dev').mkdir(parents=True)
-            (root / 'dev/nvidia0').touch()
-            drv = root / 'sys/bus/pci/drivers/nvidia'
-            drv.mkdir(parents=True)
-            card = root / 'sys/class/drm/card1'
-            (card / 'device').mkdir(parents=True)
-            (card / 'device/driver').symlink_to(drv)
-            conn = root / 'sys/class/drm/card1-HDMI-A-1'
-            conn.mkdir(parents=True)
-            (conn / 'status').write_text('connected\n')
-            (root / 'etc/vulkan/icd.d').mkdir(parents=True)
-            (root / 'etc/vulkan/icd.d/nvidia_icd.json').write_text('{}')
-            (root / 'usr/share/glvnd/egl_vendor.d').mkdir(parents=True)
-            (root / 'usr/share/glvnd/egl_vendor.d/10_nvidia.json').write_text('{}')
+            self._setup_connected_nvidia(root)
             env = {
                 **os.environ,
                 'AURORA_EGPU_SYSFS': str(root / 'sys'),
@@ -92,11 +125,135 @@ class NvidiaEgpuTests(unittest.TestCase):
                 env=env, capture_output=True, text=True, check=True,
             )
             lines = dict(line.split('=', 1) for line in result.stdout.strip().splitlines())
+            self.assertEqual(lines['AURORA_EGPU_ACTIVE'], '1')
             self.assertEqual(lines['VK_DRIVER_FILES'], str(root / 'etc/vulkan/icd.d/nvidia_icd.json'))
             self.assertEqual(lines['__GLX_VENDOR_LIBRARY_NAME'], 'nvidia')
             self.assertEqual(lines['__EGL_VENDOR_LIBRARY_FILENAMES'], str(root / 'usr/share/glvnd/egl_vendor.d/10_nvidia.json'))
             self.assertEqual(lines['GBM_BACKEND'], 'nvidia-drm')
             self.assertEqual(lines['AQ_DRM_DEVICES'], str(root / 'dev/dri/card1'))
+
+    def test_profile_script_sets_on_dock_and_clears_on_undock_in_posix_sh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._setup_connected_nvidia(root)
+            base_env = {
+                'PATH': os.environ['PATH'],
+                'AURORA_EGPU_SYSFS': str(root / 'sys'),
+                'AURORA_EGPU_DEV': str(root / 'dev'),
+                'AURORA_EGPU_ETC': str(root / 'etc'),
+                'AURORA_EGPU_USR': str(root / 'usr'),
+                'AURORA_EGPU_GENERATOR': str(ROOT / 'egpu/aurora-egpu-env-generator'),
+            }
+            profile = str(ROOT / 'egpu/aurora-egpu-profile.sh')
+
+            # Docked shell exports NVIDIA variables and AURORA_EGPU_ACTIVE=1
+            docked = subprocess.check_output(
+                ['sh', '-c', f'. "{profile}"; env'],
+                env=base_env, text=True,
+            )
+            docked_env = dict(line.split('=', 1) for line in docked.splitlines() if '=' in line)
+            self.assertEqual(docked_env.get('AURORA_EGPU_ACTIVE'), '1')
+            self.assertEqual(docked_env.get('VK_DRIVER_FILES'), str(root / 'etc/vulkan/icd.d/nvidia_icd.json'))
+            self.assertEqual(docked_env.get('AQ_DRM_DEVICES'), str(root / 'dev/dri/card1'))
+
+            # Undock: shell inheriting docked env clears Aurora-managed overrides
+            (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('disconnected\n')
+            undocked = subprocess.check_output(
+                ['sh', '-c', f'. "{profile}"; env'],
+                env={**base_env, **{k: docked_env[k] for k in (
+                    'AURORA_EGPU_ACTIVE', 'VK_DRIVER_FILES', '__GLX_VENDOR_LIBRARY_NAME',
+                    '__EGL_VENDOR_LIBRARY_FILENAMES', 'GBM_BACKEND', 'AQ_DRM_DEVICES',
+                )}},
+                text=True,
+            )
+            undocked_env = dict(line.split('=', 1) for line in undocked.splitlines() if '=' in line)
+            for key in (
+                'AURORA_EGPU_ACTIVE', 'VK_DRIVER_FILES', '__GLX_VENDOR_LIBRARY_NAME',
+                '__EGL_VENDOR_LIBRARY_FILENAMES', 'GBM_BACKEND', 'AQ_DRM_DEVICES',
+            ):
+                self.assertNotIn(key, undocked_env)
+
+            # User-configured VK_DRIVER_FILES without AURORA_EGPU_ACTIVE is preserved
+            custom = subprocess.check_output(
+                ['sh', '-c', f'. "{profile}"; env'],
+                env={**base_env, 'VK_DRIVER_FILES': '/custom/icd.json'},
+                text=True,
+            )
+            custom_env = dict(line.split('=', 1) for line in custom.splitlines() if '=' in line)
+            self.assertEqual(custom_env.get('VK_DRIVER_FILES'), '/custom/icd.json')
+
+    def test_sync_env_updates_and_clears_active_user_manager(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._setup_connected_nvidia(root)
+            sock = root / 'run/user/1000/systemd/private'
+            sock.parent.mkdir(parents=True)
+            sock.touch()
+
+            state_file = root / 'user_env.txt'
+            state_file.write_text('HOME=/home/test\n')
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            fake_systemctl = fake_bin / 'systemctl'
+            fake_systemctl.write_text(f"""#!/usr/bin/env python3
+import pathlib, sys
+state = pathlib.Path({str(state_file)!r})
+env = {{}}
+for line in state.read_text().splitlines():
+    if '=' in line:
+        k, v = line.split('=', 1)
+        env[k] = v
+args = [a for a in sys.argv[1:] if a != '--user' and not a.startswith('--machine=')]
+cmd = args[0]
+if cmd == 'show-environment':
+    for k, v in sorted(env.items()):
+        print(f'{{k}}={{v}}')
+elif cmd == 'set-environment':
+    for item in args[1:]:
+        k, v = item.split('=', 1)
+        env[k] = v
+    state.write_text(''.join(f'{{k}}={{v}}\\n' for k, v in sorted(env.items())))
+elif cmd == 'unset-environment':
+    for k in args[1:]:
+        env.pop(k, None)
+    state.write_text(''.join(f'{{k}}={{v}}\\n' for k, v in sorted(env.items())))
+""")
+            fake_systemctl.chmod(fake_systemctl.stat().st_mode | stat.S_IXUSR)
+
+            run_env = {
+                **os.environ,
+                'PATH': f'{fake_bin}:{os.environ["PATH"]}',
+                'AURORA_EGPU_SYSFS': str(root / 'sys'),
+                'AURORA_EGPU_DEV': str(root / 'dev'),
+                'AURORA_EGPU_ETC': str(root / 'etc'),
+                'AURORA_EGPU_USR': str(root / 'usr'),
+                'AURORA_EGPU_RUN': str(root / 'run'),
+                'AURORA_EGPU_GENERATOR': str(ROOT / 'egpu/aurora-egpu-env-generator'),
+            }
+
+            # Attach / dock sync pushes NVIDIA env to active user manager
+            subprocess.run(
+                [str(ROOT / 'egpu/aurora-nvidia-egpu-up'), '--sync-env'],
+                env=run_env, check=True,
+            )
+            docked_state = state_file.read_text()
+            self.assertIn('AURORA_EGPU_ACTIVE=1', docked_state)
+            self.assertIn('VK_DRIVER_FILES=' + str(root / 'etc/vulkan/icd.d/nvidia_icd.json'), docked_state)
+            self.assertIn('AQ_DRM_DEVICES=' + str(root / 'dev/dri/card1'), docked_state)
+
+            # Detach / undock sync clears Aurora-managed vars from active user manager
+            (root / 'dev/nvidia0').unlink()
+            subprocess.run(
+                [str(ROOT / 'egpu/aurora-nvidia-egpu-up'), '--sync-env'],
+                env=run_env, check=True,
+            )
+            undocked_state = state_file.read_text()
+            self.assertIn('HOME=/home/test', undocked_state)
+            for key in (
+                'AURORA_EGPU_ACTIVE', 'VK_DRIVER_FILES', '__GLX_VENDOR_LIBRARY_NAME',
+                '__EGL_VENDOR_LIBRARY_FILENAMES', 'GBM_BACKEND', 'AQ_DRM_DEVICES',
+            ):
+                self.assertNotIn(key, undocked_state)
 
 
 if __name__ == '__main__':
