@@ -167,8 +167,8 @@ class NvidiaEgpuTests(unittest.TestCase):
             (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('disconnected\n')
             undocked = subprocess.check_output(
                 ['sh', '-c', f'. "{profile}"; env'],
-                env={**base_env, **{k: docked_env[k] for k in (
-                    'AURORA_EGPU_ACTIVE', 'VK_DRIVER_FILES', '__GLX_VENDOR_LIBRARY_NAME',
+                env={**base_env, **{k: docked_env[k] for k in docked_env if k.startswith('AURORA_EGPU_') or k in (
+                    'VK_DRIVER_FILES', '__GLX_VENDOR_LIBRARY_NAME',
                     '__EGL_VENDOR_LIBRARY_FILENAMES', 'GBM_BACKEND', 'AQ_DRM_DEVICES',
                 )}},
                 text=True,
@@ -180,7 +180,36 @@ class NvidiaEgpuTests(unittest.TestCase):
             ):
                 self.assertNotIn(key, undocked_env)
 
-            # User-configured VK_DRIVER_FILES without AURORA_EGPU_ACTIVE is preserved
+            # User overrides VK_DRIVER_FILES after initial docked import:
+            # 1) re-sourcing while docked keeps /custom/icd.json
+            (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('connected\n')
+            docked_override_in = {
+                **base_env,
+                **{k: docked_env[k] for k in docked_env if k.startswith('AURORA_EGPU_') or k in (
+                    'VK_DRIVER_FILES', '__GLX_VENDOR_LIBRARY_NAME',
+                    '__EGL_VENDOR_LIBRARY_FILENAMES', 'GBM_BACKEND', 'AQ_DRM_DEVICES',
+                )},
+                'VK_DRIVER_FILES': '/custom/icd.json',
+            }
+            docked_re = subprocess.check_output(
+                ['sh', '-c', f'. "{profile}"; env'],
+                env=docked_override_in, text=True,
+            )
+            docked_re_env = dict(line.split('=', 1) for line in docked_re.splitlines() if '=' in line)
+            self.assertEqual(docked_re_env.get('VK_DRIVER_FILES'), '/custom/icd.json')
+
+            # 2) sourcing undocked after user overrode VK_DRIVER_FILES keeps /custom/icd.json
+            (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('disconnected\n')
+            undocked_override = subprocess.check_output(
+                ['sh', '-c', f'. "{profile}"; env'],
+                env=docked_override_in, text=True,
+            )
+            undocked_override_env = dict(line.split('=', 1) for line in undocked_override.splitlines() if '=' in line)
+            self.assertEqual(undocked_override_env.get('VK_DRIVER_FILES'), '/custom/icd.json')
+            self.assertNotIn('AURORA_EGPU_ACTIVE', undocked_override_env)
+            self.assertNotIn('AQ_DRM_DEVICES', undocked_override_env)
+
+            # 3) User-configured VK_DRIVER_FILES without AURORA_EGPU_ACTIVE is preserved
             custom = subprocess.check_output(
                 ['sh', '-c', f'. "{profile}"; env'],
                 env={**base_env, 'VK_DRIVER_FILES': '/custom/icd.json'},
@@ -261,6 +290,28 @@ elif cmd == 'unset-environment':
                 '__EGL_VENDOR_LIBRARY_FILENAMES', 'GBM_BACKEND', 'AQ_DRM_DEVICES',
             ):
                 self.assertNotIn(key, undocked_state)
+
+            # Re-dock, then user overrides VK_DRIVER_FILES=/custom/icd.json:
+            # detach preserves /custom/icd.json while clearing Aurora-owned vars.
+            (root / 'dev/nvidia0').touch()
+            subprocess.run(
+                [str(ROOT / 'egpu/aurora-nvidia-egpu-up'), '--sync-env'],
+                env=run_env, check=True,
+            )
+            lines = [
+                'VK_DRIVER_FILES=/custom/icd.json' if l.startswith('VK_DRIVER_FILES=') else l
+                for l in state_file.read_text().splitlines()
+            ]
+            state_file.write_text('\n'.join(lines) + '\n')
+            (root / 'dev/nvidia0').unlink()
+            subprocess.run(
+                [str(ROOT / 'egpu/aurora-nvidia-egpu-up'), '--sync-env'],
+                env=run_env, check=True,
+            )
+            override_undocked = state_file.read_text()
+            self.assertIn('VK_DRIVER_FILES=/custom/icd.json', override_undocked)
+            self.assertNotIn('AURORA_EGPU_ACTIVE=', override_undocked)
+            self.assertNotIn('AQ_DRM_DEVICES=', override_undocked)
 
 
 if __name__ == '__main__':

@@ -5,14 +5,6 @@ SYSFS_ROOT="${AURORA_EGPU_SYSFS:-/sys}"
 DEV_ROOT="${AURORA_EGPU_DEV:-/dev}"
 RUN_ROOT="${AURORA_EGPU_RUN:-/run}"
 GENERATOR="${AURORA_EGPU_GENERATOR:-/usr/lib/systemd/user-environment-generators/60-aurora-egpu}"
-MANAGED_VARS=(
-  AURORA_EGPU_ACTIVE
-  VK_DRIVER_FILES
-  __GLX_VENDOR_LIBRARY_NAME
-  __EGL_VENDOR_LIBRARY_FILENAMES
-  GBM_BACKEND
-  AQ_DRM_DEVICES
-)
 
 find_nvidia_gpu_sysfs() {
   local dev vendor class
@@ -40,28 +32,65 @@ sync_user_managers() {
   [[ -x "$GENERATOR" ]] || return 0
   command -v systemctl >/dev/null 2>&1 || return 0
 
-  local -a desired=()
-  local line
-  while IFS= read -r line; do
-    [[ -n "$line" ]] && desired+=("$line")
+  local -A desired=()
+  local k v
+  while IFS='=' read -r k v; do
+    [[ -n "$k" ]] && desired["$k"]="$v"
   done < <("$GENERATOR" 2>/dev/null || true)
 
-  local sock uid current
+  local sock uid
   for sock in "$RUN_ROOT"/user/*/systemd/private; do
     [[ -e "$sock" ]] || continue
     uid="${sock#"$RUN_ROOT"/user/}"
     uid="${uid%%/*}"
     [[ "$uid" =~ ^[0-9]+$ ]] || continue
 
-    current=$(systemctl --user --machine="${uid}@.host" show-environment 2>/dev/null || true)
+    local -A cur=()
+    while IFS='=' read -r k v; do
+      [[ -n "$k" ]] && cur["$k"]="$v"
+    done < <(systemctl --user --machine="${uid}@.host" show-environment 2>/dev/null || true)
+
+    local -a to_set=() to_unset=()
     if (( ${#desired[@]} > 0 )); then
-      if [[ "$current" != *$'\n'VK_DRIVER_FILES=* && "$current" != VK_DRIVER_FILES=* ]] || \
-         [[ "$current" == *AURORA_EGPU_ACTIVE=1* ]]; then
-        systemctl --user --machine="${uid}@.host" set-environment "${desired[@]}" >/dev/null 2>&1 || true
+      if [[ -n "${desired[VK_DRIVER_FILES]:-}" ]]; then
+        if [[ -z "${cur[VK_DRIVER_FILES]:-}" || "${cur[VK_DRIVER_FILES]:-}" == "${cur[AURORA_EGPU_VK_DRIVER_FILES]:-}" ]]; then
+          to_set+=("VK_DRIVER_FILES=${desired[VK_DRIVER_FILES]}" "AURORA_EGPU_VK_DRIVER_FILES=${desired[VK_DRIVER_FILES]}")
+        elif [[ -n "${cur[AURORA_EGPU_VK_DRIVER_FILES]:-}" ]]; then
+          to_unset+=(AURORA_EGPU_VK_DRIVER_FILES)
+        fi
       fi
-    elif [[ "$current" == *AURORA_EGPU_ACTIVE=1* ]]; then
-      systemctl --user --machine="${uid}@.host" unset-environment "${MANAGED_VARS[@]}" >/dev/null 2>&1 || true
+      if [[ -z "${cur[__GLX_VENDOR_LIBRARY_NAME]:-}" || ( "${cur[AURORA_EGPU_ACTIVE]:-}" == "1" && "${cur[__GLX_VENDOR_LIBRARY_NAME]:-}" == "nvidia" ) ]]; then
+        to_set+=("__GLX_VENDOR_LIBRARY_NAME=nvidia")
+      fi
+      if [[ -z "${cur[GBM_BACKEND]:-}" || ( "${cur[AURORA_EGPU_ACTIVE]:-}" == "1" && "${cur[GBM_BACKEND]:-}" == "nvidia-drm" ) ]]; then
+        to_set+=("GBM_BACKEND=nvidia-drm")
+      fi
+      if [[ -n "${desired[AQ_DRM_DEVICES]:-}" ]]; then
+        if [[ -z "${cur[AQ_DRM_DEVICES]:-}" || "${cur[AQ_DRM_DEVICES]:-}" == "${cur[AURORA_EGPU_DRM_DEVICES]:-}" ]]; then
+          to_set+=("AQ_DRM_DEVICES=${desired[AQ_DRM_DEVICES]}" "AURORA_EGPU_DRM_DEVICES=${desired[AQ_DRM_DEVICES]}")
+        elif [[ -n "${cur[AURORA_EGPU_DRM_DEVICES]:-}" ]]; then
+          to_unset+=(AURORA_EGPU_DRM_DEVICES)
+        fi
+      fi
+      if [[ -n "${desired[__EGL_VENDOR_LIBRARY_FILENAMES]:-}" ]]; then
+        if [[ -z "${cur[__EGL_VENDOR_LIBRARY_FILENAMES]:-}" || "${cur[__EGL_VENDOR_LIBRARY_FILENAMES]:-}" == "${cur[AURORA_EGPU_EGL_FILENAMES]:-}" ]]; then
+          to_set+=("__EGL_VENDOR_LIBRARY_FILENAMES=${desired[__EGL_VENDOR_LIBRARY_FILENAMES]}" "AURORA_EGPU_EGL_FILENAMES=${desired[__EGL_VENDOR_LIBRARY_FILENAMES]}")
+        elif [[ -n "${cur[AURORA_EGPU_EGL_FILENAMES]:-}" ]]; then
+          to_unset+=(AURORA_EGPU_EGL_FILENAMES)
+        fi
+      fi
+      to_set+=("AURORA_EGPU_ACTIVE=1")
+    elif [[ "${cur[AURORA_EGPU_ACTIVE]:-}" == "1" ]]; then
+      [[ -n "${cur[AURORA_EGPU_VK_DRIVER_FILES]:-}" && "${cur[VK_DRIVER_FILES]:-}" == "${cur[AURORA_EGPU_VK_DRIVER_FILES]:-}" ]] && to_unset+=(VK_DRIVER_FILES)
+      [[ "${cur[__GLX_VENDOR_LIBRARY_NAME]:-}" == "nvidia" ]] && to_unset+=(__GLX_VENDOR_LIBRARY_NAME)
+      [[ "${cur[GBM_BACKEND]:-}" == "nvidia-drm" ]] && to_unset+=(GBM_BACKEND)
+      [[ -n "${cur[AURORA_EGPU_DRM_DEVICES]:-}" && "${cur[AQ_DRM_DEVICES]:-}" == "${cur[AURORA_EGPU_DRM_DEVICES]:-}" ]] && to_unset+=(AQ_DRM_DEVICES)
+      [[ -n "${cur[AURORA_EGPU_EGL_FILENAMES]:-}" && "${cur[__EGL_VENDOR_LIBRARY_FILENAMES]:-}" == "${cur[AURORA_EGPU_EGL_FILENAMES]:-}" ]] && to_unset+=(__EGL_VENDOR_LIBRARY_FILENAMES)
+      to_unset+=(AURORA_EGPU_ACTIVE AURORA_EGPU_VK_DRIVER_FILES AURORA_EGPU_DRM_DEVICES AURORA_EGPU_EGL_FILENAMES)
     fi
+
+    (( ${#to_set[@]} > 0 )) && systemctl --user --machine="${uid}@.host" set-environment "${to_set[@]}" >/dev/null 2>&1 || true
+    (( ${#to_unset[@]} > 0 )) && systemctl --user --machine="${uid}@.host" unset-environment "${to_unset[@]}" >/dev/null 2>&1 || true
   done
 }
 

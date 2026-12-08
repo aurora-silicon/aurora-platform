@@ -43,11 +43,15 @@ for candidate in \
 done
 [[ -n "$ICD" ]] || exit 0
 
+DRM_DEV="${DEV_ROOT}/dri/${CARD_NAME}"
+
 printf 'AURORA_EGPU_ACTIVE=1\n'
+printf 'AURORA_EGPU_VK_DRIVER_FILES=%s\n' "$ICD"
+printf 'AURORA_EGPU_DRM_DEVICES=%s\n' "$DRM_DEV"
 printf 'VK_DRIVER_FILES=%s\n' "$ICD"
 printf '__GLX_VENDOR_LIBRARY_NAME=nvidia\n'
 printf 'GBM_BACKEND=nvidia-drm\n'
-printf 'AQ_DRM_DEVICES=%s/dri/%s\n' "$DEV_ROOT" "$CARD_NAME"
+printf 'AQ_DRM_DEVICES=%s\n' "$DRM_DEV"
 
 EGL=""
 for candidate in \
@@ -59,5 +63,6 @@ for candidate in \
   fi
 done
 if [[ -n "$EGL" ]]; then
+  printf 'AURORA_EGPU_EGL_FILENAMES=%s\n' "$EGL"
   printf '__EGL_VENDOR_LIBRARY_FILENAMES=%s\n' "$EGL"
 fi
