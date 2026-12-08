@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SYSFS_ROOT="${AURORA_EGPU_SYSFS:-/sys}"
+DEV_ROOT="${AURORA_EGPU_DEV:-/dev}"
+
+find_nvidia_gpu_sysfs() {
+  local dev vendor class
+  for dev in "$SYSFS_ROOT"/bus/pci/devices/*; do
+    [[ -r "$dev/vendor" && -r "$dev/class" ]] || continue
+    vendor=$(<"$dev/vendor")
+    class=$(<"$dev/class")
+    if [[ "$vendor" == "0x10de" && "$class" == 0x03* ]]; then
+      printf '%s\n' "$dev"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_nvidia_drm_card() {
+  local card driver
+  for card in "$SYSFS_ROOT"/class/drm/card[0-9]*; do
+    [[ -d "$card/device" ]] || continue
+    driver=$(basename "$(readlink -f "$card/device/driver" 2>/dev/null || true)")
+    if [[ "$driver" == "nvidia" ]]; then
+      basename "$card"
+      return 0
+    fi
+  done
+  return 1
+}
+
+ensure_device_nodes() {
+  if command -v nvidia-modprobe >/dev/null 2>&1; then
+    nvidia-modprobe -c=0 -u >/dev/null 2>&1 || true
+  fi
+  [[ -c "$DEV_ROOT/nvidiactl" ]]      || mknod -m 666 "$DEV_ROOT/nvidiactl" c 195 255 2>/dev/null || true
+  [[ -c "$DEV_ROOT/nvidia0" ]]        || mknod -m 666 "$DEV_ROOT/nvidia0" c 195 0 2>/dev/null || true
+  [[ -c "$DEV_ROOT/nvidia-modeset" ]] || mknod -m 666 "$DEV_ROOT/nvidia-modeset" c 195 254 2>/dev/null || true
+  local uvm_maj
+  uvm_maj=$(awk '/nvidia-uvm/ {print $1; exit}' /proc/devices 2>/dev/null || true)
+  if [[ -n "$uvm_maj" && ! -c "$DEV_ROOT/nvidia-uvm" ]]; then
+    mknod -m 666 "$DEV_ROOT/nvidia-uvm" c "$uvm_maj" 0 2>/dev/null || true
+  fi
+}
+
+ensure_gbm_backend() {
+  local src="" candidate gdir
+  for candidate in \
+    /usr/lib/nvidia-drm_gbm.so \
+    /usr/lib64/nvidia-drm_gbm.so \
+    /usr/lib/aarch64-linux-gnu/nvidia-drm_gbm.so \
+    /opt/nvidia*/lib/nvidia-drm_gbm.so; do
+    if [[ -f "$candidate" ]]; then
+      src="$candidate"
+      break
+    fi
+  done
+  [[ -n "$src" ]] || return 0
+  for gdir in /usr/lib/gbm /usr/lib64/gbm /usr/local/lib/aurora-m5/gl-*/lib/gbm; do
+    if [[ -d "$gdir" && ! -e "$gdir/nvidia-drm_gbm.so" ]]; then
+      ln -sf "$src" "$gdir/nvidia-drm_gbm.so" 2>/dev/null || true
+    fi
+  done
+}
+
+blank_internal_console_if_external_connected() {
+  local card="$1" conn
+  for conn in "$SYSFS_ROOT"/class/drm/"${card}"-*/status; do
+    [[ -r "$conn" ]] || continue
+    if [[ "$(<"$conn")" == "connected" ]]; then
+      [[ -w "$SYSFS_ROOT/class/graphics/fb0/blank" ]] && \
+        printf '1\n' > "$SYSFS_ROOT/class/graphics/fb0/blank" 2>/dev/null || true
+      [[ -w "$SYSFS_ROOT/class/backlight/apple-panel-bl/brightness" ]] && \
+        printf '0\n' > "$SYSFS_ROOT/class/backlight/apple-panel-bl/brightness" 2>/dev/null || true
+      return 0
+    fi
+  done
+  return 0
+}
+
+main() {
+  find_nvidia_gpu_sysfs >/dev/null || exit 0
+
+  modprobe -q drm_ttm_helper 2>/dev/null || true
+  modprobe -q nvidia 2>/dev/null || exit 0
+  modprobe -q nvidia_modeset 2>/dev/null || true
+  modprobe -q nvidia_drm 2>/dev/null || true
+  modprobe -q nvidia_uvm 2>/dev/null || true
+
+  ensure_device_nodes
+  command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -pm 1 >/dev/null 2>&1 || true
+  ensure_gbm_backend
+
+  local card
+  if card=$(find_nvidia_drm_card); then
+    blank_internal_console_if_external_connected "$card"
+  fi
+}
+
+main "$@"

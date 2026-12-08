@@ -1,0 +1,4 @@
+# Trigger NVIDIA eGPU bring-up when a discrete NVIDIA VGA/3D PCI function
+# enumerates (including post-boot over Thunderbolt/USB4 PCIe tunneling).
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x03*", \
+    TAG+="systemd", ENV{SYSTEMD_WANTS}+="aurora-nvidia-egpu.service"

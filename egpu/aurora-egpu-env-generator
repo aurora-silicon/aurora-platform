@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# systemd user environment-generator for docked NVIDIA TB5/USB4 eGPUs.
+# Emits nothing when no NVIDIA eGPU with a connected external display is present.
+
+SYSFS_ROOT="${AURORA_EGPU_SYSFS:-/sys}"
+DEV_ROOT="${AURORA_EGPU_DEV:-/dev}"
+ETC_ROOT="${AURORA_EGPU_ETC:-/etc}"
+USR_ROOT="${AURORA_EGPU_USR:-/usr}"
+
+[[ -c "$DEV_ROOT/nvidia0" || -e "$DEV_ROOT/nvidia0" ]] || exit 0
+
+find_connected_nvidia_card() {
+  local card driver name conn
+  for card in "$SYSFS_ROOT"/class/drm/card[0-9]*; do
+    [[ -d "$card/device" ]] || continue
+    driver=$(basename "$(readlink -f "$card/device/driver" 2>/dev/null || true)")
+    [[ "$driver" == "nvidia" ]] || continue
+    name=$(basename "$card")
+    for conn in "$SYSFS_ROOT"/class/drm/"${name}"-*/status; do
+      [[ -r "$conn" ]] || continue
+      if [[ "$(<"$conn")" == "connected" ]]; then
+        printf '%s\n' "$name"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+CARD_NAME=$(find_connected_nvidia_card || true)
+[[ -n "$CARD_NAME" ]] || exit 0
+
+ICD=""
+for candidate in \
+  "$ETC_ROOT/vulkan/icd.d/nvidia_icd.json" \
+  "$USR_ROOT/share/vulkan/icd.d/nvidia_icd.json"; do
+  if [[ -r "$candidate" ]]; then
+    ICD="$candidate"
+    break
+  fi
+done
+[[ -n "$ICD" ]] || exit 0
+
+printf 'VK_DRIVER_FILES=%s\n' "$ICD"
+printf '__GLX_VENDOR_LIBRARY_NAME=nvidia\n'
+printf 'GBM_BACKEND=nvidia-drm\n'
+printf 'AQ_DRM_DEVICES=%s/dri/%s\n' "$DEV_ROOT" "$CARD_NAME"
+
+EGL=""
+for candidate in \
+  "$USR_ROOT/share/glvnd/egl_vendor.d/10_nvidia.json" \
+  "$ETC_ROOT/glvnd/egl_vendor.d/10_nvidia.json"; do
+  if [[ -r "$candidate" ]]; then
+    EGL="$candidate"
+    break
+  fi
+done
+if [[ -n "$EGL" ]]; then
+  printf '__EGL_VENDOR_LIBRARY_FILENAMES=%s\n' "$EGL"
+fi
