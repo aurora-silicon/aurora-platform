@@ -296,6 +296,68 @@ class AuroraCec(unittest.TestCase):
         self.assertIn('no active HDMI sink', r.stderr)
         self.assertFalse(any('--active-source' in c for c in self.calls()))
 
+    def test_mixed_apple_then_usb_selects_builtin(self):
+        self.adapter('cec0', 'apple-dcp')
+        self.adapter('cec1', 'pulse8-cec')
+        (self.state / 'la').write_text('4\n')
+        (self.state / 'tv_power').write_text('on (0x00)\n')
+
+        r_st = self.run_cec('status')
+        self.assertEqual(r_st.returncode, 0, r_st.stderr)
+        self.assertIn('cec0: PA=1.0.0.0 LA=4 tv_power=on (0x00) audio_la=0', r_st.stdout)
+
+        r_wk = self.run_cec('wake')
+        self.assertEqual(r_wk.returncode, 0, r_wk.stderr)
+        self.assertIn('cec0: TV on, input set to 1.0.0.0', r_wk.stdout)
+
+        r_in = self.run_cec('input')
+        self.assertEqual(r_in.returncode, 0, r_in.stderr)
+        self.assertIn('cec0: input set to 1.0.0.0', r_in.stdout)
+
+        r_vol = self.run_cec('volume-up')
+        self.assertEqual(r_vol.returncode, 0, r_vol.stderr)
+        self.assertIn('cec0: volume-up (LA 0)', r_vol.stdout)
+
+        r_sb = self.run_cec('standby')
+        self.assertEqual(r_sb.returncode, 0, r_sb.stderr)
+        self.assertIn('cec0: TV standby', r_sb.stdout)
+
+        r_sp = self.run_cec('suspend')
+        self.assertEqual(r_sp.returncode, 0, r_sp.stderr)
+        self.assertIn('cec0: TV standby', r_sp.stdout)
+
+        for verb in ('status', 'input', 'standby', 'volume-up'):
+            r_usb = self.run_cec(verb, 'cec1')
+            self.assertEqual(r_usb.returncode, 1)
+            self.assertIn('no apple-dcp CEC adapter', r_usb.stderr)
+
+        self.assertFalse(any('cec1' in c for c in self.calls()), self.calls())
+
+    def test_mixed_usb_then_apple_selects_builtin(self):
+        self.adapter('cec0', 'pulse8-cec')
+        self.adapter('cec1', 'apple-dcp')
+        (self.state / 'la').write_text('4\n')
+        (self.state / 'tv_power').write_text('on (0x00)\n')
+
+        r_st = self.run_cec('status')
+        self.assertEqual(r_st.returncode, 0, r_st.stderr)
+        self.assertIn('cec1: PA=1.0.0.0 LA=4 tv_power=on (0x00) audio_la=0', r_st.stdout)
+
+        r_usb = self.run_cec('status', 'cec0')
+        self.assertEqual(r_usb.returncode, 1)
+        self.assertIn('no apple-dcp CEC adapter', r_usb.stderr)
+        self.assertFalse(any('cec0' in c for c in self.calls()), self.calls())
+
+    def test_multiple_apple_adapters_default_selection(self):
+        self.adapter('cec0', 'apple-dcp')
+        self.adapter('cec1', 'apple-dcp')
+        (self.state / 'la').write_text('4\n')
+        (self.state / 'tv_power').write_text('on (0x00)\n')
+
+        r_st = self.run_cec('status')
+        self.assertEqual(r_st.returncode, 0, r_st.stderr)
+        self.assertIn('cec0: PA=1.0.0.0 LA=4 tv_power=on (0x00) audio_la=0', r_st.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()
