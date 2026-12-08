@@ -60,8 +60,11 @@ adapters() {
   local path
   for path in "$SYSFS"/bus/cec/devices/cec*; do
     [[ -e $path ]] || continue
-    is_apple "${path##*/}" && echo "${path##*/}"
+    if is_apple "${path##*/}"; then
+      echo "${path##*/}"
+    fi
   done
+  return 0
 }
 
 resolve_dev() {
@@ -71,7 +74,13 @@ resolve_dev() {
     [[ -e $DEV/$dev ]] && is_apple "$dev" && echo "$dev" && return 0
     return 1
   fi
-  adapters | head -n 1 | grep .
+  local first
+  for first in $(adapters); do
+    [[ -e $DEV/$first ]] || continue
+    echo "$first"
+    return 0
+  done
+  return 1
 }
 
 phys_addr() { ctl 0.3 "$1" -x | tail -n 1; }
