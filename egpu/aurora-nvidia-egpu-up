@@ -29,37 +29,11 @@ find_nvidia_gpu_sysfs() {
 }
 
 ensure_device_nodes() {
-  if command -v nvidia-modprobe >/dev/null 2>&1; then
-    nvidia-modprobe -c=0 -u >/dev/null 2>&1 || true
+  if ! command -v nvidia-modprobe >/dev/null 2>&1; then
+    echo "aurora-nvidia-egpu-up: nvidia-modprobe is required to create /dev/nvidia* device nodes" >&2
+    return 1
   fi
-  [[ -c "$DEV_ROOT/nvidiactl" ]]      || mknod -m 666 "$DEV_ROOT/nvidiactl" c 195 255 2>/dev/null || true
-  [[ -c "$DEV_ROOT/nvidia0" ]]        || mknod -m 666 "$DEV_ROOT/nvidia0" c 195 0 2>/dev/null || true
-  [[ -c "$DEV_ROOT/nvidia-modeset" ]] || mknod -m 666 "$DEV_ROOT/nvidia-modeset" c 195 254 2>/dev/null || true
-  local uvm_maj
-  uvm_maj=$(awk '/nvidia-uvm/ {print $1; exit}' /proc/devices 2>/dev/null || true)
-  if [[ -n "$uvm_maj" && ! -c "$DEV_ROOT/nvidia-uvm" ]]; then
-    mknod -m 666 "$DEV_ROOT/nvidia-uvm" c "$uvm_maj" 0 2>/dev/null || true
-  fi
-}
-
-ensure_gbm_backend() {
-  local src="" candidate gdir
-  for candidate in \
-    /usr/lib/nvidia-drm_gbm.so \
-    /usr/lib64/nvidia-drm_gbm.so \
-    /usr/lib/aarch64-linux-gnu/nvidia-drm_gbm.so \
-    /opt/nvidia*/lib/nvidia-drm_gbm.so; do
-    if [[ -f "$candidate" ]]; then
-      src="$candidate"
-      break
-    fi
-  done
-  [[ -n "$src" ]] || return 0
-  for gdir in /usr/lib/gbm /usr/lib64/gbm /usr/local/lib/aurora-m5/gl-*/lib/gbm; do
-    if [[ -d "$gdir" && ! -e "$gdir/nvidia-drm_gbm.so" ]]; then
-      ln -sf "$src" "$gdir/nvidia-drm_gbm.so" 2>/dev/null || true
-    fi
-  done
+  nvidia-modprobe -c=0 -u >/dev/null 2>&1
 }
 
 sync_user_managers() {
@@ -113,7 +87,6 @@ main() {
 
   ensure_device_nodes
   command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -pm 1 >/dev/null 2>&1 || true
-  ensure_gbm_backend
   sync_user_managers
 }
 

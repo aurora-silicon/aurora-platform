@@ -38,11 +38,15 @@ class NvidiaEgpuTests(unittest.TestCase):
             rules = (staged / 'usr/lib/udev/rules.d/70-aurora-nvidia-egpu.rules').read_text()
             self.assertIn('ACTION=="add"', rules)
             self.assertIn('ACTION=="remove"', rules)
-            self.assertIn('--sync-env', rules)
+            self.assertIn('DRIVERS=="nvidia"', rules)
+            self.assertIn('systemctl --no-block start aurora-nvidia-egpu.service', rules)
+            self.assertNotIn('/usr/libexec', rules)
             self.assertTrue((staged / 'etc/profile.d/aurora-egpu.sh').is_file())
             modprobe = (staged / 'usr/lib/modprobe.d/aurora-nvidia-egpu.conf').read_text()
             self.assertIn('softdep nvidia pre: drm_ttm_helper', modprobe)
-            self.assertIn('modeset=1 fbdev=1 vblank=1', modprobe)
+            self.assertIn('modeset=1 fbdev=1', modprobe)
+            self.assertNotIn('PowerMizer', modprobe)
+            self.assertNotIn('DynamicPowerManagement', modprobe)
             self.assertIn('blacklist nouveau', modprobe)
 
     def test_default_install_does_not_blacklist_nouveau(self):
@@ -73,6 +77,9 @@ class NvidiaEgpuTests(unittest.TestCase):
             helper_text = (ROOT / 'egpu/aurora-nvidia-egpu-up').read_text()
             self.assertNotIn('fb0/blank', helper_text)
             self.assertNotIn('apple-panel-bl', helper_text)
+            self.assertNotIn('mknod', helper_text)
+            self.assertNotIn('aurora-m5', helper_text)
+            self.assertNotIn('ensure_gbm_backend', helper_text)
 
     def _setup_connected_nvidia(self, root: Path) -> None:
         (root / 'dev').mkdir(parents=True, exist_ok=True)

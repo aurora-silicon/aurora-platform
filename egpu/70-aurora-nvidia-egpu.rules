@@ -1,8 +1,9 @@
 # Trigger NVIDIA eGPU bring-up on PCI attach (including post-boot TB/USB4 hotplug)
-# and refresh active systemd user manager environments on detach or display changes.
+# and hand off user-manager environment sync to aurora-nvidia-egpu.service on
+# PCI detach or NVIDIA DRM connector changes.
 ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x03*", \
     TAG+="systemd", ENV{SYSTEMD_WANTS}+="aurora-nvidia-egpu.service"
 ACTION=="remove", SUBSYSTEM=="pci", ENV{PCI_ID}=="10DE:*", ENV{PCI_CLASS}=="3????", \
-    RUN+="/usr/libexec/aurora/aurora-nvidia-egpu-up --sync-env"
-ACTION=="change", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", \
-    RUN+="/usr/libexec/aurora/aurora-nvidia-egpu-up --sync-env"
+    RUN+="/usr/bin/systemctl --no-block start aurora-nvidia-egpu.service"
+ACTION=="change", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia", \
+    TAG+="systemd", ENV{SYSTEMD_WANTS}+="aurora-nvidia-egpu.service"

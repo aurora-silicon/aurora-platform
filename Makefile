@@ -86,6 +86,7 @@ install-cec:
 install-egpu:
 	install -Dm755 egpu/aurora-nvidia-egpu-up $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-nvidia-egpu-up
 	install -Dm644 egpu/aurora-nvidia-egpu.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-nvidia-egpu.service
+	sed -i 's|/usr/libexec/aurora|$(PREFIX)/libexec/aurora|g' $(DESTDIR)$(LIBDIR)/systemd/system/aurora-nvidia-egpu.service
 	install -Dm644 egpu/aurora-nvidia-egpu.conf $(DESTDIR)$(LIBDIR)/modprobe.d/aurora-nvidia-egpu.conf
 	install -Dm644 egpu/70-aurora-nvidia-egpu.rules $(DESTDIR)$(LIBDIR)/udev/rules.d/70-aurora-nvidia-egpu.rules
 	install -Dm755 egpu/aurora-egpu-env-generator $(DESTDIR)$(LIBDIR)/systemd/user-environment-generators/60-aurora-egpu
