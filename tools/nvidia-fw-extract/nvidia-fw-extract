@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Aurora Silicon
+"""Install GTX 10-series (GP102-GP108) video engine firmware from your own NVIDIA driver.
+
+nouveau can drive the NVDEC (decode) and NVENC (encode) engines of Pascal GPUs only
+with NVIDIA's signed video ucode. NVIDIA never published that ucode in linux-firmware;
+it ships inside the kernel object of NVIDIA's own Linux driver. This tool reads an
+NVIDIA driver package or installation that you already have (or downloads the
+installer from NVIDIA on your machine when you ask it to), copies the ucode out, and
+writes it under /lib/firmware/nvidia/<chip>/ where nouveau looks for it.
+
+The ucode itself is never shipped with this tool and must not be redistributed.
+Every file is identified and verified by the SHA-256 of its contents (listed in
+FIRMWARE below); nothing is written unless the hash matches.
+
+Same model as envytools' extract_firmware.py for the older VP2-VP5 video engines.
+"""
+import argparse
+import hashlib
+import io
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+import zlib
+
+OBJECT_NAME = "nv-kernel.o_binary"
+DOWNLOAD_URL = "https://us.download.nvidia.com/XFree86/Linux-x86_64/{v}/NVIDIA-Linux-x86_64-{v}.run"
+DOWNLOAD_INDEX = "https://download.nvidia.com/XFree86/Linux-x86_64/"
+# A plain --download takes the newest release of this branch from the index at run time.
+# 580 is the last driver branch that supports Pascal GPUs.
+DOWNLOAD_BRANCH = "580"
+# When the newest release lacks the ucode, older releases of the branch are tried, newest
+# first, up to this many downloads in total.
+DOWNLOAD_TRIES = 3
+NET_TIMEOUT = 60  # seconds without data before a download is abandoned
+
+# Driver objects this list was checked against (sha256 of kernel/nvidia/nv-kernel.o_binary).
+# Other 580-series objects work too when they carry the same ucode: every file is
+# matched by content, never by version.
+TESTED_DRIVERS = {
+    "580.178.04": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+    "580.196.07": "24c741bc9b378d66d128de985ae016a662f721bb10faa04511310bace4910f2c",
+    "580.196.11": "d1f1b681b4dcbfe084b912917672ee4ac0a5885405e1d0dcafb1072c267333e9",
+}
+
+# Source records, identified by decoded size + SHA-256 of the decoded bytes.
+# Only these exact bytes are accepted: the ucode is signed and must match what nouveau's
+# loader expects, so a driver release that changes it is refused rather than picked up.
+# See README.md ("Updating the pinned firmware") for what adding a release involves.
+RECORDS = {
+    "nvdec-gp102-image": (230144, "5cc462cde68020a74cfee3fca143f29cb53bd66262ccbb914681b5f3f1dc70d0"),
+    "nvdec-gp102-layout": (364, "74033e44dc5a6eb8f9dae15aae4a408fbbec26b220100bdadcc16f0ec5a4090d"),
+    "nvdec-gp102-sig": (192, "2ebe0dfe3cf9ea29b0968ace3e296679fda2ec219f98d8a38b42d34ac7605bcf"),
+    "nvdec-gp107-image": (230144, "1a162e65094f5e8cdf70166d8ee6468e132ccf47b703c29ea2a37d453f791fab"),
+    "nvdec-gp107-sig": (192, "684f8d4047b911015f9e4277494856ecda03aea4bdc22dc07f4a3bca5f1e4c16"),
+    "nvenc-gp102-image": (110336, "cd91dce1fe5ceb5cee644a24881ff65d21a07a3ec2b5d8cff052e90a0366e736"),
+    "nvenc-gp102-layout": (236, "5fe437a371a62aed306c1b60c99d52c720129548e2e1de5bb90172b67d99746d"),
+}
+
+# Output files: path -> (how, source record(s)).
+#   copy:   the record's bytes unchanged
+#   lsdesc: nouveau's LS firmware descriptor (struct nvfw_ls_desc_v1, include/nvfw/ls.h)
+#           generated from the record's layout table and the image size
+FIRMWARE = {
+    "nvidia/gp102/nvdec/image.bin": ("copy", "nvdec-gp102-image"),
+    "nvidia/gp102/nvdec/desc.bin": ("lsdesc", ("nvdec-gp102-layout", "nvdec-gp102-image")),
+    "nvidia/gp102/nvdec/sig.bin": ("copy", "nvdec-gp102-sig"),
+    "nvidia/gp107/nvdec/image.bin": ("copy", "nvdec-gp107-image"),
+    "nvidia/gp107/nvdec/desc.bin": ("lsdesc", ("nvdec-gp102-layout", "nvdec-gp107-image")),
+    "nvidia/gp107/nvdec/sig.bin": ("copy", "nvdec-gp107-sig"),
+    "nvidia/gp102/nvenc/image.bin": ("copy", "nvenc-gp102-image"),
+    "nvidia/gp102/nvenc/desc.bin": ("lsdesc", ("nvenc-gp102-layout", "nvenc-gp102-image")),
+}
+# Chips that share a directory's files get relative symlinks, as linux-firmware does.
+LINKS = {
+    "nvidia/gp104/nvdec": "nvidia/gp102/nvdec",
+    "nvidia/gp106/nvdec": "nvidia/gp102/nvdec",
+    "nvidia/gp108/nvdec": "nvidia/gp107/nvdec",
+    "nvidia/gp104/nvenc": "nvidia/gp102/nvenc",
+    "nvidia/gp106/nvenc": "nvidia/gp102/nvenc",
+    "nvidia/gp107/nvenc": "nvidia/gp102/nvenc",
+    "nvidia/gp108/nvenc": "nvidia/gp102/nvenc",
+}
+LINK_FILES = {"nvdec": ("image.bin", "desc.bin", "sig.bin"), "nvenc": ("image.bin", "desc.bin")}
+# Malformed input surfaces from the parsers as these; report them as a clean error.
+PARSE_ERRORS = (struct.error, ValueError, IndexError, OverflowError, tarfile.TarError, zlib.error)
+
+# sha256 of each generated/copied output file (filled from a verified run; checked on write).
+OUTPUT_SHA256 = {
+    "nvidia/gp102/nvdec/image.bin": "5cc462cde68020a74cfee3fca143f29cb53bd66262ccbb914681b5f3f1dc70d0",
+    "nvidia/gp102/nvdec/sig.bin": "2ebe0dfe3cf9ea29b0968ace3e296679fda2ec219f98d8a38b42d34ac7605bcf",
+    "nvidia/gp107/nvdec/image.bin": "1a162e65094f5e8cdf70166d8ee6468e132ccf47b703c29ea2a37d453f791fab",
+    "nvidia/gp107/nvdec/sig.bin": "684f8d4047b911015f9e4277494856ecda03aea4bdc22dc07f4a3bca5f1e4c16",
+    "nvidia/gp102/nvenc/image.bin": "cd91dce1fe5ceb5cee644a24881ff65d21a07a3ec2b5d8cff052e90a0366e736",
+    "nvidia/gp102/nvdec/desc.bin": "381a7e4eaaabc87f2e5fa6afafeefcc443f1628fdce191a897165c313b37adcf",
+    "nvidia/gp107/nvdec/desc.bin": "381a7e4eaaabc87f2e5fa6afafeefcc443f1628fdce191a897165c313b37adcf",
+    "nvidia/gp102/nvenc/desc.bin": "bc5df1cb88aed4629ea6fa9ad0a51748736f1a28eb573e5f8d0663009e377a79",
+}
+
+
+class ExtractError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- ELF
+
+def _elf_sections(src):
+    if src[:4] != b"\x7fELF" or src[4] != 2 or src[5] != 1:
+        raise ExtractError("not a little-endian ELF64 object")
+    e_shoff, = struct.unpack_from("<Q", src, 0x28)
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", src, 0x3a)
+    hdrs = [struct.unpack_from("<IIQQQQIIQQ", src, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+    stroff = hdrs[e_shstrndx][4]
+
+    def nm(h):
+        return src[stroff + h[0]:src.index(b"\0", stroff + h[0])].decode("ascii", "replace")
+    return [(nm(h),) + h for h in hdrs]
+
+
+def find_records(src, wanted):
+    """Return {name: bytes} for every wanted (size, sha256) record found in an ELF object.
+
+    Packed records are 24-byte entries {u32 size, u32 stored size, u64 pointer, u32 flags, u32}
+    whose pointer is an absolute relocation into a data section; flags bit 0 means the
+    stored bytes are a raw deflate stream.
+    """
+    secs = _elf_sections(src)
+    symtab = next((s for s in secs if s[2] == 2), None)
+    if symtab is None:
+        raise ExtractError("object has no symbol table")
+    data = {i: s for i, s in enumerate(secs) if s[2] == 1 and s[5] and s[6]}  # PROGBITS with file data
+    syms_off, syms_size = symtab[5], symtab[6]
+    by_size = {}
+    for name, (size, digest) in wanted.items():
+        by_size.setdefault(size, []).append((name, digest))
+    found = {}
+    for s in secs:
+        if s[2] != 4:  # SHT_RELA
+            continue
+        target = s[8]  # sh_info: section the relocations apply to
+        if target not in data:
+            continue
+        t_off, t_size = data[target][5], data[target][6]
+        for o in range(s[5], s[5] + s[6], 24):
+            r_off, r_info, r_add = struct.unpack_from("<QQq", src, o)
+            if r_info & 0xffffffff != 1 or r_off < 8 or r_off + 16 > t_size:
+                continue  # only R_X86_64_64 at +8 of a record
+            rec = t_off + r_off - 8
+            size, stored, = struct.unpack_from("<II", src, rec)
+            if size not in by_size:
+                continue
+            flags, = struct.unpack_from("<I", src, rec + 16)
+            sym = r_info >> 32
+            if (sym + 1) * 24 > syms_size:
+                continue
+            st_shndx, st_value = struct.unpack_from("<HQ", src, syms_off + sym * 24 + 6)
+            if st_shndx not in data:
+                continue
+            p = data[st_shndx][5] + st_value + r_add
+            if p < 0 or p + stored > len(src):
+                continue
+            blob = src[p:p + stored]
+            if flags & 1:
+                try:
+                    blob = zlib.decompressobj(-15).decompress(blob, size)
+                except zlib.error:
+                    continue
+            if len(blob) != size:
+                continue
+            digest = hashlib.sha256(blob).hexdigest()
+            for name, want in by_size[size]:
+                if digest == want:
+                    found[name] = blob
+    return found
+
+
+# --------------------------------------------------------------------------- layout -> nouveau desc
+
+LS_DESC_V1_SIZE = 656
+
+
+def make_ls_desc(layout, image_size):
+    """Build nouveau's struct nvfw_ls_desc_v1 from a layout table.
+
+    The table is u32 words: bootloader offset, bootloader size, application size,
+    application offset, overlay count N, N code overlays (offset, size), N data overlays
+    (offset, size), resident data (offset, size). Offsets are from the image start.
+    The code part ends where the last code overlay ends; everything after it is data.
+    """
+    if len(layout) % 4:
+        raise ExtractError("layout table is not a whole number of words")
+    w = struct.unpack("<%dI" % (len(layout) // 4), layout)
+    if len(w) < 7:
+        raise ExtractError("layout table too short")
+    bl_off, bl_size, app_size, app_off, n = w[:5]
+    if n < 1 or len(w) != 5 + 4 * n + 2 or 2 * n > 64:
+        raise ExtractError("layout table size does not match its overlay count")
+    code = [(w[5 + 2 * i], w[6 + 2 * i]) for i in range(n)]
+    dmem = [(w[5 + 2 * n + 2 * i], w[6 + 2 * n + 2 * i]) for i in range(n)]
+    code_end = code[-1][0] + code[-1][1]
+    if app_off + app_size > image_size or not app_off <= code_end <= image_size or code_end % 256:
+        raise ExtractError("layout table does not fit the image")
+    head = struct.pack("<4I64s13I",
+                       LS_DESC_V1_SIZE, image_size, 0, 0, b"",
+                       bl_off, bl_size, 0, 0,                  # bootloader: offset, size, IMEM offset, entry
+                       app_off, app_size, 0, 0, 0,             # app: offset, size, IMEM offset, entry, DMEM offset
+                       code[0][0] - app_off, code_end - code[0][0],  # resident code (app-relative)
+                       code_end - app_off, image_size - code_end)    # resident data (app-relative)
+    ovl = b"".join(struct.pack("<II", a, b) for a, b in code + dmem)
+    desc = head + struct.pack("<II", n, n) + ovl.ljust(64 * 8, b"\0") + struct.pack("<I", 0)
+    assert len(desc) == LS_DESC_V1_SIZE
+    return desc
+
+
+# --------------------------------------------------------------------------- inputs
+
+def _payload_offset(f):
+    head = f.read(32768)
+    m = re.search(rb"^skip=(\d+)$", head, re.M)
+    if not m:
+        raise ExtractError("not a makeself NVIDIA installer (no skip= line)")
+    f.seek(0)
+    for _ in range(int(m.group(1)) - 1):
+        if not f.readline():
+            raise ExtractError("installer is truncated")
+    return f.tell()
+
+
+def _decompressor(magic):
+    if magic.startswith(b"\x28\xb5\x2f\xfd"):
+        return ["zstd", "-dc"]
+    if magic.startswith(b"\xfd7zXZ"):
+        return ["xz", "-dc"]
+    if magic.startswith(b"\x1f\x8b"):
+        return ["gzip", "-dc"]
+    raise ExtractError("unknown installer payload compression")
+
+
+def object_from_run(path):
+    """Read nv-kernel.o_binary out of an NVIDIA .run installer without running it."""
+    with open(path, "rb") as f:
+        off = _payload_offset(f)
+        f.seek(off)
+        magic = f.read(6)
+    cmd = _decompressor(magic)
+    if shutil.which(cmd[0]) is None:
+        raise ExtractError(f"'{cmd[0]}' is needed to unpack {path}")
+    with open(path, "rb") as f:
+        f.seek(off)
+        proc = subprocess.Popen(cmd, stdin=f, stdout=subprocess.PIPE)
+        found = None
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
+                for m in tar:
+                    if m.isfile() and m.name.endswith("kernel/nvidia/" + OBJECT_NAME):
+                        found = tar.extractfile(m).read()
+                        break
+        except tarfile.TarError as e:
+            raise ExtractError(f"{path}: installer payload is damaged ({e})") from None
+        finally:
+            proc.stdout.close()
+            if found is None:
+                rc = proc.wait()
+            else:
+                proc.kill()  # the rest of the payload is not needed
+                proc.wait()
+    if found is not None:
+        return found
+    if rc:
+        raise ExtractError(f"{path}: '{cmd[0]}' failed with status {rc} (truncated or damaged installer?)")
+    raise ExtractError(f"{path}: no kernel/nvidia/{OBJECT_NAME} in the installer")
+
+
+def _version_key(text):
+    """Sort key for the last driver version (e.g. 580.196.07) in a path or name."""
+    found = re.findall(r"(?<![\d.])(\d{3,})\.(\d+)(?:\.(\d+))?(?![\d])", text)
+    if not found:
+        return (0,)
+    return tuple(int(x or 0) for x in found[-1])
+
+
+def find_installed(roots=("/usr/src", "/usr/lib/nvidia", "/usr/share/nvidia")):
+    """Look for the object in installed driver source trees (DKMS and distribution packages).
+
+    Returns paths newest driver version first.
+    """
+    hits = []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, _, files in os.walk(root):
+            if OBJECT_NAME in files:
+                hits.append(os.path.join(dirpath, OBJECT_NAME))
+    return sorted(hits, key=lambda p: (_version_key(p), p), reverse=True)
+
+
+def _read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def load_object(path):
+    if os.path.isdir(path):
+        for dirpath, _, files in os.walk(path):
+            if OBJECT_NAME in files:
+                found = os.path.join(dirpath, OBJECT_NAME)
+                return _read(found), found
+        raise ExtractError(f"{path}: no {OBJECT_NAME} below this directory")
+    with open(path, "rb") as f:
+        magic = f.read(4)
+    if magic == b"\x7fELF":
+        return _read(path), path
+    return object_from_run(path), path
+
+
+def branch_releases(index_html, branch=DOWNLOAD_BRANCH):
+    """<branch>.x versions listed in NVIDIA's download index page, newest first."""
+    vers = set(re.findall(r"""href=["']?(%s\.\d+(?:\.\d+)?)/""" % re.escape(branch), index_html))
+    if not vers:
+        raise ExtractError(f"no {branch}.x release in NVIDIA's download index")
+    return sorted(vers, key=_version_key, reverse=True)
+
+
+def resolve_downloads(limit=DOWNLOAD_TRIES):
+    """The newest <limit> releases of DOWNLOAD_BRANCH, newest first, read from NVIDIA's index."""
+    print(f"looking up {DOWNLOAD_BRANCH}.x drivers at {DOWNLOAD_INDEX}", file=sys.stderr)
+    try:
+        with urllib.request.urlopen(DOWNLOAD_INDEX, timeout=NET_TIMEOUT) as r:
+            html = r.read(4 << 20).decode("utf-8", "replace")
+    except OSError as e:
+        raise ExtractError(f"cannot read NVIDIA's download index ({e}); pass --download VERSION "
+                           "or a local NVIDIA-Linux-x86_64-<version>.run instead") from None
+    return branch_releases(html)[:limit]
+
+
+def download(version, dest):
+    if not re.fullmatch(r"\d+\.\d+(\.\d+)?", version):
+        raise ExtractError("bad driver version")
+    url = DOWNLOAD_URL.format(v=version)
+    out = os.path.join(dest, os.path.basename(url))
+    print(f"downloading {url} into {dest}", file=sys.stderr)
+    with urllib.request.urlopen(url, timeout=NET_TIMEOUT) as r, open(out, "wb") as f:
+        shutil.copyfileobj(r, f, 1 << 20)
+        want = r.headers.get("Content-Length")
+        got = f.tell()
+    if want and want.isdigit() and got != int(want):
+        raise ExtractError(f"download incomplete: {got} of {want} bytes from {url}")
+    return out
+
+
+def default_tmpdir():
+    """$TMPDIR if set, else /var/tmp: the installer is ~400 MB and /tmp is often a small tmpfs."""
+    return os.environ.get("TMPDIR") or ("/var/tmp" if os.path.isdir("/var/tmp") else None)
+
+
+# --------------------------------------------------------------------------- output
+
+def build_outputs(records):
+    """Return ({path: bytes}, missing record names, incomplete engine dirs).
+
+    An engine directory is written only when every one of its files could be built, so
+    nouveau never finds an image without its signature or descriptor.
+    """
+    out = {}
+    missing = set()
+    for path, (how, src) in FIRMWARE.items():
+        if how == "copy":
+            if src not in records:
+                missing.add(src)
+                continue
+            out[path] = records[src]
+        else:
+            layout, image = src
+            if layout not in records or image not in records:
+                missing.update(x for x in src if x not in records)
+                continue
+            out[path] = make_ls_desc(records[layout], len(records[image]))
+    for path, blob in out.items():
+        want = OUTPUT_SHA256.get(path)
+        if want and hashlib.sha256(blob).hexdigest() != want:
+            raise ExtractError(f"{path}: produced bytes do not match the pinned sha256")
+    dirs = {os.path.dirname(p) for p in FIRMWARE}
+    incomplete = sorted(d for d in dirs
+                        if any(os.path.dirname(p) == d and p not in out for p in FIRMWARE))
+    out = {p: b for p, b in out.items() if os.path.dirname(p) not in incomplete}
+    return out, missing, incomplete
+
+
+def dangling_link_dirs(prefix):
+    """Chip link directories that are symlinks to nothing (they would make a link write fail)."""
+    return sorted(link for link in LINKS
+                  if os.path.islink(os.path.join(prefix, link))
+                  and not os.path.exists(os.path.join(prefix, link)))
+
+
+def write_tree(out, prefix, dry_run=False):
+    written = []
+    skip = set(dangling_link_dirs(prefix))
+    for link in sorted(skip):
+        print(f"nvidia-fw-extract: {os.path.join(prefix, link)} is a dangling symlink; "
+              "not linking that chip", file=sys.stderr)
+    for path, blob in sorted(out.items()):
+        dst = os.path.join(prefix, path)
+        written.append((path, hashlib.sha256(blob).hexdigest(), len(blob)))
+        if dry_run:
+            continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst), prefix=".nvfw.")
+        with os.fdopen(fd, "wb") as f:
+            f.write(blob)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dst)
+    have = {os.path.dirname(p) for p in out}
+    for link, target in sorted(LINKS.items()):
+        if target not in have or link in skip:
+            continue
+        for name in LINK_FILES[os.path.basename(target)]:
+            if os.path.join(target, name) not in out:
+                continue
+            dst = os.path.join(prefix, link, name)
+            rel = os.path.relpath(os.path.join(prefix, target, name), os.path.dirname(dst))
+            if os.path.isdir(os.path.dirname(dst)) and os.path.isdir(os.path.join(prefix, target)) \
+                    and os.path.samefile(
+                    os.path.dirname(dst), os.path.join(prefix, target)):
+                # The link directory already resolves to the target directory (a directory
+                # symlink, as in deduplicated firmware trees): the file is already there.
+                written.append((os.path.join(link, name), "(directory already links to "
+                                + target + ")", 0))
+                continue
+            written.append((os.path.join(link, name), "-> " + os.path.join(target, name), 0))
+            if dry_run:
+                continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.isdir(dst) and not os.path.islink(dst):
+                raise ExtractError(f"{dst} is a directory; not replacing it")
+            tmp = os.path.join(os.path.dirname(dst), f".nvfw.{os.getpid()}.{name}")
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            os.symlink(rel, tmp)
+            os.replace(tmp, dst)
+    return written
+
+
+def verify_tree(prefix):
+    bad = 0
+    for path in sorted(OUTPUT_SHA256):
+        p = os.path.join(prefix, path)
+        try:
+            got = hashlib.sha256(_read(p)).hexdigest()
+        except OSError:
+            print(f"missing  {path}")
+            bad += 1
+            continue
+        ok = got == OUTPUT_SHA256[path]
+        bad += not ok
+        print(f"{'ok' if ok else 'MISMATCH':8} {path}")
+    return bad
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("source", nargs="?",
+                    help="NVIDIA-Linux-x86_64-<version>.run, an extracted driver directory, or "
+                         f"{OBJECT_NAME}; default: search installed driver sources under /usr/src")
+    ap.add_argument("--download", metavar="VERSION", nargs="?", const="newest",
+                    help=f"download NVIDIA's installer for VERSION (default: the newest "
+                         f"{DOWNLOAD_BRANCH}.x release listed by NVIDIA; if it lacks the ucode, "
+                         f"older {DOWNLOAD_BRANCH}.x releases, up to {DOWNLOAD_TRIES} downloads) "
+                         "from download.nvidia.com and read it; nothing is installed or run")
+    ap.add_argument("--tmpdir", default=None,
+                    help="where a download is kept while it is read (default: $TMPDIR, else /var/tmp)")
+    ap.add_argument("--prefix", default="/lib/firmware", help="firmware root (default /lib/firmware)")
+    ap.add_argument("--dry-run", action="store_true", help="list what would be written")
+    ap.add_argument("--verify", action="store_true", help="check the files already under --prefix")
+    a = ap.parse_args(argv)
+
+    if a.verify:
+        return 1 if verify_tree(a.prefix) else 0
+    try:
+        if a.download:
+            candidates = resolve_downloads() if a.download == "newest" else [a.download]
+            sources = [("download", v) for v in candidates]
+        elif a.source:
+            sources = [("path", a.source)]
+        else:
+            sources = [("path", p) for p in find_installed()]
+            if not sources:
+                raise ExtractError("no installed NVIDIA driver sources found; pass a .run file, "
+                                   "a driver directory, or --download")
+        result = None
+        for i, (kind, src) in enumerate(sources):
+            last = i == len(sources) - 1
+            try:
+                got = _extract_one(kind, src, a.tmpdir)
+            except (ExtractError, OSError) as e:
+                if last and result is None:
+                    raise
+                print(f"nvidia-fw-extract: {e}" + ("" if last else "; trying the next driver"),
+                      file=sys.stderr)
+                continue
+            if result is None or len(got[0]) > len(result[0]):
+                result = got
+            if not result[2]:  # complete
+                break
+            print("nvidia-fw-extract: this driver lacks part of the ucode; trying the next driver",
+                  file=sys.stderr)
+        out, missing, incomplete = result
+        if not out:
+            raise ExtractError("this driver carries none of the known GP10x video ucode "
+                               f"(use a {DOWNLOAD_BRANCH}-series driver, e.g. --download)")
+        for path, what, size in write_tree(out, a.prefix, a.dry_run):
+            print(f"{'would write' if a.dry_run else 'wrote'} {os.path.join(a.prefix, path)} {what}"
+                  + (f" ({size} bytes)" if size else ""))
+        rc = 0
+        if incomplete:
+            print("skipped (driver lacks part of it): " + ", ".join(incomplete)
+                  + "; missing: " + ", ".join(sorted(missing)), file=sys.stderr)
+            rc = 2
+        print("This firmware is NVIDIA's; it is for use on this machine only. Do not redistribute it.",
+              file=sys.stderr)
+        return rc
+    except (ExtractError, OSError) + PARSE_ERRORS as e:
+        print(f"nvidia-fw-extract: {e}", file=sys.stderr)
+        return 1
+
+
+def _extract_one(kind, src, tmpdir):
+    """Read one driver source; return build_outputs() for it."""
+    with tempfile.TemporaryDirectory(dir=tmpdir or default_tmpdir()) as tmp:
+        if kind == "download":
+            src = download(src, tmp)
+        try:
+            obj, where = load_object(src)
+        except PARSE_ERRORS as e:
+            raise ExtractError(f"{src}: cannot parse ({type(e).__name__}: {e})") from None
+    digest = hashlib.sha256(obj).hexdigest()
+    known = [v for v, d in TESTED_DRIVERS.items() if d == digest]
+    print(f"driver object: {where} ({'tested ' + known[0] if known else 'untested version'})",
+          file=sys.stderr)
+    try:
+        records = find_records(obj, RECORDS)
+    except PARSE_ERRORS as e:
+        raise ExtractError(f"{where}: malformed object ({type(e).__name__}: {e})") from None
+    return build_outputs(records)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
