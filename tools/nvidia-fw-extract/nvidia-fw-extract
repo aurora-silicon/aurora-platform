@@ -36,8 +36,9 @@ DOWNLOAD_INDEX = "https://download.nvidia.com/XFree86/Linux-x86_64/"
 # A plain --download takes the newest release of this branch from the index at run time.
 # 580 is the last driver branch that supports Pascal GPUs.
 DOWNLOAD_BRANCH = "580"
-# Used only when the newest release no longer carries the ucode (or the index is unreachable).
-FALLBACK_DOWNLOAD = "580.196.07"
+# When the newest release lacks the ucode, older releases of the branch are tried, newest
+# first, up to this many downloads in total.
+DOWNLOAD_TRIES = 3
 NET_TIMEOUT = 60  # seconds without data before a download is abandoned
 
 # Driver objects this list was checked against (sha256 of kernel/nvidia/nv-kernel.o_binary).
@@ -319,18 +320,24 @@ def load_object(path):
     return object_from_run(path), path
 
 
-def newest_release(index_html, branch=DOWNLOAD_BRANCH):
-    """Newest <branch>.x version listed in NVIDIA's download index page."""
+def branch_releases(index_html, branch=DOWNLOAD_BRANCH):
+    """<branch>.x versions listed in NVIDIA's download index page, newest first."""
     vers = set(re.findall(r"""href=["']?(%s\.\d+(?:\.\d+)?)/""" % re.escape(branch), index_html))
     if not vers:
         raise ExtractError(f"no {branch}.x release in NVIDIA's download index")
-    return max(vers, key=_version_key)
+    return sorted(vers, key=_version_key, reverse=True)
 
 
-def resolve_download():
-    print(f"looking up the newest {DOWNLOAD_BRANCH}.x driver at {DOWNLOAD_INDEX}", file=sys.stderr)
-    with urllib.request.urlopen(DOWNLOAD_INDEX, timeout=NET_TIMEOUT) as r:
-        return newest_release(r.read(4 << 20).decode("utf-8", "replace"))
+def resolve_downloads(limit=DOWNLOAD_TRIES):
+    """The newest <limit> releases of DOWNLOAD_BRANCH, newest first, read from NVIDIA's index."""
+    print(f"looking up {DOWNLOAD_BRANCH}.x drivers at {DOWNLOAD_INDEX}", file=sys.stderr)
+    try:
+        with urllib.request.urlopen(DOWNLOAD_INDEX, timeout=NET_TIMEOUT) as r:
+            html = r.read(4 << 20).decode("utf-8", "replace")
+    except OSError as e:
+        raise ExtractError(f"cannot read NVIDIA's download index ({e}); pass --download VERSION "
+                           "or a local NVIDIA-Linux-x86_64-<version>.run instead") from None
+    return branch_releases(html)[:limit]
 
 
 def download(version, dest):
@@ -341,6 +348,10 @@ def download(version, dest):
     print(f"downloading {url} into {dest}", file=sys.stderr)
     with urllib.request.urlopen(url, timeout=NET_TIMEOUT) as r, open(out, "wb") as f:
         shutil.copyfileobj(r, f, 1 << 20)
+        want = r.headers.get("Content-Length")
+        got = f.tell()
+    if want and want.isdigit() and got != int(want):
+        raise ExtractError(f"download incomplete: {got} of {want} bytes from {url}")
     return out
 
 
@@ -382,8 +393,19 @@ def build_outputs(records):
     return out, missing, incomplete
 
 
+def dangling_link_dirs(prefix):
+    """Chip link directories that are symlinks to nothing (they would make a link write fail)."""
+    return sorted(link for link in LINKS
+                  if os.path.islink(os.path.join(prefix, link))
+                  and not os.path.exists(os.path.join(prefix, link)))
+
+
 def write_tree(out, prefix, dry_run=False):
     written = []
+    skip = set(dangling_link_dirs(prefix))
+    for link in sorted(skip):
+        print(f"nvidia-fw-extract: {os.path.join(prefix, link)} is a dangling symlink; "
+              "not linking that chip", file=sys.stderr)
     for path, blob in sorted(out.items()):
         dst = os.path.join(prefix, path)
         written.append((path, hashlib.sha256(blob).hexdigest(), len(blob)))
@@ -397,7 +419,7 @@ def write_tree(out, prefix, dry_run=False):
         os.replace(tmp, dst)
     have = {os.path.dirname(p) for p in out}
     for link, target in sorted(LINKS.items()):
-        if target not in have:
+        if target not in have or link in skip:
             continue
         for name in LINK_FILES[os.path.basename(target)]:
             if os.path.join(target, name) not in out:
@@ -449,9 +471,9 @@ def main(argv=None):
                          f"{OBJECT_NAME}; default: search installed driver sources under /usr/src")
     ap.add_argument("--download", metavar="VERSION", nargs="?", const="newest",
                     help=f"download NVIDIA's installer for VERSION (default: the newest "
-                         f"{DOWNLOAD_BRANCH}.x release listed by NVIDIA, falling back to "
-                         f"{FALLBACK_DOWNLOAD} if that one lacks the ucode) from "
-                         "download.nvidia.com and read it; nothing is installed or run")
+                         f"{DOWNLOAD_BRANCH}.x release listed by NVIDIA; if it lacks the ucode, "
+                         f"older {DOWNLOAD_BRANCH}.x releases, up to {DOWNLOAD_TRIES} downloads) "
+                         "from download.nvidia.com and read it; nothing is installed or run")
     ap.add_argument("--tmpdir", default=None,
                     help="where a download is kept while it is read (default: $TMPDIR, else /var/tmp)")
     ap.add_argument("--prefix", default="/lib/firmware", help="firmware root (default /lib/firmware)")
@@ -463,16 +485,7 @@ def main(argv=None):
         return 1 if verify_tree(a.prefix) else 0
     try:
         if a.download:
-            candidates = [a.download]
-            if a.download == "newest":
-                try:
-                    candidates = [resolve_download()]
-                except (OSError, ExtractError) as e:
-                    print(f"nvidia-fw-extract: cannot read the download index ({e}); "
-                          f"using {FALLBACK_DOWNLOAD}", file=sys.stderr)
-                    candidates = []
-                if FALLBACK_DOWNLOAD not in candidates:
-                    candidates.append(FALLBACK_DOWNLOAD)
+            candidates = resolve_downloads() if a.download == "newest" else [a.download]
             sources = [("download", v) for v in candidates]
         elif a.source:
             sources = [("path", a.source)]

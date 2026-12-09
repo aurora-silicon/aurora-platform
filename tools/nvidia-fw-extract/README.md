@@ -35,8 +35,12 @@ because the installer is about 400 MB and `/tmp` is often a small tmpfs).
 
 A plain `--download` reads NVIDIA's download index at run time and takes the
 newest 580.x release (580 is the last driver branch for Pascal). If that release
-does not carry the firmware, or the index cannot be read, it falls back to
-580.196.07. Downloads time out after 60 s without data. Several installed driver
+does not carry the firmware, older 580.x releases are tried, newest first, up to
+three downloads in total. If the index cannot be read, the tool stops and asks
+for `--download VERSION` or a local `.run`. Downloads time out after 60 s
+without data, and a body shorter than its Content-Length is reported as an
+incomplete download. A chip link directory that is a dangling symlink is left
+alone with a warning. Several installed driver
 trees are tried newest version first; the first one that carries every file wins.
 
 Exit status: 0 all files written, 2 some engine skipped because the driver lacks

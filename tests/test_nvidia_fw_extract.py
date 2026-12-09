@@ -14,6 +14,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -264,35 +265,70 @@ class NvidiaFwExtractTests(unittest.TestCase):
             self.assertEqual(self.t.main(['--prefix', str(prefix)]), 0)
             self.assertEqual((prefix / 'nvidia/gp102/nvdec/image.bin').read_bytes(), self.image)
 
-    def test_newest_release_from_index(self):
+    def test_branch_releases_from_index(self):
         html = ("<a href='570.211.01/'>x</a><a href='580.65.06/'>x</a>"
                 "<a href='580.196.11/'>x</a><a href='580.196.7/'>x</a><a href='590.48.01/'>x</a>")
-        self.assertEqual(self.t.newest_release(html), '580.196.11')
+        self.assertEqual(self.t.branch_releases(html), ['580.196.11', '580.196.7', '580.65.06'])
         with self.assertRaises(self.t.ExtractError):
-            self.t.newest_release("<a href='590.48.01/'>")
+            self.t.branch_releases("<a href='590.48.01/'>")
 
-    def test_download_newest_falls_back_when_ucode_missing(self):
+    def _fake_downloads(self, runs, fetched):
+        def fake_download(version, dest):
+            fetched.append(version)
+            out = Path(dest) / ('NVIDIA-Linux-x86_64-%s.run' % version)
+            out.write_bytes(runs[version])
+            return str(out)
+        self.t.download = fake_download
+
+    def test_download_walks_older_releases_when_ucode_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
             runs = {'580.999.01': build_run(build_elf([b'z' * 64])),
-                    self.t.FALLBACK_DOWNLOAD: build_run(build_elf(self.payloads))}
+                    '580.998.02': build_run(build_elf(self.payloads))}
             fetched = []
-
-            def fake_download(version, dest):
-                fetched.append(version)
-                out = Path(dest) / ('NVIDIA-Linux-x86_64-%s.run' % version)
-                out.write_bytes(runs[version])
-                return str(out)
-            self.t.resolve_download = lambda: '580.999.01'
-            self.t.download = fake_download
+            self._fake_downloads(runs, fetched)
+            self.t.resolve_downloads = lambda: ['580.999.01', '580.998.02', '580.997.03']
             prefix = Path(tmp) / 'fw'
             self.assertEqual(self.t.main(['--download', '--tmpdir', tmp, '--prefix', str(prefix)]), 0)
-            self.assertEqual(fetched, ['580.999.01', self.t.FALLBACK_DOWNLOAD])
+            self.assertEqual(fetched, ['580.999.01', '580.998.02'])
             self.assertEqual((prefix / 'nvidia/gp102/nvenc/image.bin').read_bytes(), self.enc)
             # an explicit version is used alone
             fetched.clear()
             self.assertEqual(self.t.main(['--download', '580.999.01', '--tmpdir', tmp,
                                           '--prefix', str(prefix)]), 1)
             self.assertEqual(fetched, ['580.999.01'])
+
+    def test_download_index_unreadable_fails_cleanly(self):
+        with mock.patch.object(self.t.urllib.request, 'urlopen', side_effect=OSError('unreachable')), \
+                tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(self.t.ExtractError) as cm:
+                self.t.resolve_downloads()
+            self.assertIn('--download VERSION', str(cm.exception))
+            self.assertEqual(self.t.main(['--download', '--tmpdir', tmp,
+                                          '--prefix', str(Path(tmp) / 'fw')]), 1)
+            self.assertFalse((Path(tmp) / 'fw').exists())
+
+    def test_download_short_body_is_reported(self):
+        class Resp(io.BytesIO):
+            headers = {'Content-Length': '100'}
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+        with mock.patch.object(self.t.urllib.request, 'urlopen', return_value=Resp(b'x' * 40)), \
+                tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(self.t.ExtractError, 'download incomplete: 40 of 100'):
+                self.t.download('580.196.07', tmp)
+
+    def test_dangling_chip_link_dir_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = Path(tmp) / 'nv-kernel.o_binary'
+            obj.write_bytes(build_elf(self.payloads))
+            prefix = Path(tmp) / 'fw'
+            (prefix / 'nvidia/gp104').mkdir(parents=True)
+            os.symlink('../nowhere/nvdec', prefix / 'nvidia/gp104/nvdec')
+            self.assertEqual(self.t.main([str(obj), '--prefix', str(prefix)]), 0)
+            self.assertTrue((prefix / 'nvidia/gp104/nvdec').is_symlink())
+            self.assertEqual((prefix / 'nvidia/gp106/nvdec/image.bin').read_bytes(), self.image)
 
     def test_make_install(self):
         with tempfile.TemporaryDirectory() as tmp:
