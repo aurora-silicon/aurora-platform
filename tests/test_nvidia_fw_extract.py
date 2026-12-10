@@ -293,6 +293,39 @@ class NvidiaFwExtractTests(unittest.TestCase):
             (prefix / 'nvidia/gp102/pmu/sig.bin').write_bytes(self.pmu_sig_old)
             self.assertEqual(self.t.main(['--verify', '--prefix', str(prefix)]), 1)
 
+    def test_acr_hs_and_bl_wrappers(self):
+        rng = random.Random(2026)
+        bl_hdr = bytes(rng.getrandbits(8) for _ in range(24))
+        bl_img = bytes(rng.getrandbits(8) for _ in range(768))
+        hs_img = bytes(rng.getrandbits(8) for _ in range(0x1000))
+        hs_lay = bytes(rng.getrandbits(8) for _ in range(36))
+        sig_d = bytes(rng.getrandbits(8) for _ in range(16))
+        sig_p = bytes(rng.getrandbits(8) for _ in range(16))
+        pl = struct.pack('<I', 0x3a20)
+        ps = struct.pack('<I', 0)
+
+        bl = self.t.make_bl_bin(bl_hdr, bl_img)
+        self.assertEqual(len(bl), 0x200 + len(bl_img))
+        self.assertEqual(struct.unpack_from('<6I', bl, 0), (0x10de, 1, len(bl), 0x100, 0x200, len(bl_img)))
+        self.assertEqual(bl[0x100:0x118], bl_hdr)
+        self.assertEqual(bl[0x200:], bl_img)
+
+        hs = self.t.make_hs_bin(hs_img, hs_lay, sig_d, sig_p, pl, ps)
+        self.assertEqual(len(hs), 0x200 + len(hs_img))
+        self.assertEqual(struct.unpack_from('<6I', hs, 0), (0x10de, 1, len(hs), 0x100, 0x200, len(hs_img)))
+        self.assertEqual(struct.unpack_from('<8I', hs, 0x100), (0x120, 16, 0x130, 16, 0x140, 0x144, 0x148, 36))
+        self.assertEqual(hs[0x120:0x130], sig_d)
+        self.assertEqual(hs[0x130:0x140], sig_p)
+        self.assertEqual(hs[0x140:0x144], pl)
+        self.assertEqual(hs[0x144:0x148], ps)
+        self.assertEqual(hs[0x148:0x148 + 36], hs_lay)
+        self.assertEqual(hs[0x200:], hs_img)
+
+        with self.assertRaises(self.t.ExtractError):
+            self.t.make_hs_bin(hs_img, hs_lay, sig_d[:-1], sig_p, pl, ps)
+        with self.assertRaises(self.t.ExtractError):
+            self.t.make_bl_bin(b'\0' * 0x101, bl_img)
+
     def test_run_installer_end_to_end(self):
         obj = build_elf(self.payloads)
         with tempfile.TemporaryDirectory() as tmp:

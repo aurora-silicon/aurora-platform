@@ -80,6 +80,15 @@ RECORDS = {
     "sec2-gp102-image-580.178": (221440, "7b30debec1182643fd91aa003e8aa3b026a00058e22e3c6f9ada86ed8990868b"),
     "sec2-gp102-desc-580.178": (656, "671429aebb50b2e4b01e8677528b4db1a86edaa3d8a5af0a74b7ab1af5d75d30"),
     "sec2-gp102-sig-580.178": (192, "8403cfdb08fdc589fa671a12483709803a74fac25470decdd9667c42f6de35a8"),
+    # GP102..GP108 ACR HS load + SEC2 HS bootloader (identical across 580.178.04 / 580.196.07 / 580.196.11).
+    "acr-gp102-load-image": (17152, "8e5a8fcce81f04947b20d86a7a0071e99c7687ca04f734a110e31a98c8c99fae"),
+    "acr-gp102-load-layout": (36, "910c2d7e54eb756119b14bba4d8df08a7e961540a92988824ad8669264da3865"),
+    "acr-gp102-load-sig-prod": (16, "600638cf0bb29349d07ec773c06f0ee23e46a13c534f4375d0241944b9464870"),
+    "acr-gp102-load-sig-dbg": (16, "ca58ad2a46730c4c1bb37b3dcb435608258c2f29ee78bf5fd70c44c0dcdd8030"),
+    "acr-gp102-load-patch-loc": (4, "da9d1ddace61f318ab9d1f034cfedbb61f700f7f693a8370f06c8efe969db576"),
+    "acr-gp102-load-patch-sig": (4, "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"),
+    "acr-gp102-bl-image": (768, "f21f1cfbb8fffa8067685314367fc4c50f3f84dd99eda7c19db4292d9269b9d9"),
+    "acr-gp102-bl-header": (24, "3196d0c5e8817736651f0d888951d4f7aca10dfa4dedd908bac760e8c3335faf"),
 }
 
 # Version-pinned output recipes per engine directory.
@@ -154,6 +163,19 @@ ENGINE_RECIPES = {
                           "8403cfdb08fdc589fa671a12483709803a74fac25470decdd9667c42f6de35a8"),
         },
     ],
+    "nvidia/gp102/acr": [
+        {
+            "bl-1.bin": ("blbin", ("acr-gp102-bl-header", "acr-gp102-bl-image"),
+                         "01326cc997716bebb0eab9fe1f463fffa0ee586079e4ca0e5bb096ab6fcfedab"),
+            "ucode_load-1.bin": (
+                "hsbin",
+                ("acr-gp102-load-image", "acr-gp102-load-layout",
+                 "acr-gp102-load-sig-dbg", "acr-gp102-load-sig-prod",
+                 "acr-gp102-load-patch-loc", "acr-gp102-load-patch-sig"),
+                "e098200b6d34bf87e314e16990167e45f5dd0233eda88af483f21c481850fc9c",
+            ),
+        },
+    ],
 }
 # Chips that share a directory's files get relative symlinks, as linux-firmware does.
 LINKS = {
@@ -172,12 +194,17 @@ LINKS = {
     "nvidia/gp106/sec2": "nvidia/gp102/sec2",
     "nvidia/gp107/sec2": "nvidia/gp102/sec2",
     "nvidia/gp108/sec2": "nvidia/gp102/sec2",
+    "nvidia/gp104/acr": "nvidia/gp102/acr",
+    "nvidia/gp106/acr": "nvidia/gp102/acr",
+    "nvidia/gp107/acr": "nvidia/gp102/acr",
+    "nvidia/gp108/acr": "nvidia/gp102/acr",
 }
 LINK_FILES = {
     "nvdec": ("image.bin", "desc.bin", "sig.bin"),
     "nvenc": ("image.bin", "desc.bin"),
     "pmu": ("image.bin", "desc.bin", "sig.bin"),
     "sec2": ("image-2.bin", "desc-2.bin", "sig-2.bin"),
+    "acr": ("bl-1.bin", "ucode_load-1.bin"),
 }
 # Malformed input surfaces from the parsers as these; report them as a clean error.
 PARSE_ERRORS = (struct.error, ValueError, IndexError, OverflowError, tarfile.TarError, zlib.error)
@@ -295,6 +322,35 @@ def make_ls_desc(layout, image_size):
     desc = head + struct.pack("<II", n, n) + ovl.ljust(64 * 8, b"\0") + struct.pack("<I", 0)
     assert len(desc) == LS_DESC_V1_SIZE
     return desc
+
+
+def make_bl_bin(header, image):
+    """Wrap a falcon HS bootloader in nouveau's nvfw_bin_hdr + nvfw_bl_desc container."""
+    if len(header) > 0x100:
+        raise ExtractError("bootloader header too large")
+    out = bytearray(0x200 + len(image))
+    struct.pack_into("<6I", out, 0, 0x10de, 1, len(out), 0x100, 0x200, len(image))
+    out[0x100:0x100 + len(header)] = header
+    out[0x200:] = image
+    return bytes(out)
+
+
+def make_hs_bin(image, layout, sig_dbg, sig_prod, patch_loc, patch_sig):
+    """Wrap an ACR HS ucode image in nouveau's nvfw_bin_hdr + nvfw_hs_header container."""
+    if len(sig_dbg) != 16 or len(sig_prod) != 16 or len(patch_loc) != 4 or len(patch_sig) != 4:
+        raise ExtractError("HS signature/patch record has unexpected size")
+    if 0x148 + len(layout) > 0x200:
+        raise ExtractError("HS layout header too large")
+    out = bytearray(0x200 + len(image))
+    struct.pack_into("<6I", out, 0, 0x10de, 1, len(out), 0x100, 0x200, len(image))
+    struct.pack_into("<8I", out, 0x100, 0x120, 0x10, 0x130, 0x10, 0x140, 0x144, 0x148, len(layout))
+    out[0x120:0x130] = sig_dbg
+    out[0x130:0x140] = sig_prod
+    out[0x140:0x144] = patch_loc
+    out[0x144:0x148] = patch_sig
+    out[0x148:0x148 + len(layout)] = layout
+    out[0x200:] = image
+    return bytes(out)
 
 
 # --------------------------------------------------------------------------- inputs
@@ -451,12 +507,25 @@ def _build_recipe(engine_dir, recipe, records):
                 missing.add(src)
                 continue
             blob = records[src]
-        else:
+        elif how == "lsdesc":
             layout, image = src
             if layout not in records or image not in records:
                 missing.update(x for x in src if x not in records)
                 continue
             blob = make_ls_desc(records[layout], len(records[image]))
+        elif how == "blbin":
+            header, image = src
+            if header not in records or image not in records:
+                missing.update(x for x in src if x not in records)
+                continue
+            blob = make_bl_bin(records[header], records[image])
+        elif how == "hsbin":
+            if any(x not in records for x in src):
+                missing.update(x for x in src if x not in records)
+                continue
+            blob = make_hs_bin(*(records[x] for x in src))
+        else:
+            raise ExtractError(f"{path}: unknown recipe kind {how}")
         if want and hashlib.sha256(blob).hexdigest() != want:
             raise ExtractError(f"{path}: produced bytes do not match the pinned sha256")
         built[path] = blob
