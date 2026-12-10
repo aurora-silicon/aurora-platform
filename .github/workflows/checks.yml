@@ -86,9 +86,11 @@ jobs:
         run: |
           set -euo pipefail
           for small_image in 0 1; do
+            logical_sector=512
+            if [[ $small_image == 1 ]]; then logical_sector=4096; fi
             docker run --rm --privileged --ipc=host -v /dev:/dev -v /run/udev:/run/udev:ro \
               -v "$PWD:/src" -w /src -e AURORA_TEST_SMALL_IMAGE="$small_image" \
-              -e AURORA_TEST_INTERRUPT="$small_image" \
+              -e AURORA_TEST_INTERRUPT="$small_image" -e AURORA_TEST_LOGICAL_SECTOR="$logical_sector" \
               registry.fedoraproject.org/fedora:44 \
               bash -euo pipefail -c '
                 dnf install -y btrfs-progs cryptsetup dosfstools e2fsprogs util-linux systemd-udev findutils gawk
