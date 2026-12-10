@@ -116,6 +116,12 @@ class NvidiaFwExtractTests(unittest.TestCase):
         self.pmu_img_old = bytes(rng.getrandbits(8) for _ in range(0x2800))
         self.pmu_desc_old = bytes(rng.getrandbits(8) for _ in range(940))
         self.pmu_sig_old = bytes(rng.getrandbits(8) for _ in range(192))
+        self.sec2_img_new = bytes(rng.getrandbits(8) for _ in range(0x2400))
+        self.sec2_desc_new = bytes(rng.getrandbits(8) for _ in range(656))
+        self.sec2_sig_new = bytes(rng.getrandbits(8) for _ in range(192))
+        self.sec2_img_old = bytes(rng.getrandbits(8) for _ in range(0x2400))
+        self.sec2_desc_old = bytes(rng.getrandbits(8) for _ in range(656))
+        self.sec2_sig_old = bytes(rng.getrandbits(8) for _ in range(192))
         h = lambda b: (len(b), hashlib.sha256(b).hexdigest())
         sha = lambda b: hashlib.sha256(b).hexdigest()
         desc_nvdec = self.t.make_ls_desc(self.layout, len(self.image))
@@ -132,6 +138,12 @@ class NvidiaFwExtractTests(unittest.TestCase):
             'pmu-gp102-image-580.178': h(self.pmu_img_old),
             'pmu-gp102-desc-580.178': h(self.pmu_desc_old),
             'pmu-gp102-sig-580.178': h(self.pmu_sig_old),
+            'sec2-gp102-image-580.196': h(self.sec2_img_new),
+            'sec2-gp102-desc-580.196': h(self.sec2_desc_new),
+            'sec2-gp102-sig-580.196': h(self.sec2_sig_new),
+            'sec2-gp102-image-580.178': h(self.sec2_img_old),
+            'sec2-gp102-desc-580.178': h(self.sec2_desc_old),
+            'sec2-gp102-sig-580.178': h(self.sec2_sig_old),
         }
         self.t.ENGINE_RECIPES = {
             'nvidia/gp102/nvdec': [{
@@ -160,16 +172,30 @@ class NvidiaFwExtractTests(unittest.TestCase):
                     'sig.bin': ('copy', 'pmu-gp102-sig-580.178', sha(self.pmu_sig_old)),
                 },
             ],
+            'nvidia/gp102/sec2': [
+                {
+                    'image-2.bin': ('copy', 'sec2-gp102-image-580.196', sha(self.sec2_img_new)),
+                    'desc-2.bin': ('copy', 'sec2-gp102-desc-580.196', sha(self.sec2_desc_new)),
+                    'sig-2.bin': ('copy', 'sec2-gp102-sig-580.196', sha(self.sec2_sig_new)),
+                },
+                {
+                    'image-2.bin': ('copy', 'sec2-gp102-image-580.178', sha(self.sec2_img_old)),
+                    'desc-2.bin': ('copy', 'sec2-gp102-desc-580.178', sha(self.sec2_desc_old)),
+                    'sig-2.bin': ('copy', 'sec2-gp102-sig-580.178', sha(self.sec2_sig_old)),
+                },
+            ],
         }
         self.payloads = [
             self.image, self.layout, self.sig, self.image7, self.sig7,
             self.enc, self.enc_layout,
             self.pmu_img_new, self.pmu_desc_new, self.pmu_sig_new,
+            self.sec2_img_new, self.sec2_desc_new, self.sec2_sig_new,
         ]
         self.payloads_old_pmu = [
             self.image, self.layout, self.sig, self.image7, self.sig7,
             self.enc, self.enc_layout,
             self.pmu_img_old, self.pmu_desc_old, self.pmu_sig_old,
+            self.sec2_img_old, self.sec2_desc_old, self.sec2_sig_old,
         ]
 
     def test_finds_records_by_content(self):
@@ -219,22 +245,31 @@ class NvidiaFwExtractTests(unittest.TestCase):
 
     def test_pmu_extract_verify_and_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for payloads, img, desc, sig in (
-                (self.payloads, self.pmu_img_new, self.pmu_desc_new, self.pmu_sig_new),
-                (self.payloads_old_pmu, self.pmu_img_old, self.pmu_desc_old, self.pmu_sig_old),
+            for payloads, img, desc, sig, simg in (
+                (self.payloads, self.pmu_img_new, self.pmu_desc_new, self.pmu_sig_new, self.sec2_img_new),
+                (self.payloads_old_pmu, self.pmu_img_old, self.pmu_desc_old, self.pmu_sig_old, self.sec2_img_old),
             ):
                 obj = Path(tmp) / 'nv-kernel.o_binary'
                 obj.write_bytes(build_elf(payloads))
                 prefix = Path(tmp) / 'fw'
+                # Pre-existing linux-firmware sec2/*-1.bin must never be touched.
+                (prefix / 'nvidia/gp102/sec2').mkdir(parents=True, exist_ok=True)
+                (prefix / 'nvidia/gp102/sec2/image-1.bin').write_bytes(b'linux-fw-sec2-v1')
                 self.assertEqual(self.t.main([str(obj), '--prefix', str(prefix)]), 0)
                 self.assertEqual((prefix / 'nvidia/gp102/pmu/image.bin').read_bytes(), img)
                 self.assertEqual((prefix / 'nvidia/gp102/pmu/desc.bin').read_bytes(), desc)
                 self.assertEqual((prefix / 'nvidia/gp102/pmu/sig.bin').read_bytes(), sig)
+                self.assertEqual((prefix / 'nvidia/gp102/sec2/image-2.bin').read_bytes(), simg)
+                self.assertEqual((prefix / 'nvidia/gp102/sec2/image-1.bin').read_bytes(), b'linux-fw-sec2-v1')
                 for chip in ('gp104', 'gp106', 'gp107', 'gp108'):
                     link = prefix / f'nvidia/{chip}/pmu/image.bin'
                     self.assertTrue(link.is_symlink())
                     self.assertEqual(os.readlink(link), '../../gp102/pmu/image.bin')
                     self.assertEqual(link.read_bytes(), img)
+                    slink = prefix / f'nvidia/{chip}/sec2/image-2.bin'
+                    self.assertTrue(slink.is_symlink())
+                    self.assertEqual(os.readlink(slink), '../../gp102/sec2/image-2.bin')
+                    self.assertEqual(slink.read_bytes(), simg)
                 self.assertEqual(self.t.main(['--verify', '--prefix', str(prefix)]), 0)
 
     def test_mixed_pmu_versions_fail_closed_on_extract_and_verify(self):
@@ -243,6 +278,7 @@ class NvidiaFwExtractTests(unittest.TestCase):
             self.image, self.layout, self.sig, self.image7, self.sig7,
             self.enc, self.enc_layout,
             self.pmu_img_new, self.pmu_desc_new, self.pmu_sig_old,
+            self.sec2_img_new, self.sec2_desc_new, self.sec2_sig_new,
         ]
         with tempfile.TemporaryDirectory() as tmp:
             obj = Path(tmp) / 'nv-kernel.o_binary'

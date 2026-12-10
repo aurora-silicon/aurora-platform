@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026 Aurora Silicon
-"""Install GTX 10-series (GP102-GP108) PMU and video firmware from your own NVIDIA driver.
+"""Install GTX 10-series (GP102-GP108) PMU, SEC2 and video firmware from your own NVIDIA driver.
 
-nouveau can drive the PMU (power management / CBC setup) and NVDEC/NVENC (video)
-engines of Pascal GPUs only with NVIDIA's signed ucode. NVIDIA never published that
-ucode in linux-firmware; it ships inside the kernel object of NVIDIA's own Linux
-driver. This tool reads an NVIDIA driver package or installation that you already
-have (or downloads the installer from NVIDIA on your machine when you ask it to),
-copies the ucode out, and writes it under /lib/firmware/nvidia/<chip>/ where nouveau
+nouveau can drive the PMU (power management / CBC setup), SEC2 v2 (required by the
+ACR dependency map when PMU or NVDEC are present) and NVDEC/NVENC (video) engines
+of Pascal GPUs only with NVIDIA's signed ucode. NVIDIA never published these files
+in linux-firmware; they ship inside the kernel object of NVIDIA's own Linux driver.
+This tool reads an NVIDIA driver package or installation that you already have (or
+downloads the installer from NVIDIA on your machine when you ask it to), copies
+the ucode out, and writes it under /lib/firmware/nvidia/<chip>/ where nouveau
 looks for it.
 
 The ucode itself is never shipped with this tool and must not be redistributed.
 Every file is identified and verified by the SHA-256 of its contents (listed in
 ENGINE_RECIPES below); nothing is written unless a complete version-pinned set
-matches. Existing linux-firmware files (acr/, sec2/, gr/) are never touched.
+matches. Existing linux-firmware files (acr/, gr/, sec2/*-1.bin, sec2/*.bin) are
+never touched.
 
 Same model as envytools' extract_firmware.py for the older VP2-VP5 video engines.
 """
@@ -71,6 +73,13 @@ RECORDS = {
     "pmu-gp102-image-580.178": (300288, "2980c0eea45a0bfcb93a5138b8ab222826e8248672672caef2a88b6eb0a45b5f"),
     "pmu-gp102-desc-580.178": (940, "02f2af6553e42fa4cdb07613799cff5a3abd62056bf59685806f910e68b6733a"),
     "pmu-gp102-sig-580.178": (192, "5f61eef8f1749300e248e7d5aa196d7abfc106d38ee00f3a4a924c9cb32211b5"),
+    # GP102..GP108 share one SEC2 v2 LS triple (written as *-2.bin so linux-firmware *-1.bin is untouched).
+    "sec2-gp102-image-580.196": (221440, "934594289095c4cef05f1c1f92f603ed1e22a2c66d4333631b19b1c02ba64aed"),
+    "sec2-gp102-desc-580.196": (656, "88ad6f62376740a6181e364fbf0011740f3d13aa8abc3115807e6a57de66f3a6"),
+    "sec2-gp102-sig-580.196": (192, "4911e235cd633adb55cda04aea70245649ee01058256cf634b3fe1bcd989ec91"),
+    "sec2-gp102-image-580.178": (221440, "7b30debec1182643fd91aa003e8aa3b026a00058e22e3c6f9ada86ed8990868b"),
+    "sec2-gp102-desc-580.178": (656, "671429aebb50b2e4b01e8677528b4db1a86edaa3d8a5af0a74b7ab1af5d75d30"),
+    "sec2-gp102-sig-580.178": (192, "8403cfdb08fdc589fa671a12483709803a74fac25470decdd9667c42f6de35a8"),
 }
 
 # Version-pinned output recipes per engine directory.
@@ -127,6 +136,24 @@ ENGINE_RECIPES = {
                         "5f61eef8f1749300e248e7d5aa196d7abfc106d38ee00f3a4a924c9cb32211b5"),
         },
     ],
+    "nvidia/gp102/sec2": [
+        {
+            "image-2.bin": ("copy", "sec2-gp102-image-580.196",
+                            "934594289095c4cef05f1c1f92f603ed1e22a2c66d4333631b19b1c02ba64aed"),
+            "desc-2.bin": ("copy", "sec2-gp102-desc-580.196",
+                           "88ad6f62376740a6181e364fbf0011740f3d13aa8abc3115807e6a57de66f3a6"),
+            "sig-2.bin": ("copy", "sec2-gp102-sig-580.196",
+                          "4911e235cd633adb55cda04aea70245649ee01058256cf634b3fe1bcd989ec91"),
+        },
+        {
+            "image-2.bin": ("copy", "sec2-gp102-image-580.178",
+                            "7b30debec1182643fd91aa003e8aa3b026a00058e22e3c6f9ada86ed8990868b"),
+            "desc-2.bin": ("copy", "sec2-gp102-desc-580.178",
+                           "671429aebb50b2e4b01e8677528b4db1a86edaa3d8a5af0a74b7ab1af5d75d30"),
+            "sig-2.bin": ("copy", "sec2-gp102-sig-580.178",
+                          "8403cfdb08fdc589fa671a12483709803a74fac25470decdd9667c42f6de35a8"),
+        },
+    ],
 }
 # Chips that share a directory's files get relative symlinks, as linux-firmware does.
 LINKS = {
@@ -141,11 +168,16 @@ LINKS = {
     "nvidia/gp106/pmu": "nvidia/gp102/pmu",
     "nvidia/gp107/pmu": "nvidia/gp102/pmu",
     "nvidia/gp108/pmu": "nvidia/gp102/pmu",
+    "nvidia/gp104/sec2": "nvidia/gp102/sec2",
+    "nvidia/gp106/sec2": "nvidia/gp102/sec2",
+    "nvidia/gp107/sec2": "nvidia/gp102/sec2",
+    "nvidia/gp108/sec2": "nvidia/gp102/sec2",
 }
 LINK_FILES = {
     "nvdec": ("image.bin", "desc.bin", "sig.bin"),
     "nvenc": ("image.bin", "desc.bin"),
     "pmu": ("image.bin", "desc.bin", "sig.bin"),
+    "sec2": ("image-2.bin", "desc-2.bin", "sig-2.bin"),
 }
 # Malformed input surfaces from the parsers as these; report them as a clean error.
 PARSE_ERRORS = (struct.error, ValueError, IndexError, OverflowError, tarfile.TarError, zlib.error)
