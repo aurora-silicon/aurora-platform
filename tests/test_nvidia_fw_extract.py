@@ -110,23 +110,75 @@ class NvidiaFwExtractTests(unittest.TestCase):
         self.layout, self.code_end = layout_table(len(self.image))
         self.enc = bytes(rng.getrandbits(8) for _ in range(0x3000))
         self.enc_layout, _ = layout_table(len(self.enc), bl=0x400, n=2)
+        self.pmu_img_new = bytes(rng.getrandbits(8) for _ in range(0x2800))
+        self.pmu_desc_new = bytes(rng.getrandbits(8) for _ in range(940))
+        self.pmu_sig_new = bytes(rng.getrandbits(8) for _ in range(192))
+        self.pmu_img_old = bytes(rng.getrandbits(8) for _ in range(0x2800))
+        self.pmu_desc_old = bytes(rng.getrandbits(8) for _ in range(940))
+        self.pmu_sig_old = bytes(rng.getrandbits(8) for _ in range(192))
         h = lambda b: (len(b), hashlib.sha256(b).hexdigest())
+        sha = lambda b: hashlib.sha256(b).hexdigest()
+        desc_nvdec = self.t.make_ls_desc(self.layout, len(self.image))
+        desc_nvenc = self.t.make_ls_desc(self.enc_layout, len(self.enc))
         # Synthetic stand-ins with their own sizes; records are matched by size + content.
         self.t.RECORDS = {
             'nvdec-gp102-image': h(self.image), 'nvdec-gp102-layout': h(self.layout),
             'nvdec-gp102-sig': h(self.sig), 'nvdec-gp107-image': h(self.image7),
             'nvdec-gp107-sig': h(self.sig7), 'nvenc-gp102-image': h(self.enc),
             'nvenc-gp102-layout': h(self.enc_layout),
+            'pmu-gp102-image-580.196': h(self.pmu_img_new),
+            'pmu-gp102-desc-580.196': h(self.pmu_desc_new),
+            'pmu-gp102-sig-580.196': h(self.pmu_sig_new),
+            'pmu-gp102-image-580.178': h(self.pmu_img_old),
+            'pmu-gp102-desc-580.178': h(self.pmu_desc_old),
+            'pmu-gp102-sig-580.178': h(self.pmu_sig_old),
         }
-        self.t.OUTPUT_SHA256 = {}
-        self.payloads = [self.image, self.layout, self.sig, self.image7, self.sig7, self.enc, self.enc_layout]
+        self.t.ENGINE_RECIPES = {
+            'nvidia/gp102/nvdec': [{
+                'image.bin': ('copy', 'nvdec-gp102-image', sha(self.image)),
+                'desc.bin': ('lsdesc', ('nvdec-gp102-layout', 'nvdec-gp102-image'), sha(desc_nvdec)),
+                'sig.bin': ('copy', 'nvdec-gp102-sig', sha(self.sig)),
+            }],
+            'nvidia/gp107/nvdec': [{
+                'image.bin': ('copy', 'nvdec-gp107-image', sha(self.image7)),
+                'desc.bin': ('lsdesc', ('nvdec-gp102-layout', 'nvdec-gp107-image'), sha(desc_nvdec)),
+                'sig.bin': ('copy', 'nvdec-gp107-sig', sha(self.sig7)),
+            }],
+            'nvidia/gp102/nvenc': [{
+                'image.bin': ('copy', 'nvenc-gp102-image', sha(self.enc)),
+                'desc.bin': ('lsdesc', ('nvenc-gp102-layout', 'nvenc-gp102-image'), sha(desc_nvenc)),
+            }],
+            'nvidia/gp102/pmu': [
+                {
+                    'image.bin': ('copy', 'pmu-gp102-image-580.196', sha(self.pmu_img_new)),
+                    'desc.bin': ('copy', 'pmu-gp102-desc-580.196', sha(self.pmu_desc_new)),
+                    'sig.bin': ('copy', 'pmu-gp102-sig-580.196', sha(self.pmu_sig_new)),
+                },
+                {
+                    'image.bin': ('copy', 'pmu-gp102-image-580.178', sha(self.pmu_img_old)),
+                    'desc.bin': ('copy', 'pmu-gp102-desc-580.178', sha(self.pmu_desc_old)),
+                    'sig.bin': ('copy', 'pmu-gp102-sig-580.178', sha(self.pmu_sig_old)),
+                },
+            ],
+        }
+        self.payloads = [
+            self.image, self.layout, self.sig, self.image7, self.sig7,
+            self.enc, self.enc_layout,
+            self.pmu_img_new, self.pmu_desc_new, self.pmu_sig_new,
+        ]
+        self.payloads_old_pmu = [
+            self.image, self.layout, self.sig, self.image7, self.sig7,
+            self.enc, self.enc_layout,
+            self.pmu_img_old, self.pmu_desc_old, self.pmu_sig_old,
+        ]
 
     def test_finds_records_by_content(self):
         noise = bytes(random.Random(5).getrandbits(8) for _ in range(len(self.image)))
         obj = build_elf([noise] + self.payloads)
         found = self.t.find_records(obj, self.t.RECORDS)
-        self.assertEqual(set(found), set(self.t.RECORDS))
+        self.assertEqual(len(found), len(self.payloads))
         self.assertEqual(found['nvdec-gp102-image'], self.image)
+        self.assertEqual(found['pmu-gp102-image-580.196'], self.pmu_img_new)
 
     def test_uncompressed_records(self):
         found = self.t.find_records(build_elf(self.payloads, deflate=False), self.t.RECORDS)
@@ -161,9 +213,49 @@ class NvidiaFwExtractTests(unittest.TestCase):
 
     def test_pinned_output_hash_is_enforced(self):
         found = self.t.find_records(build_elf(self.payloads), self.t.RECORDS)
-        self.t.OUTPUT_SHA256 = {'nvidia/gp102/nvdec/image.bin': '0' * 64}
+        self.t.ENGINE_RECIPES['nvidia/gp102/nvdec'][0]['image.bin'] = ('copy', 'nvdec-gp102-image', '0' * 64)
         with self.assertRaises(self.t.ExtractError):
             self.t.build_outputs(found)
+
+    def test_pmu_extract_verify_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for payloads, img, desc, sig in (
+                (self.payloads, self.pmu_img_new, self.pmu_desc_new, self.pmu_sig_new),
+                (self.payloads_old_pmu, self.pmu_img_old, self.pmu_desc_old, self.pmu_sig_old),
+            ):
+                obj = Path(tmp) / 'nv-kernel.o_binary'
+                obj.write_bytes(build_elf(payloads))
+                prefix = Path(tmp) / 'fw'
+                self.assertEqual(self.t.main([str(obj), '--prefix', str(prefix)]), 0)
+                self.assertEqual((prefix / 'nvidia/gp102/pmu/image.bin').read_bytes(), img)
+                self.assertEqual((prefix / 'nvidia/gp102/pmu/desc.bin').read_bytes(), desc)
+                self.assertEqual((prefix / 'nvidia/gp102/pmu/sig.bin').read_bytes(), sig)
+                for chip in ('gp104', 'gp106', 'gp107', 'gp108'):
+                    link = prefix / f'nvidia/{chip}/pmu/image.bin'
+                    self.assertTrue(link.is_symlink())
+                    self.assertEqual(os.readlink(link), '../../gp102/pmu/image.bin')
+                    self.assertEqual(link.read_bytes(), img)
+                self.assertEqual(self.t.main(['--verify', '--prefix', str(prefix)]), 0)
+
+    def test_mixed_pmu_versions_fail_closed_on_extract_and_verify(self):
+        # Mix 580.196 image+desc with 580.178 sig: PMU must NOT be written.
+        mixed = [
+            self.image, self.layout, self.sig, self.image7, self.sig7,
+            self.enc, self.enc_layout,
+            self.pmu_img_new, self.pmu_desc_new, self.pmu_sig_old,
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = Path(tmp) / 'nv-kernel.o_binary'
+            obj.write_bytes(build_elf(mixed))
+            prefix = Path(tmp) / 'fw'
+            self.assertEqual(self.t.main([str(obj), '--prefix', str(prefix)]), 2)
+            self.assertFalse((prefix / 'nvidia/gp102/pmu').exists())
+            self.assertFalse((prefix / 'nvidia/gp104/pmu').exists())
+            # Also verify --verify catches a manually mixed PMU directory.
+            obj.write_bytes(build_elf(self.payloads))
+            self.assertEqual(self.t.main([str(obj), '--prefix', str(prefix)]), 0)
+            (prefix / 'nvidia/gp102/pmu/sig.bin').write_bytes(self.pmu_sig_old)
+            self.assertEqual(self.t.main(['--verify', '--prefix', str(prefix)]), 1)
 
     def test_run_installer_end_to_end(self):
         obj = build_elf(self.payloads)
