@@ -31,6 +31,8 @@ controller only on ports whose PHY supports device mode. The M5 Pro and M5 Max
 (T6050) and the fixed hub ports on the MacBook Neo are host-only. On those,
 and on any kernel without USB gadget support, `aurora-usb-gadget` does nothing
 and exits 0.
+If the kernel rejects the bind, `up` releases the storage image, removes
+the runtime network profile and exits 1 so systemd reports the failure.
 
 Check a port by plugging in a host and running:
 

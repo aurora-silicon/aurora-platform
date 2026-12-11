@@ -438,7 +438,7 @@ cmd_up() {
     release_storage
     remove_network
     console_sync
-    return 0
+    return 1
   fi
   log "bound to $want"
   link_up
@@ -642,7 +642,7 @@ case ${1:-} in
 esac
 load_conf
 case ${1:-} in
-  up) cmd_up "${2:-}"; exit 0 ;;
+  up) cmd_up "${2:-}"; exit ;;
   down) cmd_down "${2:-}"; exit 0 ;;
   status) cmd_status; exit 0 ;;
   console) cmd_console "${2:-}"; exit ;;

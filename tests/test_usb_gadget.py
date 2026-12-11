@@ -411,8 +411,9 @@ class UsbGadget(unittest.TestCase):
         image.touch()
         self.config(f'STORAGE_IMAGE={image}\nCONSOLE=yes\n')
         (self.g / 'UDC').mkdir(parents=True)
-        result = self.run_gadget('up')
+        result = self.run_gadget('up', 'a.usb')
         self.assertIn('cannot bind', result.stdout)
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(self.read('functions/mass_storage.usb0/lun.0/file'), '')
         profiles = self.run_dir / 'NetworkManager/system-connections'
         self.assertFalse(list(profiles.glob('*.nmconnection')))
