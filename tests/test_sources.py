@@ -29,12 +29,20 @@ class SourceTests(unittest.TestCase):
             unit = (staged / 'usr/lib/systemd/system/aurora-power-modes.service').read_text()
             self.assertIn('ExecStart=/usr/libexec/aurora/aurora-power-modes', unit)
             self.assertNotIn('ProtectKernelTunables', unit)  # it writes /proc/sys/kernel and /sys
+            conf = staged / 'etc/aurora/power-modes.conf'
+            self.assertIn('low_power_mode', conf.read_text())
             mapper = staged / 'usr/lib/aurora/initrd/aurora-root-mapper.conf'
             self.assertIn('JobRunningTimeoutSec=infinity', mapper.read_text())
             service = staged / 'usr/lib/aurora/initrd/aurora-initrd-root.service'
             self.assertIn('ExecStartPre=-/usr/bin/modprobe apple_wdt', service.read_text())
             self.assertFalse((staged / 'etc/aurora/image-layout').exists())
             self.assertFalse((staged / 'var/lib/aurora/firstboot/pending').exists())
+            cec = staged / 'usr/bin/aurora-cec'
+            self.assertTrue(cec.is_file() and os.access(cec, os.X_OK))
+            cec_unit = (staged / 'usr/lib/systemd/system/aurora-cec@.service').read_text()
+            self.assertIn('ExecStart=/usr/bin/aurora-cec watch %I', cec_unit)
+            cec_rules = (staged / 'usr/lib/udev/rules.d/70-aurora-cec.rules').read_text()
+            self.assertIn('DRIVERS=="apple-dcp"', cec_rules)
 
 if __name__ == '__main__':
     unittest.main()

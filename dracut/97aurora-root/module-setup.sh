@@ -3,12 +3,21 @@
 check() { [[ -f /etc/aurora/image-layout ]] || return 1; return 0; }
 depends() { echo 'systemd crypt btrfs'; }
 install() {
-  local binary unit layout=${AURORA_IMAGE_LAYOUT:-/etc/aurora/image-layout}
+  local binary unit keyctl layout=${AURORA_IMAGE_LAYOUT:-/etc/aurora/image-layout}
   for binary in bash cryptsetup btrfs blkid lsblk awk findmnt mount umount readlink stat modprobe \
     mkdir chmod dd date cat mv sync install grep sed kill sleep tr; do
     inst_binary "$(command -v "$binary")" || return 1
   done
+  if ! keyctl=$(command -v keyctl) || ! inst_binary "$keyctl"; then
+    dwarn 'aurora-root: keyctl unavailable; the desktop password cache is disabled'
+  fi
   inst_binary /usr/bin/systemd-ask-password
+  # A root sealed by the Secure Enclave opens through systemd-cryptsetup, which
+  # runs the aurora-sep token plugin (installed by aurora-sep-luks's module).
+  local tool
+  for tool in /usr/lib/systemd/systemd-cryptsetup /lib/systemd/systemd-cryptsetup; do
+    [[ -x $dracutsysrootdir$tool ]] && { inst_binary "$tool"; break; }
+  done
   # The unlock prompt uses the keymap the i18n module copies from vconsole.conf.
   dracut_module_included i18n || dwarn 'aurora-root: without the i18n module the disk password prompt uses the US keymap'
   inst_simple "$layout" /etc/aurora/image-layout

@@ -5,13 +5,14 @@ SYSCONFDIR ?= /etc
 LOCALSTATEDIR ?= /var
 SELINUX_DEVEL ?= /usr/share/selinux/devel/Makefile
 
-install: install-common install-dracut install-mkinitcpio install-power install-gamemode install-secboot install-secboot-mkinitcpio
+install: install-common install-dracut install-mkinitcpio install-power install-charge-full-now install-gamemode install-secboot install-secboot-mkinitcpio install-cec
 
 install-common:
 	install -Dm755 libexec/aurora-initrd-root $(DESTDIR)$(LIBDIR)/aurora/aurora-initrd-root
 	install -Dm755 libexec/aurora-firstboot $(DESTDIR)$(LIBDIR)/aurora/aurora-firstboot
 	install -Dm755 libexec/aurora-firstboot-handoff $(DESTDIR)$(LIBDIR)/aurora/aurora-firstboot-handoff
 	install -Dm755 libexec/aurora-password-hook $(DESTDIR)$(LIBDIR)/aurora/aurora-password-hook
+	install -Dm755 libexec/aurora-recovery-key $(DESTDIR)$(LIBDIR)/aurora/aurora-recovery-key
 	install -Dm755 libexec/aurora-growfs-needed $(DESTDIR)$(LIBDIR)/aurora/aurora-growfs-needed
 	install -Dm755 images/harden-grub.py $(DESTDIR)$(LIBDIR)/aurora/aurora-harden-grub
 	install -Dm644 vendor/omarchy-mac-encrypt $(DESTDIR)$(LIBDIR)/aurora/vendor/omarchy-mac-encrypt
@@ -21,10 +22,21 @@ install-common:
 	install -Dm644 systemd/aurora-root-mapper.conf $(DESTDIR)$(LIBDIR)/aurora/initrd/aurora-root-mapper.conf
 	install -Dm644 systemd/aurora-firstboot.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-firstboot.service
 	install -Dm644 systemd/aurora-disk-rekey.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-disk-rekey.service
+	install -Dm644 systemd/aurora-recovery-key.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-recovery-key.service
+	install -Dm644 systemd/aurora-recovery-key-done.path $(DESTDIR)$(LIBDIR)/systemd/system/aurora-recovery-key-done.path
+	install -Dm644 systemd/aurora-recovery-key-done.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-recovery-key-done.service
+	install -Dm644 systemd/user/aurora-recovery-key-show.path $(DESTDIR)$(LIBDIR)/systemd/user/aurora-recovery-key-show.path
+	install -Dm644 systemd/user/aurora-recovery-key-show.service $(DESTDIR)$(LIBDIR)/systemd/user/aurora-recovery-key-show.service
+# Every graphical session watches for the owner-only copy; only the owner's sees it.
+	install -dm755 $(DESTDIR)$(LIBDIR)/systemd/user/graphical-session.target.wants
+	ln -sfn ../aurora-recovery-key-show.path $(DESTDIR)$(LIBDIR)/systemd/user/graphical-session.target.wants/aurora-recovery-key-show.path
 	install -Dm644 systemd/aurora-initrd-keymap.path $(DESTDIR)$(LIBDIR)/systemd/system/aurora-initrd-keymap.path
 	install -Dm644 systemd/aurora-initrd-keymap.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-initrd-keymap.service
 	install -Dm644 systemd/aurora-display-manager.conf $(DESTDIR)$(LIBDIR)/systemd/system/display-manager.service.d/aurora-firstboot.conf
 	install -Dm644 systemd/aurora-getty.conf $(DESTDIR)$(LIBDIR)/systemd/system/getty@.service.d/aurora-firstboot.conf
+	install -Dm644 systemd/aurora-getty.conf $(DESTDIR)$(LIBDIR)/systemd/system/kmsconvt@.service.d/aurora-firstboot.conf
+	install -Dm644 systemd/aurora-getty.conf $(DESTDIR)$(LIBDIR)/systemd/system/kmscon.service.d/aurora-firstboot.conf
+	install -Dm644 systemd/aurora-getty.conf $(DESTDIR)$(LIBDIR)/systemd/system/console-getty.service.d/aurora-firstboot.conf
 	install -Dm644 systemd/aurora-plasma-setup.conf $(DESTDIR)$(LIBDIR)/systemd/system/plasma-setup.service.d/aurora-firstboot.conf
 	install -Dm644 systemd/aurora-plymouth-quit.conf $(DESTDIR)$(LIBDIR)/systemd/system/plymouth-quit.service.d/aurora-firstboot.conf
 	install -Dm644 systemd/aurora-getty.conf $(DESTDIR)$(LIBDIR)/systemd/system/serial-getty@.service.d/aurora-firstboot.conf
@@ -36,8 +48,56 @@ install-power:
 	install -Dm644 power/aurora-power-budget.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-power-budget.service
 	install -Dm755 power/aurora-power-modes $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-power-modes
 	install -Dm644 power/aurora-power-modes.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-power-modes.service
+	install -Dm644 power/power-modes.conf $(DESTDIR)$(SYSCONFDIR)/aurora/power-modes.conf
 	install -Dm644 power/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-power-budget/README.md
 	install -Dm644 power/DESIGN.md $(DESTDIR)$(PREFIX)/share/doc/aurora-power-budget/DESIGN.md
+
+# Charge to Full Now (power/README.md): the command, the one-shot service, the
+# boot-time restore and the polkit rule for the active local user.  Enable the
+# restore unit (systemctl enable aurora-charge-full-now-restore.service).
+install-charge-full-now:
+	install -Dm755 power/aurora-charge-full-now $(DESTDIR)$(PREFIX)/bin/aurora-charge-full-now
+	install -Dm644 power/aurora-charge-full-now.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-charge-full-now.service
+	install -Dm644 power/aurora-charge-full-now-restore.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-charge-full-now-restore.service
+	install -Dm644 'power/aurora-charge-full-now-schedule@.service' '$(DESTDIR)$(LIBDIR)/systemd/system/aurora-charge-full-now-schedule@.service'
+	install -Dm644 power/50-aurora-charge-full-now.rules $(DESTDIR)$(PREFIX)/share/polkit-1/rules.d/50-aurora-charge-full-now.rules
+	install -dm755 $(DESTDIR)$(LOCALSTATEDIR)/lib/aurora/charge-full-now
+
+# Optional, not part of install: the GNOME Shell 50/51 quick settings toggle for
+# aurora-charge-full-now (gnome/README.md).  Installed system wide it stays off
+# until a user runs gnome-extensions enable charge-full-now@aurorasilicon.org.
+GNOME_EXT = charge-full-now@aurorasilicon.org
+install-gnome-charge-full-now:
+	install -Dm644 gnome/$(GNOME_EXT)/metadata.json $(DESTDIR)$(PREFIX)/share/gnome-shell/extensions/$(GNOME_EXT)/metadata.json
+	install -Dm644 gnome/$(GNOME_EXT)/extension.js $(DESTDIR)$(PREFIX)/share/gnome-shell/extensions/$(GNOME_EXT)/extension.js
+
+# HDMI-CEC power, input and volume control for the built-in HDMI port (cec/README.md).
+# Packages add a preset that enables aurora-cec-sleep.service.
+install-cec:
+	install -Dm755 cec/aurora-cec $(DESTDIR)$(PREFIX)/bin/aurora-cec
+	install -Dm644 cec/aurora-cec@.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-cec@.service
+	install -Dm644 cec/aurora-cec-sleep.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-cec-sleep.service
+	install -Dm644 cec/70-aurora-cec.rules $(DESTDIR)$(LIBDIR)/udev/rules.d/70-aurora-cec.rules
+	install -Dm644 cec/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-cec/README.md
+
+# Optional, not part of install: Thunderbolt/USB4 NVIDIA eGPU bring-up and
+# session environment selection (egpu/README.md). Packaged opt-in so default
+# images without the NVIDIA stack do not blacklist nouveau.
+install-egpu:
+	install -Dm755 egpu/aurora-nvidia-egpu-up $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-nvidia-egpu-up
+	install -Dm644 egpu/aurora-nvidia-egpu.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-nvidia-egpu.service
+	sed -i 's|/usr/libexec/aurora|$(PREFIX)/libexec/aurora|g' $(DESTDIR)$(LIBDIR)/systemd/system/aurora-nvidia-egpu.service
+	install -Dm644 egpu/aurora-nvidia-egpu.conf $(DESTDIR)$(LIBDIR)/modprobe.d/aurora-nvidia-egpu.conf
+	install -Dm644 egpu/70-aurora-nvidia-egpu.rules $(DESTDIR)$(LIBDIR)/udev/rules.d/70-aurora-nvidia-egpu.rules
+	install -Dm755 egpu/aurora-egpu-env-generator $(DESTDIR)$(LIBDIR)/systemd/user-environment-generators/60-aurora-egpu
+	install -Dm644 egpu/aurora-egpu-profile.sh $(DESTDIR)$(SYSCONFDIR)/profile.d/aurora-egpu.sh
+	install -Dm644 egpu/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-nvidia-egpu/README.md
+
+# NVIDIA GP10x video firmware extractor (tools/nvidia-fw-extract/README.md): a tool
+# the user runs against their own NVIDIA driver; no firmware is installed by make.
+install-nvidia-fw-extract:
+	install -Dm755 tools/nvidia-fw-extract/nvidia-fw-extract $(DESTDIR)$(PREFIX)/bin/nvidia-fw-extract
+	install -Dm644 tools/nvidia-fw-extract/README.md $(DESTDIR)$(PREFIX)/share/doc/nvidia-fw-extract/README.md
 
 # GameMode defaults (power/GAMEMODE.md): an administrator-level config that
 # GameMode merges over its shipped one. Packages ship it as a config file.
@@ -54,6 +114,7 @@ install-secboot:
 	install -Dm644 secboot/secboot.conf $(DESTDIR)$(SYSCONFDIR)/aurora/secboot.conf
 	install -Dm644 secboot/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-secboot/README.md
 	install -Dm644 secboot/stage1-existing-install.md $(DESTDIR)$(PREFIX)/share/doc/aurora-secboot/stage1-existing-install.md
+	install -Dm644 secboot/own-keys.md $(DESTDIR)$(PREFIX)/share/doc/aurora-secboot/own-keys.md
 	install -dm700 $(DESTDIR)$(LOCALSTATEDIR)/lib/aurora/secboot
 
 # Arch Linux ARM: build the UKI after mkinitcpio.

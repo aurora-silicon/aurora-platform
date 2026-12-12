@@ -10,11 +10,14 @@ See secboot/README.md.
 import argparse
 import base64
 import errno
+import fcntl
+import gzip
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -33,6 +36,7 @@ DEFAULTS = {
     'UKI_BUILD': 'auto',
     'STAGE2_SIGN': 'auto',
     'STAGE2_SECVER': '1',
+    'AURORA_DB': '/usr/share/aurora/secboot/aurora-db',
 }
 CHOICES = {
     'KEY_OWNER': ('aurora', 'owner', 'both'),
@@ -42,8 +46,16 @@ CHOICES = {
     'STAGE2_SIGN': ('auto', 'yes', 'no'),
 }
 STUB = '/usr/lib/systemd/boot/efi/linuxaa64.efi.stub'
-DT_ESP = ('/proc/device-tree/chosen/asahi,efi-system-partition',
-          '/sys/firmware/devicetree/base/chosen/asahi,efi-system-partition')
+# aura names the ESP Stage 1 booted from in /chosen/aurora,efi-system-partition.
+# LEGACY-ASAHI(2027-02-28): aura builds before the rename write only the asahi, name.
+CHOSEN_ESP = ('aurora,efi-system-partition', 'asahi,efi-system-partition')
+DT_ESP = tuple(root + '/chosen/' + name for name in CHOSEN_ESP
+               for root in ('/proc/device-tree', '/sys/firmware/devicetree/base'))
+# aura publishes Stage 1's version in /chosen/aurora,aura-stage1-version.
+# LEGACY-ASAHI(2027-02-28): aura builds before the rename write only asahi,m1n1-stage1-version.
+CHOSEN_STAGE1_VERSION = ('aurora,aura-stage1-version', 'asahi,m1n1-stage1-version')
+DT_STAGE1_VERSION = tuple(root + '/chosen/' + name for name in CHOSEN_STAGE1_VERSION
+                          for root in ('/proc/device-tree', '/sys/firmware/devicetree/base'))
 BOOT_SECURITY = '/sys/firmware/aurora/boot_security'
 EFIVARS = '/sys/firmware/efi/efivars'
 EFI_GLOBAL = '8be4df61-93ca-11d2-aa0d-00e098032b8c'
@@ -59,10 +71,26 @@ UEFI_KEYS = ('PK', 'KEK', 'db')
 # treat '-' and '_' in parameter names alike, so names are compared with '_'.
 REFUSED_PREFIX = ('systemd.debug_shell', 'rd.systemd.debug_shell', 'rd.break', 'rd.shell')
 REFUSED_KEY = ('init', 'rdinit', 'systemd.unit', 'rd.systemd.unit', 'lockdown',
-               'module.sig_enforce', 'efi', 'panic', 'systemd.watchdog_sec')
+               'module.sig_enforce', 'efi', 'panic', 'systemd.watchdog_sec',
+               'sysctl.kernel.kexec_load_disabled', 'iommu.passthrough')
+# Set on every secure-path command line after lockdown=: only signed modules load
+# (also implied by lockdown), kexec is off for the whole boot (a kexec'd kernel would
+# not match the verified chain), and the IOMMU translates every DMA. Integrity checks
+# such as EAC Linux v2 ask for each of these explicitly.
+SECURE_TOKENS = ('module.sig_enforce=1', 'sysctl.kernel.kexec_load_disabled=1',
+                 'iommu.passthrough=0')
+SET_BY_SECURE_PATH = ('lockdown', 'module.sig_enforce', 'efi',
+                      'sysctl.kernel.kexec_load_disabled', 'iommu.passthrough')
 # Bare words that systemd reads as rescue.target or emergency.target.
 REFUSED_WORD = ('single', 'emergency', 'rescue', 's', 'S', '1', '-s', '-b')
 LAB_KEYS = ('panic', 'systemd.watchdog_sec')
+# dm-verity: a hash on the signed command line (usrhash=, roothash=) only protects when
+# verification stays on and refuses corrupted blocks. Drop the switches that turn it off and
+# the options that let corruption through.
+VERITY_SWITCH = ('systemd.verity', 'rd.systemd.verity')
+VERITY_OPTIONS = ('systemd.verity_', 'rd.systemd.verity_')
+VERITY_WEAK = ('ignore-corruption', 'ignore_corruption', 'ignore-zero-blocks', 'ignore_zero_blocks')
+OFF_WORDS = ('0', 'no', 'n', 'false', 'f', 'off')  # systemd parse_boolean()'s false words
 DROPPED_FROM_PROC = ('BOOT_IMAGE', 'initrd')
 
 
@@ -347,17 +375,41 @@ def is_uki(path):
 
 
 def verdict(path, cert):
-    """verified | unsigned | other-key | not-pe."""
+    """verified | unsigned | other-key | not-pe. cert is one certificate file or a list of them;
+    verified means one of them verifies the image."""
     info = pe_info(path)
     if info is None:
         return 'not-pe'
     if not info[1]:
         return 'unsigned'
-    if not cert or not os.path.exists(cert):
-        return 'other-key'
-    r = subprocess.run([tool('sbverify', 'sbsigntools'), '--cert', cert, path],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    return 'verified' if r.returncode == 0 else 'other-key'
+    for c in [cert] if isinstance(cert, str) or cert is None else cert:
+        if not c or not os.path.exists(c):
+            continue
+        r = subprocess.run([tool('sbverify', 'sbsigntools'), '--cert', c, path],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if r.returncode == 0:
+            return 'verified'
+    return 'other-key'
+
+
+def aurora_db_certs(sysobj, cfg):
+    """Aurora's UKI signing certificates (each *.crt in AURORA_DB), which KEY_OWNER=both trusts next to
+    the owner's db key. Empty while Aurora has no UKI signing key."""
+    d = sysobj.path(cfg['AURORA_DB'])
+    try:
+        names = sorted(n for n in os.listdir(d) if n.endswith('.crt') and not n.startswith('.'))
+    except OSError:
+        return []
+    return [os.path.join(d, n) for n in names if os.path.isfile(os.path.join(d, n))]
+
+
+def trusted_certs(sysobj, cfg):
+    """The db certificates a UKI may verify with on this machine: the owner's db.crt, and under
+    KEY_OWNER=both also Aurora's."""
+    out = [os.path.join(sysobj.key_dir(cfg), 'db.crt')]
+    if cfg['KEY_OWNER'] == 'both':
+        out += aurora_db_certs(sysobj, cfg)
+    return out
 
 
 # --- command line ----------------------------------------------------------------------------
@@ -387,13 +439,21 @@ def refused(token, lab):
     if token in REFUSED_WORD:
         return 'starts a rescue or emergency shell'
     key = token.split('=', 1)[0].replace('-', '_')
+    value = token.split('=', 1)[1] if '=' in token else ''
+    if key in VERITY_SWITCH and value.lower() in OFF_WORDS:
+        return 'turns dm-verity off'
+    if key.startswith(VERITY_OPTIONS) and key.endswith('_options') and \
+            any(o.strip() in VERITY_WEAK for o in value.split(',')):
+        return 'lets dm-verity accept corrupted blocks'
+    if key.startswith('sysctl.'):
+        key = key.replace('/', '.')
     if lab and key in LAB_KEYS:
         return None
     for p in REFUSED_PREFIX:
         if key == p or key.startswith(p):
             return 'opens a shell'
     if key in REFUSED_KEY:
-        if key in ('lockdown', 'module.sig_enforce', 'efi'):
+        if key in SET_BY_SECURE_PATH:
             return 'is set by the secure path'
         if key in LAB_KEYS:
             return 'is a lab-only setting'
@@ -401,7 +461,148 @@ def refused(token, lab):
     return None
 
 
-def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None):
+VENDORFW = 'vendorfw/firmware.cpio'
+VENDORFW_PIN = 'vendorfw.sha256'
+
+
+VENDORFW_LOCK = '.vendorfw.lock'
+VENDORFW_PIN_MAX = 4096
+
+
+def open_regular(path, what):
+    """Open path read-only without following a symlink; None if it does not exist.
+
+    Only a missing file counts as absent. Any other error, a symlink or
+    anything that is not a regular file is refused: an unreadable ESP or
+    KEY_DIR must never read as no archive or no pin."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise Refusal(f'{what} {path} is a symlink.')
+        raise Refusal(f'cannot read {what} {path}: {e.strerror}.')
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Refusal(f'{what} {path} is not a regular file.')
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, 'rb')
+
+
+def vendorfw_current(sysobj, cfg):
+    """sha256:<hex> of the ESP's vendor firmware archive, or none without one."""
+    path = os.path.join(sysobj.esp(cfg), VENDORFW)
+    f = open_regular(path, 'the vendor firmware archive')
+    if f is None:
+        return 'none'
+    h = hashlib.sha256()
+    try:
+        with f:
+            for chunk in iter(lambda: f.read(1 << 20), b''):
+                h.update(chunk)
+    except OSError as e:
+        raise Refusal(f'cannot read the vendor firmware archive {path}: {e.strerror}.')
+    if h.digest() == hashlib.sha256(b'').digest():
+        return 'none'
+    return 'sha256:' + h.hexdigest()
+
+
+def vendorfw_read_pin(path):
+    """The pinned binding, or None if there is no pin. A pin that cannot be
+    read or holds anything but none or sha256:<64 hex> is refused, never
+    replaced."""
+    f = open_regular(path, 'the vendor firmware pin')
+    if f is None:
+        return None
+    try:
+        with f:
+            raw = f.read(VENDORFW_PIN_MAX + 1)
+    except OSError as e:
+        raise Refusal(f'cannot read the vendor firmware pin {path}: {e.strerror}.')
+    value = raw.strip(b' \t\r\n')
+    if len(raw) > VENDORFW_PIN_MAX or not re.fullmatch(rb'none|sha256:[0-9a-f]{64}', value):
+        raise Refusal(f'{path} holds no vendor firmware digest; check it, remove it and build the UKI again.')
+    return value.decode('ascii')
+
+
+def vendorfw_binding(sysobj, cfg):
+    """The aurora.vendorfw= value of the secure-path command line, and
+    whether it still has to be pinned.
+
+    This Mac's vendor firmware archive stays on the ESP, which the UKI's
+    signature does not cover, so the signed command line names the archive
+    the initrd may use: its SHA-256, or none without one. The first UKI
+    built pins that value in KEY_DIR (vendorfw_commit_and_publish), none
+    included, and the pin is the only source of it from then on: an archive
+    that is changed, or that appears where none was pinned, is refused at
+    boot until the owner removes the pin. Nothing is written here."""
+    current = vendorfw_current(sysobj, cfg)
+    path = os.path.join(sysobj.key_dir(cfg), VENDORFW_PIN)
+    pinned = vendorfw_read_pin(path)
+    if pinned is None:
+        return current, True
+    if current not in ('none', pinned):
+        warn(f'the vendor firmware on the ESP is not the one pinned in {path}: boots refuse it '
+             'until that file is removed and the UKI is built again')
+    return pinned, False
+
+
+def vendorfw_commit_and_publish(sysobj, cfg, binding, needs_pin, publish):
+    """Publish a built UKI whose command line carries binding.
+
+    Under a lock in KEY_DIR the pin is read again: a pin that another build
+    committed meanwhile, or removed, and that disagrees with binding stops
+    this build before its UKI is published. A first pin is created with
+    O_EXCL semantics (link of a complete file), so exactly one build wins,
+    and it is removed again if the UKI cannot be published."""
+    kd = sysobj.key_dir(cfg)
+    if not os.path.isdir(kd):
+        publish()
+        return
+    path = os.path.join(kd, VENDORFW_PIN)
+    lock = os.open(os.path.join(kd, VENDORFW_LOCK), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        pinned = vendorfw_read_pin(path)
+        if pinned is not None and pinned != binding:
+            raise Refusal(f'{path} now pins {pinned}, not the {binding} this UKI was built with; '
+                          'nothing was installed, build it again.')
+        if pinned is None and not needs_pin:
+            raise Refusal(f'{path} was removed while this UKI was built with {binding}; '
+                          'nothing was installed, build it again.')
+        created = False
+        if pinned is None:
+            fd, tmp = tempfile.mkstemp(prefix='.' + VENDORFW_PIN + '.', suffix='.tmp', dir=kd)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, 'wb') as f:
+                    f.write((binding + '\n').encode())
+                    f.flush()
+                    os.fsync(f.fileno())
+                try:
+                    os.link(tmp, path)
+                except FileExistsError:
+                    raise Refusal(f'{path} was pinned by another build meanwhile; nothing was installed, '
+                                  'build it again.')
+            finally:
+                os.unlink(tmp)
+            fsync_dir(kd)
+            created = True
+        try:
+            publish()
+        except BaseException:
+            if created:
+                os.unlink(path)
+                fsync_dir(kd)
+            raise
+    finally:
+        os.close(lock)
+
+
+def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None, vendorfw=None):
     if source is not None:
         try:
             with open(source) as f:
@@ -415,21 +616,35 @@ def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None):
         if text is None:
             text = sysobj.read('/proc/cmdline') or ''
             origin = '/proc/cmdline'
+    if '\0' in text or text.count('"') % 2:
+        raise Refusal('secure-path command line contains a NUL or an unclosed quote.')
     tokens, warnings = [], []
     for t in split_cmdline(text.replace('\n', ' ')):
+        if t in ('--', '"--"'):
+            raise Refusal('secure-path command line cannot include an init argument separator.')
         if origin == '/proc/cmdline' and t.split('=', 1)[0] in DROPPED_FROM_PROC:
+            continue
+        # The binding comes from the pin alone, never from the command line
+        # this one starts from (after a GRUB boot, /proc/cmdline is the ESP's).
+        if t.strip('"').split('=', 1)[0].replace('-', '_') == 'aurora.vendorfw':
+            if vendorfw is None or t != f'aurora.vendorfw={vendorfw}':
+                warnings.append(f"removed '{t}' from the secure-path command line: the vendor firmware "
+                                f"binding comes from {VENDORFW_PIN} in KEY_DIR")
             continue
         why = refused(t, lab)
         if why:
             warnings.append(f"removed '{t}' from the secure-path command line: it {why}")
             continue
         tokens.append(t)
+    if vendorfw:
+        tokens.append('aurora.vendorfw=' + vendorfw)
     if init is not None:
         # An init the image builder names (NixOS: the generation's stage 2); it is signed with the rest.
         if not init.startswith('/') or re.search(r'[\s"]', init):
             raise Refusal(f'--init {init!r} must be an absolute path without spaces or quotes.')
         tokens.append('init=' + init)
     tokens.append('lockdown=' + cfg['LOCKDOWN'])
+    tokens.extend(SECURE_TOKENS)
     return ' '.join(tokens), warnings
 
 
@@ -646,7 +861,8 @@ def cmd_uki_build(sysobj, cfg, args):
             raise Refusal(f'{osrel} does not exist.')
     else:
         osrel = find_first(sysobj, ('/etc/os-release', '/usr/lib/os-release'))
-    cmdline, warnings = secure_cmdline(sysobj, cfg, args.lab, args.cmdline_file, args.init)
+    binding, needs_pin = vendorfw_binding(sysobj, cfg)
+    cmdline, warnings = secure_cmdline(sysobj, cfg, args.lab, args.cmdline_file, args.init, binding)
     for w in warnings:
         warn(w)
     if args.lab:
@@ -684,8 +900,12 @@ def cmd_uki_build(sysobj, cfg, args):
         with open(final, 'rb') as f:
             os.fsync(f.fileno())
         os.chmod(final, 0o644)
-        os.replace(final, out)
-        fsync_dir(outdir)
+
+        def publish():
+            os.replace(final, out)
+            fsync_dir(outdir)
+        # The first pin is committed only now, with a UKI that carries it ready to go in.
+        vendorfw_commit_and_publish(sysobj, cfg, binding, needs_pin, publish)
     finally:
         for t in (unsigned, signed):
             if os.path.exists(t):
@@ -708,9 +928,9 @@ def cmd_uki_remove(sysobj, cfg, args):
 
 
 def cmd_uki_verify(sysobj, cfg, args):
-    cert = os.path.join(sysobj.key_dir(cfg), 'db.crt')
-    if not os.path.exists(cert):
-        raise Refusal(f'there is no {cert} to verify against' +
+    cert = [c for c in trusted_certs(sysobj, cfg) if os.path.exists(c)]
+    if not cert:
+        raise Refusal(f'there is no {os.path.join(sysobj.key_dir(cfg), "db.crt")} to verify against' +
                       (' (KEY_OWNER=aurora keeps no owner keys).' if cfg['KEY_OWNER'] == 'aurora' else '.'))
     paths = args.paths or [p for _, p in sorted(ukis(sysobj, cfg).items())]
     if not paths:
@@ -730,14 +950,16 @@ def install_loader(sysobj, cfg, uki=None):
     if cfg['KEY_OWNER'] == 'aurora':
         raise Refusal('KEY_OWNER=aurora: the secure path waits for Aurora-signed UKIs, '
                       'and this machine holds no key to sign its own.')
-    cert = os.path.join(sysobj.key_dir(cfg), 'db.crt')
-    if not os.path.exists(cert):
-        raise Refusal(f'there is no {cert}; run "aurora-secboot keys create" first.')
+    owner_cert = os.path.join(sysobj.key_dir(cfg), 'db.crt')
+    if not os.path.exists(owner_cert):
+        raise Refusal(f'there is no {owner_cert}; run "aurora-secboot keys create" first.')
+    cert = trusted_certs(sysobj, cfg)
     if uki:
         if not os.path.exists(uki):
             raise Refusal(f'{uki} does not exist.')
         if not is_uki(uki) or verdict(uki, cert) != 'verified':
-            raise Refusal(f'{uki} is not a UKI signed with {cert}.')
+            raise Refusal(f'{uki} is not a UKI signed with {owner_cert}' +
+                          (' or an Aurora key in ' + sysobj.path(cfg['AURORA_DB']) if len(cert) > 1 else '') + '.')
         src, kver = uki, os.path.basename(uki)
     else:
         have = ukis(sysobj, cfg)
@@ -748,6 +970,11 @@ def install_loader(sysobj, cfg, uki=None):
                           'run "aurora-secboot uki build <version>" first.')
         kver = newest(verified)
         src = verified[kver]
+    # A Stage 2 already signed with Secure Boot keys boots only what those keys verify.
+    for p, ders in seeded_stage2s(sysobj, cfg):
+        if seed_verdict(src, ders) != 'verified':
+            raise Refusal(f'{src} does not verify with the Secure Boot keys in {p}\'s U-Boot (signed before the keys '
+                          'or KEY_OWNER changed): run "aurora-secboot stage2 sign" first.')
     esp = sysobj.esp(cfg)
     loader, saved = os.path.join(esp, BOOT_LOADER), os.path.join(esp, SAVED_LOADER)
     changes = []
@@ -874,7 +1101,8 @@ def parse_seed(data):
     return out
 
 
-def cmd_seed(sysobj, cfg, args):
+def owner_seed(sysobj, cfg):
+    """The U-Boot variable seed for KEY_DIR's PK, KEK and db certificates, with an empty dbx."""
     kd = sysobj.key_dir(cfg)
     try:
         owner = uuid.UUID(open(os.path.join(kd, 'owner.guid')).read().strip())
@@ -889,6 +1117,14 @@ def cmd_seed(sysobj, cfg, args):
             raise Refusal(f'{crt} is missing; run "aurora-secboot keys create" first.')
         if not certs:
             raise Refusal(f'{crt} holds no PEM certificate.')
+        if k == 'db' and cfg['KEY_OWNER'] == 'both':
+            # Both: U-Boot also boots what Aurora signs. PK and KEK stay the owner's.
+            for extra in aurora_db_certs(sysobj, cfg):
+                with open(extra) as f:
+                    more = pem_certs(f.read())
+                if not more:
+                    raise Refusal(f'{extra} holds no PEM certificate.')
+                certs += more
         for der in certs:
             for ca in MICROSOFT_CAS:
                 if ca in der:
@@ -898,8 +1134,13 @@ def cmd_seed(sysobj, cfg, args):
             owner = uuid.uuid5(uuid.NAMESPACE_OID, 'aurora-secboot:' + hashlib.sha256(certs[0]).hexdigest()) \
                 if k == 'PK' else owner
         lists[k] = signature_list(certs, owner)
+    return build_seed(lists)
+
+
+def cmd_seed(sysobj, cfg, args):
     out = args.output
-    atomic_write(out, build_seed(lists), 0o644)
+    atomic_write(out, owner_seed(sysobj, cfg), 0o644)
+    kd = sysobj.key_dir(cfg)
     print(f'{out}: PK, KEK, db from {kd}, empty dbx; sha256 {hashlib.sha256(open(out, "rb").read()).hexdigest()}')
     print('Build U-Boot with CONFIG_EFI_VARIABLES_PRESEED and this file as CONFIG_EFI_VAR_SEED_FILE.')
     return 0
@@ -975,10 +1216,18 @@ def soc(sysobj):
     return chip, board
 
 
+# Chip IDs whose CPUs run kernel-mode code only inside a configured execute window (M4, A18 Pro, M5 and
+# every later generation; chip IDs rise with each generation, so one range per chip family). On these the
+# Stage 1 Mach-O is padded to cover the window and loads the confined Stage 2. The definition is
+# aurora-installer's macOS/scripts/stage1-execute-window.json; tests/test_secboot.py fails if this drifts
+# from it. A constant here, not a file read at run time, so the boot path has nothing more to go missing.
+EXECUTE_WINDOW_CHIP_IDS = ((0x8130, 0x8FFF), (0x6040, 0x6FFF))
+
+
 def uses_execute_window(chip):
-    """M4-generation and later (T8132, T6040 and up): a padded Stage 1 that loads the confined Stage 2.
-    The same bounds as aurora-installer's AuraStage1Format.usesExecuteWindow."""
-    return 0x8130 <= chip <= 0x8FFF or 0x6040 <= chip <= 0x6FFF
+    """Whether the chip's CPUs confine kernel code to an execute window: a padded Stage 1 that loads the
+    confined Stage 2."""
+    return any(first <= chip <= last for first, last in EXECUTE_WINDOW_CHIP_IDS)
 
 
 def boot_record(sysobj):
@@ -1098,6 +1347,152 @@ def payload_region(data):
     return data
 
 
+# U-Boot's Secure Boot seed region (aurora-silicon/u-boot aurora-wip, board/apple/mac/uefi-seed.var): a fixed
+# UBOOT_SEED_SIZE bytes of U-Boot's built-in variable seed (CONFIG_EFI_VARIABLES_PRESEED) that end in
+# the marker, the size and the version. U-Boot ships it empty; under an enforcing aura it boots only
+# what UEFI Secure Boot verifies with the keys found there, and nothing else can give it keys.
+UBOOT_SEED_MARKER = b'AURORA-UEFI-SEED'
+UBOOT_SEED_SIZE = 16384
+UBOOT_SEED_VERSION = 1
+EMPTY_SEED = struct.pack('<QQII', 0, 0x0161566966456255, 24, 0)
+
+
+def gzip_members(blob):
+    """(start, end, inflated) of each complete gzip member in blob (update-aura gzips U-Boot)."""
+    out, at = [], blob.find(b'\x1f\x8b\x08')
+    while at >= 0:
+        d = zlib.decompressobj(31)
+        try:
+            inflated = d.decompress(blob[at:])
+        except zlib.error:
+            inflated = None
+        if inflated is not None and d.eof:
+            end = len(blob) - len(d.unused_data)
+            out.append((at, end, inflated))
+            at = blob.find(b'\x1f\x8b\x08', end)
+        else:
+            at = blob.find(b'\x1f\x8b\x08', at + 1)
+    return out
+
+
+def uboot_seed_regions(data):
+    """Each seed region of a Stage 2's payloads: (gzip member index or None, start of the region in
+    that blob), and the members. Raises Refusal for a marker without a well-formed region."""
+    payload = payload_region(data)
+    members = gzip_members(payload)
+    found = []
+    for idx, blob in [(None, payload)] + [(i, m[2]) for i, m in enumerate(members)]:
+        at = blob.find(UBOOT_SEED_MARKER)
+        while at >= 0:
+            start = at + 32 - UBOOT_SEED_SIZE
+            size, version = struct.unpack_from('<II', blob, at + 16) if at + 32 <= len(blob) else (0, 0)
+            if size != UBOOT_SEED_SIZE or version != UBOOT_SEED_VERSION or start < 0 or \
+                    struct.unpack_from('<QQ', blob, start) != (0, 0x0161566966456255):
+                raise Refusal('this Stage 2\'s U-Boot has a Secure Boot seed marker without a '
+                              f'{UBOOT_SEED_SIZE}-byte version {UBOOT_SEED_VERSION} region before it.')
+            found.append((idx, start))
+            at = blob.find(UBOOT_SEED_MARKER, at + 1)
+    return found, payload, members
+
+
+def fill_uboot_seed(data, seed):
+    """data, a Stage 2, with seed in its U-Boot's Secure Boot seed region. Signing covers the region,
+    so Stage 1 checks the keys with the rest. Refused unless there is exactly one region."""
+    found, payload, members = uboot_seed_regions(data)
+    if len(found) != 1:
+        raise Refusal(f'this Stage 2 has {len(found)} U-Boot Secure Boot seed regions, not one: its U-Boot '
+                      'is not one that boots only what UEFI Secure Boot verifies under an enforcing aura '
+                      '(aurora-silicon/u-boot aurora-wip with board/apple/mac/uefi-seed.var), so it is not signed.')
+    if len(seed) > UBOOT_SEED_SIZE - 32:
+        raise Refusal(f'the Secure Boot seed is {len(seed)} bytes; U-Boot holds {UBOOT_SEED_SIZE - 32}.')
+    idx, start = found[0]
+    blob = payload if idx is None else members[idx][2]
+    end = start + UBOOT_SEED_SIZE
+    blob = blob[:start] + seed + bytes(UBOOT_SEED_SIZE - 32 - len(seed)) + blob[end - 32:end] + blob[end:]
+    if idx is not None:
+        s, e, _ = members[idx]
+        blob = payload[:s] + gzip.compress(blob, mtime=0) + payload[e:]
+    return data[:len(data) - len(payload)] + blob
+
+
+def uboot_seed_state(data):
+    """What the Secure Boot seed region of a Stage 2's U-Boot holds: 'owner keys', 'empty', 'none'
+    (no region) or 'unreadable'."""
+    try:
+        found, payload, members = uboot_seed_regions(data)
+    except Refusal:
+        return 'unreadable'
+    if len(found) != 1:
+        return 'none' if not found else 'unreadable'
+    idx, start = found[0]
+    blob = payload if idx is None else members[idx][2]
+    _, _, length, _ = struct.unpack_from('<QQII', blob, start)
+    try:
+        names = parse_seed(blob[start:start + length])
+    except (ValueError, struct.error):
+        return 'unreadable'
+    return 'owner keys' if names.get('PK', (None, None, b''))[2] else 'empty'
+
+
+def seed_db_certs(data):
+    """The DER certificates in the db of a Stage 2's U-Boot Secure Boot seed: what that U-Boot verifies
+    with under an enforcing Stage 1. [] without a readable seed."""
+    try:
+        found, payload, members = uboot_seed_regions(data)
+    except Refusal:
+        return []
+    if len(found) != 1:
+        return []
+    idx, start = found[0]
+    blob = payload if idx is None else members[idx][2]
+    try:
+        length = struct.unpack_from('<QQII', blob, start)[2]
+        esl = parse_seed(blob[start:start + length]).get('db', (None, None, b''))[2]
+    except (ValueError, struct.error):
+        return []
+    out, at = [], 0
+    while at + 28 <= len(esl):
+        stype, lsize, hsize, ssize = struct.unpack_from('<16sIII', esl, at)
+        if lsize < 28 + hsize or at + lsize > len(esl):
+            break
+        if uuid.UUID(bytes_le=stype) == EFI_CERT_X509 and ssize > 16:
+            body = esl[at + 28 + hsize:at + lsize]
+            out += [body[s + 16:s + ssize] for s in range(0, len(body) - ssize + 1, ssize)]
+        at += lsize
+    return out
+
+
+def seed_verdict(path, ders):
+    """verdict() of path against DER certificates, as from a U-Boot seed."""
+    with tempfile.TemporaryDirectory() as d:
+        files = []
+        for i, der in enumerate(ders):
+            f = os.path.join(d, f'{i}.crt')
+            with open(f, 'w') as out:
+                out.write('-----BEGIN CERTIFICATE-----\n' + base64.encodebytes(der).decode() +
+                          '-----END CERTIFICATE-----\n')
+            files.append(f)
+        return verdict(path, files)
+
+
+def seeded_stage2s(sysobj, cfg):
+    """(path, db certificates) of each ESP Stage 2 (and staged .next) whose U-Boot holds Secure Boot keys."""
+    try:
+        target = stage2_target(sysobj, cfg, argparse.Namespace(path=None))
+    except Refusal:
+        return []
+    out = []
+    for p in (target, target + '.next'):
+        try:
+            with open(p, 'rb') as f:
+                data = f.read()
+        except OSError:
+            continue
+        if uboot_seed_state(data) == 'owner keys':
+            out.append((p, seed_db_certs(data)))
+    return out
+
+
 def aura_signer(sysobj, args):
     """aura's tools/secboot_sign.py as a module: the record format and Ed25519 signing stay aura's."""
     import importlib.util
@@ -1119,6 +1514,13 @@ def sign_stage2_bytes(sysobj, cfg, args, data, key, secver):
     # string in aura's own code and refused every Stage 2.
     if b'chosen.aurora,measure-' in payload_region(data):
         raise Refusal('this Stage 2 carries chosen.aurora,measure- lines, which only a loading stage may add.')
+    # U-Boot's Secure Boot keys, signed with the rest so Stage 1 checks them too.
+    try:
+        seed = owner_seed(sysobj, cfg)
+    except Refusal as e:
+        warn(f'U-Boot gets no Secure Boot keys ({e}): under an enforcing Stage 1 it boots nothing')
+        seed = EMPTY_SEED
+    data = fill_uboot_seed(data, seed)
     mod = aura_signer(sysobj, args)
     with open(key, 'rb') as f:
         seed = f.read()
@@ -1159,6 +1561,59 @@ def stage2_target(sysobj, cfg, args):
     return os.path.join(sysobj.esp(cfg), STAGE2_CONFINED if uses_execute_window(chip) else STAGE2_STANDARD)
 
 
+# Text an ESP Stage 2 that steps over an image trailer to the lines a Stage 1 appended after it
+# prints: payload.c's line (aura#711, every ESP Stage 2 build) or secboot.c's (aura#710, builds
+# with a boot policy). Older Stage 2s stop reading at the trailer.
+TRAILER_SKIP = (b'Found an image trailer, reading the loader lines after it',
+                b'skipping an image trailer after the signed payloads')
+
+
+def stage1_version(sysobj):
+    """The running Stage 1's version from /chosen, preferring aurora,aura-stage1-version."""
+    for p in DT_STAGE1_VERSION:
+        raw = sysobj.read(p, binary=True)
+        if raw is None:
+            continue
+        val = raw.split(b'\0', 1)[0].decode(errors='replace').strip()
+        if val:
+            return val
+    return ''
+
+
+def stage1_before_trailer(sysobj):
+    """The running Stage 1's version when it may be older than image trailers (aura 1.0.0b11), else None.
+
+    Such a Stage 1 appends its lines (ESP, NVMe hand-over, trial) after the whole Stage 2 file,
+    that is after a trailer. A version without a release number (a development build such as
+    'dev-33ec969c97d2') can't be placed, so it counts as possibly older. No version at all (no
+    Apple device tree, e.g. an image build) is not a Mac's Stage 1 and counts as new enough."""
+    v = stage1_version(sysobj)
+    if not v:
+        return None
+    m = re.match(r'v?(\d+)\.(\d+)\.(\d+)(?:b(\d+))?', v)
+    if not m:
+        return v
+    base = tuple(int(x) for x in m.group(1, 2, 3))
+    beta = int(m.group(4)) if m.group(4) else None
+    old = base < (1, 0, 0) or (base == (1, 0, 0) and beta is not None and beta < 11)
+    return v if old else None
+
+
+def trailer_strands(sysobj, data):
+    """Why signing this Stage 2 would strand the Mac (or might), or None."""
+    s1 = stage1_before_trailer(sysobj)
+    if not s1 or any(m in data for m in TRAILER_SKIP):
+        return None
+    if re.match(r'v?\d+\.\d+\.\d+', s1):
+        age = 'is older than image trailers and appends its lines after them'
+    else:
+        age = ('has no release number, so it may be older than image trailers and append its lines '
+               'after them')
+    return (f'this Mac\'s Stage 1 ({s1}) {age}, and this Stage 2 stops reading at the trailer: signed, '
+            'it would lose the ESP and NVMe lines and not boot. Update Stage 2 to an aura that steps over '
+            'the trailer (aura#710) or update Stage 1 first.')
+
+
 def cmd_stage2_sign(sysobj, cfg, args):
     key, why = stage2_signing(sysobj, cfg)
     if key is None:
@@ -1166,11 +1621,18 @@ def cmd_stage2_sign(sysobj, cfg, args):
     secver = stage2_secver(cfg)
     target = stage2_target(sysobj, cfg, args)
     paths = [target] + [p for p in (target + '.next',) if os.path.exists(p) and not args.path]
+    images = []
+    # Check every file before writing any, so a refusal leaves all of them as they were.
     for p in paths:
         if not os.path.exists(p):
             raise Refusal(f'{p} does not exist.')
         with open(p, 'rb') as f:
             data = f.read()
+        why = trailer_strands(sysobj, data)
+        if why:
+            raise Refusal(f'{p}: {why}')
+        images.append((p, data))
+    for p, data in images:
         if TRAILER not in data[:-16] and b'aurora,boot-security-v1' not in data:
             warn(f'{p} looks older than aura 1.0.0b11: it neither skips a trailer nor writes the boot record')
         out = sign_stage2_bytes(sysobj, cfg, args, data, key, secver)
@@ -1188,13 +1650,15 @@ def cmd_stage2_verify(sysobj, cfg, args):
     bad = 0
     for p in [target] + [x for x in (target + '.next',) if os.path.exists(x) and not args.path]:
         v, kid, secver = stage2_verdict(sysobj, args, p, pub)
-        print(f'{p}: {v}' + (f', key id {kid}, secver {secver}' if kid else ''))
+        with open(p, 'rb') as f:
+            seed = uboot_seed_state(f.read())
+        print(f'{p}: {v}' + (f', key id {kid}, secver {secver}' if kid else '') + f'; U-Boot Secure Boot seed: {seed}')
         bad |= v != 'verified'
     return 1 if bad else 0
 
 
 def cmd_stage2_hook(sysobj, cfg, args):
-    """update-m1n1 (bootchain.py) hands over each Stage 2 it composed: write it signed when Stage 2
+    """update-aura (bootchain.py) hands over each Stage 2 it composed: write it signed when Stage 2
     signing is on, unchanged otherwise. A refusal fails the update, so the last Stage 2 stays."""
     with open(args.input, 'rb') as f:
         data = f.read()
@@ -1205,6 +1669,11 @@ def cmd_stage2_hook(sysobj, cfg, args):
         if cfg.get('STAGE2_SIGN') == 'yes':
             raise Refusal('this Stage 2\'s aura does not know image trailers (older than aura 1.0.0b11).')
         key, why = None, 'this Stage 2\'s aura is older than aura 1.0.0b11'
+    strand = trailer_strands(sysobj, data) if key is not None else None
+    if strand:
+        if cfg.get('STAGE2_SIGN') == 'yes':
+            raise Refusal(strand)
+        key, why = None, strand
     out = data if key is None else sign_stage2_bytes(sysobj, cfg, args, data, key, stage2_secver(cfg))
     atomic_write(args.output, out, 0o644)
     if key is None:
@@ -1306,20 +1775,20 @@ def cmd_stage1_build(sysobj, cfg, args):
         raise Refusal('the device tree names no Apple chip (apple,tNNNN), so the Stage 1 form is unknown.')
     padded = uses_execute_window(chip)
     stage2_rel = STAGE2_CONFINED if padded else STAGE2_STANDARD
-    esp_uuid = (dt_str(sysobj, '/chosen/asahi,efi-system-partition') or '').strip().lower()
+    esp_uuid = next(filter(None, (dt_str(sysobj, '/chosen/' + n) for n in CHOSEN_ESP)), '').strip().lower()
     if args.esp_partuuid:
         if esp_uuid and args.esp_partuuid.lower() != esp_uuid:
             raise Refusal(f'--esp-partuuid {args.esp_partuuid} is not the ESP this boot came from ({esp_uuid}).')
         esp_uuid = args.esp_partuuid.lower()
     if not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', esp_uuid):
-        raise Refusal('this boot\'s Stage 1 named no ESP (/chosen/asahi,efi-system-partition); pass --esp-partuuid.')
+        raise Refusal('this boot\'s Stage 1 named no ESP (/chosen/aurora,efi-system-partition); pass --esp-partuuid.')
     esp = sysobj.esp(cfg)
     if not cfg['ESP'] and sysobj.dt_esp_mount() is None:
         raise Refusal(f'the ESP {esp_uuid} is not mounted; mount it (e.g. at /boot/efi) and run this again.')
     stage2 = os.path.join(esp, stage2_rel)
     if not os.path.exists(stage2):
         if padded:
-            raise Refusal(f'{stage2} does not exist: this M4-or-later Mac needs the confined Stage 2 that update-m1n1 '
+            raise Refusal(f'{stage2} does not exist: this M4-or-later Mac needs the confined Stage 2 that update-aura '
                           'writes with a monitor-free aura, and a padded Stage 1 would load nothing.')
         raise Refusal(f'{stage2} does not exist, so the new Stage 1 would load nothing.')
 
@@ -1370,6 +1839,28 @@ def cmd_stage1_build(sysobj, cfg, args):
         if s1.get('verdict') != 'verified' or s1.get('key_id') != kid:
             raise Refusal(f'this boot\'s Stage 1 recorded Stage 2 as {s1.get("verdict")} (key id {s1.get("key_id")}), '
                           f'not verified with key {kid}: sign Stage 2, reboot and check again before enforcing.')
+        # Under an enforcing Stage 1, a U-Boot with a Secure Boot seed region (aurora-silicon/u-boot#78) boots
+        # only EFI/BOOT/BOOTAA64.EFI, and only when UEFI Secure Boot verifies it with the keys in that region.
+        # Without keys, or with a boot loader they do not verify, every boot would reset.
+        seeds = set()
+        for p in [stage2] + ([nxt] if os.path.exists(nxt) else []):
+            with open(p, 'rb') as f:
+                seeds.add(uboot_seed_state(f.read()))
+        if seeds - {'owner keys', 'none'}:
+            what = 'an unreadable Secure Boot seed' if 'unreadable' in seeds else 'no Secure Boot keys'
+            raise Refusal(f'the U-Boot in {stage2} carries {what}, so under an enforcing Stage 1 it would refuse every '
+                          'boot: run "aurora-secboot keys create", then "aurora-secboot stage2 sign".')
+        if 'owner keys' in seeds:
+            loader = os.path.join(esp, BOOT_LOADER)
+            for p, ders in seeded_stage2s(sysobj, cfg) or [(stage2, [])]:
+                if not os.path.exists(loader) or not is_uki(loader) or seed_verdict(loader, ders) != 'verified':
+                    raise Refusal(f'{loader} is not a UKI that the Secure Boot keys in {p}\'s U-Boot verify, and under '
+                                  'an enforcing Stage 1 U-Boot boots only that file, under UEFI Secure Boot: run '
+                                  '"aurora-secboot uki build <version>", "aurora-secboot enable" and "aurora-secboot '
+                                  'stage2 sign", reboot and check it first.')
+        else:
+            notes.append(f'the U-Boot in {stage2} has no Secure Boot seed region, so it does not enforce: the checked '
+                         'chain ends at U-Boot.')
     elif signing is None:
         notes.append(f'Stage 2 signing is off ({why}); the audit Stage 1 will record Stage 2 as unsigned.')
 
@@ -1496,7 +1987,8 @@ def collect_status(sysobj, cfg):
     st['lockdown'] = m.group(1) if m else None
     esp = sysobj.esp(cfg)
     st['esp'] = esp
-    cert = os.path.join(kd, 'db.crt')
+    cert = trusted_certs(sysobj, cfg)
+    st['aurora_db'] = aurora_db_certs(sysobj, cfg) if cfg['KEY_OWNER'] == 'both' else []
     images = []
     for kver, p in sorted(ukis(sysobj, cfg).items(), key=lambda kv: [int(x) if x.isdigit() else x for x in
                                                                     re.findall(r'\d+|\D+', kv[0])]):
@@ -1527,6 +2019,11 @@ def collect_status(sysobj, cfg):
         _, pub = stage2_key(sysobj, cfg)
         v, kid, secver = stage2_verdict(sysobj, argparse.Namespace(aura_dir=None), target, pub)
         st['stage2'] = {'path': target, 'verdict': v, 'key_id': kid, 'security_version': secver}
+        try:
+            with open(target, 'rb') as f:
+                st['stage2']['uboot_seed'] = uboot_seed_state(f.read())
+        except OSError:
+            st['stage2']['uboot_seed'] = None
     except Refusal:
         pass
     try:
@@ -1564,6 +2061,10 @@ def cmd_status(sysobj, cfg, args):
     print(f'config: {sysobj.config_name}{"" if st["config_present"] else " (absent, defaults)"}: ' +
           ' '.join(f'{k}={c[k]}' for k in DEFAULTS))
     print(f'key owner: {c["KEY_OWNER"]}')
+    if c['KEY_OWNER'] == 'both':
+        print(f'Aurora UKI keys in {c["AURORA_DB"]}: ' +
+              (', '.join(os.path.basename(x) for x in st['aurora_db']) if st['aurora_db'] else
+               'none yet, so only UKIs signed with the owner key verify'))
     have = [k for k, v in st['keys'].items() if v]
     print(f'keys in {st["key_dir"]}: {", ".join(have) if have else "none"}' +
           (f' (Stage 2 key id {st["stage2_key_id"]})' if st['stage2_key_id'] else ''))
@@ -1584,7 +2085,8 @@ def cmd_status(sysobj, cfg, args):
     if s2:
         print(f'Stage 2 {s2["path"]}: {s2["verdict"]}' +
               (f' (key id {s2["key_id"]}, secver {s2["security_version"]})' if s2['key_id'] else '') +
-              f'; updates: {st["stage2_signing"]}')
+              f'; updates: {st["stage2_signing"]}' +
+              (f'; U-Boot Secure Boot seed: {s2["uboot_seed"]}' if s2.get('uboot_seed') else ''))
     bl = st['boot_loader']
     print('BOOTAA64.EFI: ' + ('absent' if not bl else f'{bl["kind"]}, {bl["verdict"]}' +
                                (', previous loader saved' if bl['saved_loader'] else '')))
@@ -1716,7 +2218,7 @@ def parser():
         s.add_argument('--path', metavar='PATH', help='this Stage 2 file instead of the one Stage 1 loads')
         s.add_argument('--aura-dir', metavar='DIR')
         s.set_defaults(func=func)
-    s = s2.add_parser('hook', help='used by update-m1n1: write INPUT to OUTPUT, signed when Stage 2 signing is on')
+    s = s2.add_parser('hook', help='used by update-aura: write INPUT to OUTPUT, signed when Stage 2 signing is on')
     s.add_argument('input')
     s.add_argument('output')
     s.add_argument('--aura-dir', metavar='DIR')
@@ -1732,7 +2234,7 @@ def parser():
 
 
 def print_cmdline(sysobj, cfg, args):
-    line, warnings = secure_cmdline(sysobj, cfg, args.lab)
+    line, warnings = secure_cmdline(sysobj, cfg, args.lab, vendorfw=vendorfw_binding(sysobj, cfg)[0])
     for w in warnings:
         warn(w)
     if args.lab:
