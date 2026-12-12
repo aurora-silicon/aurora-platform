@@ -179,6 +179,53 @@ class UnitTests(unittest.TestCase):
         # set -e must stay in force, so each attempt runs as its own process.
         self.assertIn('until "$BASH" "${BASH_SOURCE[0]}" --attempt "$mode"; do', script)
 
+    def release(self, lifetime):
+        """Run release_splash against a stand-in splash process; return (seconds, log)."""
+        script = (ROOT / 'libexec/aurora-firstboot').read_text()
+        functions = re.search(r'(?ms)^wait_exit\(\) \{.*?^release_splash\(\) \{.*?^\}$', script).group(0)
+        # timeout runs an executable, so a shell function cannot isolate Plymouth.
+        self.assertIn('/run/plymouth/pid', functions)
+        functions = functions.replace('/run/plymouth/pid', '"$SPLASH_PID_FILE"')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fake = root / 'plymouth'
+            fake.write_text('#!/bin/sh\necho "$*" >> "$SPLASH_CALLS"\nexit 1\n')
+            fake.chmod(0o755)
+            pidfile = root / 'pid'
+            calls = root / 'calls'
+            env = dict(os.environ, PATH=f'{root}:{os.environ["PATH"]}',
+                       SPLASH_PID_FILE=str(pidfile), SPLASH_CALLS=str(calls))
+            # Keep the stand-in outside Bash so the wait exercises a non-child.
+            with subprocess.Popen(['sleep', str(lifetime)]) as splash:
+                try:
+                    pidfile.write_text(f'{splash.pid}\n')
+                    result = subprocess.run(['bash', '-c', f"""
+                        set -euo pipefail
+                        log() {{ echo "$*" >&2; }}
+                        pgrep() {{ return 1; }}
+                        {functions}
+                        start=$EPOCHREALTIME
+                        release_splash
+                        echo "$start $EPOCHREALTIME"
+                        """], env=env, capture_output=True, text=True, check=True, timeout=12)
+                    self.assertEqual(calls.read_text().splitlines(), ['--ping'])
+                    splash.wait(timeout=1)
+                finally:
+                    splash.kill()
+            start, end = map(float, result.stdout.split())
+            return end - start, result.stderr
+
+    def test_the_splash_wait_ends_when_the_splash_exits(self):
+        # The pidfd wait returns when the process exits, with no polling step.
+        elapsed, log = self.release(0.3)
+        self.assertLess(elapsed, 3)
+        self.assertNotIn('stopping', log)
+        # A splash that never exits is stopped after the 5 s bound.
+        elapsed, log = self.release(60)
+        self.assertGreaterEqual(elapsed, 5)
+        self.assertLess(elapsed, 9)
+        self.assertIn('stopping the boot splash', log)
+
     def test_unit_leaves_tty1_to_the_splash(self):
         # systemd's TTYReset/TTYVHangup on tty1 cut Plymouth off its keyboard,
         # so the splash's disk-password prompt never saw a keystroke.
