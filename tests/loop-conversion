@@ -23,9 +23,11 @@ trap cleanup EXIT
 # must take several seconds or the kill can land after the last hotzone and
 # skip the recovery path this test exists to cover.
 truncate -s 2560M "$scratch/disk.raw"
-printf 'label: gpt\nsize=64M,type=U\nsize=128M,type=L\ntype=L\n' | sfdisk "$scratch/disk.raw"
-loop=$(losetup --find --show --partscan "$scratch/disk.raw")
+logical_sector=${AURORA_TEST_LOGICAL_SECTOR:-512}
+loop=$(losetup --find --show --partscan --sector-size "$logical_sector" "$scratch/disk.raw")
 [[ $loop =~ ^/dev/loop[0-9]+$ ]] || exit 1
+# FAT32 needs at least 65525 clusters, including when sectors are 4 KiB.
+printf 'label: gpt\nsize=320M,type=U\nsize=128M,type=L\ntype=L\n' | sfdisk "$loop"
 udevadm settle
 esp=${loop}p1; boot=${loop}p2; root=${loop}p3
 mkfs.vfat -F32 "$esp"
@@ -131,6 +133,7 @@ if [[ ${AURORA_TEST_INTERRUPT:-0} == 1 ]]; then
   umount "$scratch/mnt"
 fi
 cryptsetup isLuks "$root"
+[[ $(cryptsetup status root | awk '/sector size:/ {print $3}') == "$logical_sector" ]]
 # 256 KiB of LUKS2 metadata leaves room for several Secure Enclave password
 # tokens and the recovery key; the data still starts 16 MiB in.
 cryptsetup luksDump "$root" | grep -Eq '^Metadata area:[[:space:]]+262144 \[bytes\]$'
