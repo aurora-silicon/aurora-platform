@@ -81,6 +81,49 @@ class NvidiaEgpuTests(unittest.TestCase):
             self.assertNotIn('aurora-m5', helper_text)
             self.assertNotIn('ensure_gbm_backend', helper_text)
 
+    def test_egpu_up_requests_display_nodes_separately_from_uvm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gpu = root / 'sys/bus/pci/devices/0003:03:00.0'
+            gpu.mkdir(parents=True)
+            (gpu / 'vendor').write_text('0x10de\n')
+            (gpu / 'class').write_text('0x030000\n')
+            tools = root / 'bin'
+            tools.mkdir()
+            for name in ('modprobe', 'nvidia-modprobe', 'nvidia-smi'):
+                stub = tools / name
+                stub.write_text(
+                    '#!/bin/sh\n'
+                    'case "${0##*/}" in\n'
+                    '  nvidia-modprobe) echo "$*" >> "$CALLS"; [ "$*" != "$FAIL" ] ;;\n'
+                    '  nvidia-smi) echo smi >> "$CALLS" ;;\n'
+                    'esac\n'
+                )
+                stub.chmod(0o755)
+
+            calls = root / 'calls'
+            env = {
+                **os.environ,
+                'PATH': str(tools) + os.pathsep + os.environ['PATH'],
+                'CALLS': str(calls),
+                'AURORA_EGPU_SYSFS': str(root / 'sys'),
+                'AURORA_EGPU_DEV': str(root / 'dev'),
+                'AURORA_EGPU_RUN': str(root / 'run'),
+                'AURORA_EGPU_GENERATOR': str(root / 'no-generator'),
+            }
+            display = '-c=0 -c=255 -m'
+            uvm = '-c=0 -u'
+            for fail, expected in (('', [display, uvm, 'smi']),
+                                   (display, [display]), (uvm, [display, uvm])):
+                with self.subTest(fail=fail):
+                    calls.write_text('')
+                    result = subprocess.run(
+                        [str(ROOT / 'egpu/aurora-nvidia-egpu-up')],
+                        env={**env, 'FAIL': fail}, capture_output=True, text=True,
+                    )
+                    self.assertEqual(calls.read_text().splitlines(), expected)
+                    self.assertEqual(result.returncode == 0, not fail, result.stderr)
+
     def _setup_connected_nvidia(self, root: Path) -> None:
         (root / 'dev').mkdir(parents=True, exist_ok=True)
         (root / 'dev/nvidia0').touch()

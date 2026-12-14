@@ -25,6 +25,9 @@ ensure_device_nodes() {
     echo "aurora-nvidia-egpu-up: nvidia-modprobe is required to create /dev/nvidia* device nodes" >&2
     return 1
   fi
+  # With -u, -c selects the UVM base minor. Request GPU 0, the control
+  # minor (NV_CTL_DEVICE_NUM) and modeset separately from the UVM pair.
+  nvidia-modprobe -c=0 -c=255 -m >/dev/null 2>&1
   nvidia-modprobe -c=0 -u >/dev/null 2>&1
 }
 
