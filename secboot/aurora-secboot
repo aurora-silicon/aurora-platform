@@ -870,14 +870,35 @@ def find_first(sysobj, candidates):
     return None
 
 
+def module_pkgbase(sysobj, kver):
+    """Arch-style pkgbase from /usr/lib/modules/<kver>/pkgbase, or None."""
+    p = sysobj.path(f'/usr/lib/modules/{kver}/pkgbase')
+    try:
+        cand = open(p).read().strip()
+    except OSError:
+        return None
+    if cand and cand not in ('.', '..') and re.fullmatch(r'[A-Za-z0-9._+-]+', cand):
+        return cand
+    return None
+
+
 def cmd_uki_build(sysobj, cfg, args):
     kver = args.kver
     check_kver(kver)
-    image = args.image or find_first(sysobj, (f'/usr/lib/modules/{kver}/vmlinuz', f'/boot/vmlinuz-{kver}'))
+    pkgbase = module_pkgbase(sysobj, kver)
+    image = args.image or find_first(sysobj, (
+        f'/usr/lib/modules/{kver}/vmlinuz',
+        f'/boot/vmlinuz-{kver}',
+        f'/boot/vmlinuz-{pkgbase}' if pkgbase else None,
+    ))
     if not image or not os.path.exists(image):
         raise Refusal(f'no kernel image for {kver} (looked in /usr/lib/modules/{kver}/vmlinuz and /boot).')
-    initrds = args.initrd or [find_first(sysobj, (f'/boot/initramfs-{kver}.img', f'/boot/initrd.img-{kver}',
-                                                  f'/usr/lib/modules/{kver}/initramfs.img'))]
+    initrds = args.initrd or [find_first(sysobj, (
+        f'/boot/initramfs-{kver}.img',
+        f'/boot/initrd.img-{kver}',
+        f'/usr/lib/modules/{kver}/initramfs.img',
+        f'/boot/initramfs-{pkgbase}.img' if pkgbase else None,
+    ))]
     if not initrds[0]:
         raise Refusal(f'no initramfs for {kver}; pass --initrd.')
     for i in initrds:

@@ -438,6 +438,22 @@ class UkiTests(TempCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn('ukify is not installed', r.stderr)
 
+    def test_build_discovers_arch_pkgbase_initramfs(self):
+        fx = self.fixture()
+        (fx.root / f'boot/initramfs-{KVER}.img').unlink()
+        (fx.root / f'usr/lib/modules/{KVER}/pkgbase').write_text('linux-aurora\n')
+        (fx.root / 'boot/initramfs-linux-aurora.img').write_bytes(b'initramfs arch')
+        r = fx.run('uki', 'build', KVER)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cmd = fx.calls('ukify')[0]
+        self.assertEqual(cmd[cmd.index('--initrd') + 1], str(fx.root / 'boot/initramfs-linux-aurora.img'))
+
+        # Path traversal in pkgbase must be ignored (fail closed).
+        (fx.root / f'usr/lib/modules/{KVER}/pkgbase').write_text('../evil\n')
+        r = fx.run('uki', 'build', KVER)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('no initramfs', r.stderr)
+
     def test_only_signed_output_staged_on_esp(self):
         fx = self.fixture()
         fx.run('keys', 'create').check_returncode()
