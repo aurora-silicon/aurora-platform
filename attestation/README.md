@@ -242,9 +242,13 @@ signed `https://aurorasilicon.org/attestation/sep-csr/1` SHA-384 CoRIM
 A release directory holds `manifest.json`, `publisher.pem`, `release.cbor`,
 optional `stage1.macho`, and optional `stage1_pins.json` (`expected_coih`,
 `expected_ecid`, `expected_chip`, `expected_bord`,
-`expected_event_log_digest`, and `extra_components` such as `prev-stage-0` or
-`initramfs`). Unpinned or duplicate `AURMBL01` components fail closed with HTTP
-403.
+`expected_event_log_digest`, and `extra_components`). Signed `sep-csr/1`
+CoRIMs pin either the payload boot pair (`dtb`, `kernel`, optional
+`initramfs`), the direct-ESP Stage 2 boot pair (`esp-dtb`, `esp-kernel`,
+optional `esp-initramfs`), or a U-Boot chain (`u-boot`, optional `uki` /
+`dtb` / `esp-dtb`), together with core `stage1-info`, `secboot-policy`,
+`cmdline`, and optional `prev-stage-N` chain records. Unpinned or duplicate
+`AURMBL01` components fail closed with HTTP 403.
 
 ```sh
 python3 attestation/sep_csr_service.py /path/to/release_dir \

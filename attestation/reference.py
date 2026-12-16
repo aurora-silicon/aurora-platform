@@ -18,6 +18,12 @@ SEP_CSR_PROFILE = "https://aurorasilicon.org/attestation/sep-csr/1"
 COMBINED_PROFILES = (COMBINED_PROFILE, UKI_PROFILE)
 FIELDS = {"stage2", "uboot", "uki-authenticode", "db-der"}
 SEP_CSR_FIELDS = {"stage1-info", "secboot-policy", "dtb", "kernel", "cmdline"}
+SEP_CSR_CORE_FIELDS = {"stage1-info", "secboot-policy", "cmdline"}
+SEP_CSR_ESP_FIELDS = {"stage1-info", "secboot-policy", "esp-dtb", "esp-kernel", "cmdline"}
+_SEP_CSR_STD_ONLY = {"dtb", "kernel", "initramfs"}
+_SEP_CSR_ESP_ONLY = {"esp-dtb", "esp-kernel", "esp-initramfs"}
+_SEP_CSR_COMMON_OPT = {"u-boot", "uki", "payloads"}
+_PREV_STAGE_RE = re.compile(r"^prev-stage-[0-9]+$")
 SEP_CSR_SLOT_UUID = "ebf955d9c5655d26a59babedaafdcc7f"
 SHA256_ALG_ID = 1
 SHA384_ALG_ID = 7
@@ -68,8 +74,33 @@ def _check_verdicts(verdicts, keys):
     return out
 
 
+def is_sep_csr_component_set(keys):
+    names = set(keys)
+    if not (SEP_CSR_CORE_FIELDS <= names):
+        return False
+    for name in names:
+        if not isinstance(name, str):
+            return False
+        if (name not in SEP_CSR_CORE_FIELDS
+                and name not in _SEP_CSR_STD_ONLY
+                and name not in _SEP_CSR_ESP_ONLY
+                and name not in _SEP_CSR_COMMON_OPT
+                and not _PREV_STAGE_RE.fullmatch(name)):
+            return False
+    has_std = {"dtb", "kernel"} <= names
+    has_esp = {"esp-dtb", "esp-kernel"} <= names
+    has_uboot = "u-boot" in names and not ({"kernel", "esp-kernel"} & names)
+    if has_std:
+        return not (_SEP_CSR_ESP_ONLY & names)
+    if has_esp:
+        return not (_SEP_CSR_STD_ONLY & names)
+    if has_uboot:
+        return not ({"initramfs", "esp-initramfs"} & names) and not ({"dtb", "esp-dtb"} <= names)
+    return False
+
+
 def profile(values):
-    if set(values) == SEP_CSR_FIELDS:
+    if is_sep_csr_component_set(values):
         return SEP_CSR_PROFILE
     if set(values) == FIELDS:
         return PROFILE
@@ -99,7 +130,7 @@ def parts(manifest, signer):
     meta = {0: {0: "Aurora lab"}}
     protected = encode({1: -7, 3: "application/rim+cbor", 4: kid, 8: encode(meta)})
     if uri == SEP_CSR_PROFILE:
-        verdicts = _check_verdicts(manifest["verdicts"], SEP_CSR_FIELDS)
+        verdicts = _check_verdicts(manifest["verdicts"], values)
         claims = [
             {0: k, 1: {2: [[SHA384_ALG_ID, digest384(values[k])]],
                        4: TAG(560, verdicts[k].to_bytes(4, "little"))}}
@@ -146,7 +177,7 @@ def check_sep_csr(manifest, signer, signed):
     """Verify a signed sep-csr/1 CoRIM and return (sha384_components, verdicts)."""
     components = check(manifest, signer, signed)
     require(profile(components) == SEP_CSR_PROFILE, "expected SEP CSR profile")
-    verdicts = _check_verdicts(manifest["verdicts"], SEP_CSR_FIELDS)
+    verdicts = _check_verdicts(manifest["verdicts"], components)
     return components, verdicts
 
 

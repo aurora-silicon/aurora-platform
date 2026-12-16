@@ -190,6 +190,74 @@ class SepCsrCorimTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 kap.refstate_from_release(d)
 
+    def test_direct_esp_and_uboot_component_sets_and_negative_controls(self):
+        # Direct-ESP 7-event set matching live ESP_STAGE2=1 Stage 2 boots (e.g. J714s).
+        esp7_values = {
+            "stage1-info": _sha384_hex(b"tbpm-stage1"),
+            "secboot-policy": _sha384_hex(b"stage=stage2;policy=audit;state=measured"),
+            "prev-stage-0": _sha384_hex(b"prev-stage-record"),
+            "esp-dtb": _sha384_hex(b"esp-dtb-bytes"),
+            "esp-kernel": _sha384_hex(b"esp-kernel-bytes"),
+            "esp-initramfs": _sha384_hex(b"esp-initramfs-bytes"),
+            "cmdline": _sha384_hex(b"quiet"),
+        }
+        esp7_verdicts = {
+            "stage1-info": 6,
+            "secboot-policy": 6,
+            "prev-stage-0": 6,
+            "esp-dtb": 5,
+            "esp-kernel": 5,
+            "esp-initramfs": 5,
+            "cmdline": 6,
+        }
+        esp7_manifest = {
+            "release": "aurora-2026.12.16-esp-stage2",
+            "expires": int(time.time()) + 3600,
+            "values": esp7_values,
+            "verdicts": esp7_verdicts,
+        }
+        corim = self._sign_manifest(esp7_manifest)
+        comps, verdicts = ref.check_sep_csr(esp7_manifest, self.pub_pem, corim)
+        self.assertEqual(set(comps), set(esp7_values))
+        self.assertEqual(verdicts, esp7_verdicts)
+
+        # Minimal 5-event direct-ESP and U-Boot/UKI sets also validate.
+        for extra_keys in (
+            {"stage1-info", "secboot-policy", "esp-dtb", "esp-kernel", "cmdline"},
+            {"stage1-info", "secboot-policy", "u-boot", "uki", "cmdline"},
+            {"stage1-info", "secboot-policy", "u-boot", "esp-dtb", "prev-stage-0", "cmdline"},
+        ):
+            m = {
+                "release": "aurora-2026.12.16-variant",
+                "expires": int(time.time()) + 3600,
+                "values": {k: _sha384_hex(k.encode()) for k in extra_keys},
+                "verdicts": {k: 6 for k in extra_keys},
+            }
+            c = self._sign_manifest(m)
+            got_c, got_v = ref.check_sep_csr(m, self.pub_pem, c)
+            self.assertEqual(set(got_c), extra_keys)
+            self.assertEqual(set(got_v), extra_keys)
+
+        # Negative controls: mixed boot targets, half-pairs, unknown/rogue labels must fail closed.
+        for bad_keys in (
+            {"stage1-info", "secboot-policy", "esp-kernel", "dtb", "cmdline"},
+            {"stage1-info", "secboot-policy", "kernel", "esp-dtb", "cmdline"},
+            {"stage1-info", "secboot-policy", "kernel", "dtb", "esp-initramfs", "cmdline"},
+            {"stage1-info", "secboot-policy", "esp-kernel", "esp-dtb", "initramfs", "cmdline"},
+            {"stage1-info", "secboot-policy", "esp-kernel", "cmdline"},
+            {"stage1-info", "secboot-policy", "dtb", "kernel", "rogue", "cmdline"},
+            {"stage1-info", "secboot-policy", "esp-dtb", "esp-kernel", "prev-stage-abc", "cmdline"},
+            {"stage1-info", "secboot-policy", "u-boot", "dtb", "esp-dtb", "cmdline"},
+        ):
+            bad_m = {
+                "release": "aurora-2026.12.16-bad",
+                "expires": int(time.time()) + 3600,
+                "values": {k: _sha384_hex(k.encode()) for k in bad_keys},
+                "verdicts": {k: 6 for k in bad_keys},
+            }
+            with self.assertRaises(ValueError, msg=f"unexpectedly accepted {sorted(bad_keys)}"):
+                ref.signing_input(bad_m, self.pub_pem)
+
 
 if __name__ == "__main__":
     unittest.main()

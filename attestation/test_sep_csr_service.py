@@ -466,6 +466,89 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
             with self.assertRaises(ValueError):
                 SepCsrVerifierService(pinned_dir, trust_anchors=self.trust_anchors, now=self.now)
 
+    def test_direct_esp_seven_event_interop_and_tampers(self):
+        # Exact 7-event AURMBL01 component set emitted by ESP_STAGE2=1 Stage 2 boots:
+        # esp-kernel, esp-dtb, esp-initramfs, prev-stage-0, stage1-info, secboot-policy, cmdline.
+        esp_items = [
+            (5, 5, "esp-kernel", b"vmlinuz-esp-direct"),
+            (4, 5, "esp-dtb", b"apple-silicon-esp-dtb"),
+            (6, 5, "esp-initramfs", b"initramfs-esp-direct"),
+            (2, 6, "prev-stage-0", b"stage1;audit;next-stage;measured;0123456789abcdef;1;" + b"b" * 64),
+            (1, 6, "stage1-info", self.official_bundle["coih"]),
+            (8, 6, "secboot-policy", b"stage=stage2;policy=audit;state=measured"),
+            (7, 6, "cmdline", b"root=UUID=1234 quiet"),
+        ]
+        pub_pem = self.pub_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        manifest = {
+            "release": "aurora-2026.12.16-esp-stage2",
+            "expires": int(time.time()) + 3600,
+            "values": {name: hashlib.sha384(data).hexdigest() for _, _, name, data in esp_items},
+            "verdicts": {name: verdict for _, verdict, name, _ in esp_items},
+        }
+        corim = ref.assemble(manifest, pub_pem, _sign_es256(self.pub_key, ref.signing_input(manifest, pub_pem)))
+
+        esp_dir = self.root / "release_esp7"
+        esp_dir.mkdir()
+        (esp_dir / "manifest.json").write_text(json.dumps(manifest))
+        (esp_dir / "publisher.pem").write_bytes(pub_pem)
+        (esp_dir / "release.cbor").write_bytes(corim)
+        (esp_dir / "stage1.macho").write_bytes(self.official_stage1)
+        (esp_dir / "stage1_pins.json").write_text(json.dumps({"expected_ecid": self.ecid}))
+
+        svc = SepCsrVerifierService(
+            esp_dir,
+            trust_anchors=self.trust_anchors,
+            require_sealed_hashes_bound=False,
+            allow_expired_oic_leaf=True,
+            now=self.now,
+        )
+        self.assertEqual(set(svc.components), {name for _, _, name, _ in esp_items})
+
+        httpd = make_server("127.0.0.1", 0, svc.app)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{httpd.server_port}"
+        try:
+            st, ch = _http_post(f"{base}/challenge")
+            self.assertEqual(st, 200)
+            sub = self._make_submission(ch["challenge"], esp_items, flags=0x06, rko=0x2000000000000000)
+            st, resp = _http_post(f"{base}/sep-csr-attest", sub)
+            self.assertEqual(st, 200, resp)
+            self.assertEqual(resp["decision"], "ACCEPT")
+
+            # Replay rejected
+            st, resp = _http_post(f"{base}/sep-csr-attest", sub)
+            self.assertEqual(st, 403)
+
+            # Tampering any direct-ESP component or injecting an extra unpinned component must REJECT
+            for target_name in ("esp-kernel", "esp-dtb", "esp-initramfs", "prev-stage-0"):
+                tampered = [
+                    (k, v, n, d + b"-tampered" if n == target_name else d)
+                    for k, v, n, d in esp_items
+                ]
+                st, ch_t = _http_post(f"{base}/challenge")
+                self.assertEqual(st, 200)
+                st, resp = _http_post(
+                    f"{base}/sep-csr-attest",
+                    self._make_submission(ch_t["challenge"], tampered, flags=0x06, rko=0x2000000000000000),
+                )
+                self.assertEqual(st, 403, f"{target_name} tamper should REJECT: {resp}")
+
+            st, ch_x = _http_post(f"{base}/challenge")
+            self.assertEqual(st, 200)
+            extra = esp_items + [(5, 5, "kernel", b"unexpected-classic-kernel")]
+            st, resp = _http_post(
+                f"{base}/sep-csr-attest",
+                self._make_submission(ch_x["challenge"], extra, flags=0x06, rko=0x2000000000000000),
+            )
+            self.assertEqual(st, 403, f"extra component should REJECT: {resp}")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()
