@@ -154,11 +154,19 @@ class SepCsrCorimTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ref.signing_input(range_verdict, self.pub_pem)
 
-        # Missing component rejected
-        missing_comp = copy.deepcopy(manifest)
-        del missing_comp["values"]["cmdline"]
+        # Missing core component rejected
+        for core in ("stage1-info", "secboot-policy"):
+            missing_comp = copy.deepcopy(manifest)
+            del missing_comp["values"][core]
+            del missing_comp["verdicts"][core]
+            with self.assertRaises(ValueError, msg=f"accepted without {core}"):
+                ref.signing_input(missing_comp, self.pub_pem)
+
+        # Values and verdicts must still name the same components
+        uneven = copy.deepcopy(manifest)
+        del uneven["values"]["cmdline"]
         with self.assertRaises(ValueError):
-            ref.signing_input(missing_comp, self.pub_pem)
+            ref.signing_input(uneven, self.pub_pem)
 
         # Expired manifest rejected
         expired = copy.deepcopy(manifest)
@@ -237,6 +245,23 @@ class SepCsrCorimTests(unittest.TestCase):
             got_c, got_v = ref.check_sep_csr(m, self.pub_pem, c)
             self.assertEqual(set(got_c), extra_keys)
             self.assertEqual(set(got_v), extra_keys)
+
+        # Real b22 U-Boot boot (J615 live capture 2026-12-17): no cmdline event, because
+        # /chosen/bootargs is not set at Stage 2 time.
+        b22_keys = {"dtb", "kernel", "prev-stage-0", "stage1-info", "secboot-policy"}
+        self.assertTrue(ref.is_sep_csr_component_set(b22_keys))
+        m = {
+            "release": "aurora-2026.12.17-b22-uboot",
+            "expires": int(time.time()) + 3600,
+            "values": {k: _sha384_hex(k.encode()) for k in b22_keys},
+            "verdicts": {k: (5 if k == "prev-stage-0" else 6) for k in b22_keys},
+        }
+        got_c, _ = ref.check_sep_csr(m, self.pub_pem, self._sign_manifest(m))
+        self.assertEqual(set(got_c), b22_keys)
+
+        # Without a core field the set is still refused.
+        for core in ("stage1-info", "secboot-policy"):
+            self.assertFalse(ref.is_sep_csr_component_set(b22_keys - {core}))
 
         # Negative controls: mixed boot targets, half-pairs, unknown/rogue labels must fail closed.
         for bad_keys in (

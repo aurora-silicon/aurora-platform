@@ -18,11 +18,16 @@ SEP_CSR_PROFILE = "https://aurorasilicon.org/attestation/sep-csr/1"
 COMBINED_PROFILES = (COMBINED_PROFILE, UKI_PROFILE)
 FIELDS = {"stage2", "uboot", "uki-authenticode", "db-der"}
 SEP_CSR_FIELDS = {"stage1-info", "secboot-policy", "dtb", "kernel", "cmdline"}
-SEP_CSR_CORE_FIELDS = {"stage1-info", "secboot-policy", "cmdline"}
+# cmdline is optional: Stage 2 records it only when /chosen/bootargs exists at Stage 2
+# time. On U-Boot/GRUB boots the command line is set later, so the real log has no
+# cmdline event; the kernel, initramfs and command line then come from the UEFI/UKI
+# (TPM_GUEST) event log. The signed CoRIM still pins the exact component set, so a
+# release that lists cmdline requires it, and one that omits it rejects an added one.
+SEP_CSR_CORE_FIELDS = {"stage1-info", "secboot-policy"}
 SEP_CSR_ESP_FIELDS = {"stage1-info", "secboot-policy", "esp-dtb", "esp-kernel", "cmdline"}
 _SEP_CSR_STD_ONLY = {"dtb", "kernel", "initramfs"}
 _SEP_CSR_ESP_ONLY = {"esp-dtb", "esp-kernel", "esp-initramfs"}
-_SEP_CSR_COMMON_OPT = {"u-boot", "uki", "payloads"}
+_SEP_CSR_COMMON_OPT = {"u-boot", "uki", "payloads", "cmdline"}
 _PREV_STAGE_RE = re.compile(r"^prev-stage-[0-9]+$")
 SEP_CSR_SLOT_UUID = "ebf955d9c5655d26a59babedaafdcc7f"
 SHA256_ALG_ID = 1

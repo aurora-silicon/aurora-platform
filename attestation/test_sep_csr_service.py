@@ -170,6 +170,68 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
                 self.assertEqual(st, 403, f"{label} expected 403, got {st}: {resp}")
                 self.assertEqual(resp["decision"], "REJECT")
 
+    def test_uboot_boot_without_cmdline_event(self):
+        # Shape of a real b22 U-Boot boot: Stage 2 sets no /chosen/bootargs, so its log has
+        # no cmdline event. A release CoRIM that omits cmdline must accept that log, and the
+        # exact-set check must still refuse a log that adds a cmdline event or drops one.
+        items = [
+            (1, 0, "stage1-info", self.official_bundle["coih"]),
+            (2, 0, "secboot-policy", b"stage=stage2;policy=enforce;state=enforcing;flavour=secure"),
+            (4, 0, "dtb", b"apple-silicon-dtb-v1"),
+            (5, 0, "kernel", b"u-boot-payload"),
+            (6, 0, "prev-stage-0", b"stage1-handoff"),
+        ]
+        pub_pem = self.pub_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        manifest = {
+            "release": "aurora-2026.12.17-uboot",
+            "expires": int(time.time()) + 3600,
+            "values": {name: hashlib.sha384(data).hexdigest() for _, _, name, data in items},
+            "verdicts": {name: verdict for _, verdict, name, _ in items},
+        }
+        corim = ref.assemble(manifest, pub_pem, _sign_es256(self.pub_key, ref.signing_input(manifest, pub_pem)))
+        rel = self.root / "release-uboot"
+        rel.mkdir()
+        (rel / "manifest.json").write_text(json.dumps(manifest))
+        (rel / "publisher.pem").write_bytes(pub_pem)
+        (rel / "release.cbor").write_bytes(corim)
+        (rel / "stage1.macho").write_bytes(self.official_stage1)
+        (rel / "stage1_pins.json").write_text(json.dumps({"expected_ecid": self.ecid}))
+        svc = SepCsrVerifierService(
+            rel,
+            trust_anchors=self.trust_anchors,
+            require_sealed_hashes_bound=True,
+            allow_expired_oic_leaf=True,
+            now=self.now,
+        )
+        httpd = make_server("127.0.0.1", 0, svc.app)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{httpd.server_port}"
+        try:
+            st, ch = _http_post(f"{base}/challenge")
+            self.assertEqual(st, 200)
+            st, resp = _http_post(f"{base}/sep-csr-attest", self._make_submission(ch["challenge"], items))
+            self.assertEqual(st, 200, resp)
+            self.assertEqual(resp["decision"], "ACCEPT")
+            self.assertNotIn("cmdline", resp["checked_components"])
+
+            for label, bad in (
+                ("added_cmdline", items + [(7, 6, "cmdline", b"nokaslr")]),
+                ("dropped_dtb", [i for i in items if i[2] != "dtb"]),
+                ("uboot_tamper", [(k, vd, n, b"evil" if n == "kernel" else d) for k, vd, n, d in items]),
+            ):
+                with self.subTest(case=label):
+                    st, ch2 = _http_post(f"{base}/challenge")
+                    st, resp = _http_post(f"{base}/sep-csr-attest", self._make_submission(ch2["challenge"], bad))
+                    self.assertEqual(st, 403, f"{label}: {resp}")
+                    self.assertEqual(resp["decision"], "REJECT")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=2)
+
     def test_two_switch_measured_vs_enforcing_and_protocol_controls(self):
         # Build a genuine default-on measured-boot (ENFORCE=off, verdict=6) machine evidence set.
         measured_items = [
