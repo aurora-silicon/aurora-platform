@@ -224,3 +224,37 @@ to true. Without a CSR policy or log the verifier checks Stage 1 alone.
 Use `--require-sealed-hashes-bound` only for keys provisioned with
 keyOptions bit 8 (sealed hashes bound). This setting concerns the
 attested key. It makes no claim about a separate disk key.
+
+### SEP CSR HTTP reference verifier (`sep_csr_service.py`)
+
+`sep_csr_service.py` provides an opt-in WSGI reference verifier pairing a
+signed `https://aurorasilicon.org/attestation/sep-csr/1` SHA-384 CoRIM
+(`reference.py`) with `sep_stage1.verifier.verify_stage1_attestation()`:
+
+* `GET /health` returns `200` with release metadata while the signed CoRIM is
+  valid, or `503` once expired.
+* `POST /challenge` issues a single-use 32-byte nonce (`<64-hex>`).
+* `POST /sep-csr-attest` consumes the nonce before appraisal (so replays fail
+  closed even after malformed submissions) and accepts either the flat wire
+  schema or a direct `aurora-attest-collect --sep-csr --include-blobs`
+  `sep_csr` envelope.
+
+A release directory holds `manifest.json`, `publisher.pem`, `release.cbor`,
+optional `stage1.macho`, and optional `stage1_pins.json` (`expected_coih`,
+`expected_ecid`, `expected_chip`, `expected_bord`,
+`expected_event_log_digest`, and `extra_components` such as `prev-stage-0` or
+`initramfs`). Unpinned or duplicate `AURMBL01` components fail closed with HTTP
+403.
+
+```sh
+python3 attestation/sep_csr_service.py /path/to/release_dir \
+  --trust-anchors /path/to/apple-basic-attestation-anchors.pem \
+  --host 127.0.0.1 --port 8089 --require-sealed-hashes-bound
+```
+
+`sep_csr_vector.json` provides a shared `sep-csr/1` test vector covering the
+five core components and all eight `enum secboot_verdict` codes (`0..7`).
+Install `sep_csr_service.py` via the opt-in `install-attestation-stage1`
+target; the default install is unchanged. This verifier checks cryptographic
+attestation evidence only and does not establish DMA isolation, release-key
+custody, or upstream game runtime support.

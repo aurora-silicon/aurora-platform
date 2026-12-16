@@ -1,0 +1,35 @@
+{
+  "description": "Shared native-EL2 SEP CSR (sep-csr/1) cross-repo wire & verdict test vector (aura#883 + aurora-platform#99 + aurora-platform#100).",
+  "profile": "https://aurorasilicon.org/attestation/sep-csr/1",
+  "slot_uuid": "ebf955d9c5655d26a59babedaafdcc7f",
+  "secboot_verdicts": {
+    "SECBOOT_VERIFIED": 0,
+    "SECBOOT_BAD_FORMAT": 1,
+    "SECBOOT_UNKNOWN_KEY": 2,
+    "SECBOOT_BAD_SIGNATURE": 3,
+    "SECBOOT_ROLLBACK": 4,
+    "SECBOOT_UNSIGNED": 5,
+    "SECBOOT_MEASURED": 6,
+    "SECBOOT_TEST_KEY": 7
+  },
+  "tiers": {
+    "enforcing": {
+      "entries": [
+        {"kind": 1, "verdict": 0, "name": "stage1-info", "payload_ascii": "aurora-stage1-coih-vector-v1"},
+        {"kind": 2, "verdict": 0, "name": "secboot-policy", "payload_ascii": "stage=stage2;policy=enforce;state=enforcing;flavour=secure"},
+        {"kind": 4, "verdict": 0, "name": "dtb", "payload_ascii": "apple-silicon-dtb-vector-v1"},
+        {"kind": 5, "verdict": 0, "name": "kernel", "payload_ascii": "vmlinuz-7.3.0-aurora-vector-v1"},
+        {"kind": 7, "verdict": 6, "name": "cmdline", "payload_ascii": "lockdown=integrity module.sig_enforce=1"}
+      ]
+    },
+    "measured_default": {
+      "entries": [
+        {"kind": 1, "verdict": 6, "name": "stage1-info", "payload_ascii": "aurora-stage1-coih-vector-v1"},
+        {"kind": 2, "verdict": 6, "name": "secboot-policy", "payload_ascii": "stage=stage2;policy=audit;state=measured;flavour=standard"},
+        {"kind": 4, "verdict": 6, "name": "dtb", "payload_ascii": "apple-silicon-dtb-vector-v1"},
+        {"kind": 5, "verdict": 6, "name": "kernel", "payload_ascii": "vmlinuz-7.3.0-aurora-vector-v1"},
+        {"kind": 7, "verdict": 6, "name": "cmdline", "payload_ascii": "lockdown=integrity module.sig_enforce=1"}
+      ]
+    }
+  }
+}

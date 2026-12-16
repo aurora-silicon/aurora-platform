@@ -179,9 +179,10 @@ install-attestation-verifier:
 	install -Dm644 attestation/keylime_aurora_policy.py $(DESTDIR)$(LIBDIR)/aurora-attestation/keylime_aurora_policy.py
 	install -Dm644 attestation/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-attestation/README.md
 
-# Explicit opt-in for the diagnostic service. No change to the default install.
+# Explicit opt-in for the diagnostic and SEP CSR services. No change to the default install.
 .PHONY: install-attestation-stage1
 install-attestation-stage1: install-attestation-verifier
 	install -Dm644 attestation/stage1_service.py $(DESTDIR)$(LIBDIR)/aurora-attestation/stage1_service.py
+	install -Dm644 attestation/sep_csr_service.py $(DESTDIR)$(LIBDIR)/aurora-attestation/sep_csr_service.py
 	install -d $(DESTDIR)$(LIBDIR)/aurora-attestation/sep_stage1
 	install -m644 attestation/sep_stage1/__init__.py attestation/sep_stage1/manifest.py attestation/sep_stage1/verifier.py $(DESTDIR)$(LIBDIR)/aurora-attestation/sep_stage1/

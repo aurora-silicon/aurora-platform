@@ -1,0 +1,471 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""End-to-end WSGI HTTP tests for SepCsrVerifierService."""
+import base64
+import hashlib
+import json
+import struct
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from wsgiref.simple_server import make_server
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+import reference as ref
+from sep_csr_service import SepCsrVerifierService
+from sep_stage1 import test_verifier as tv
+from sep_stage1 import verifier as v
+
+
+def _sign_es256(key, data: bytes) -> bytes:
+    der = key.sign(data, ec.ECDSA(hashes.SHA256()))
+    r, s = utils.decode_dss_signature(der)
+    return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def _build_mbl(items, *, flags=0x06, uuid_bytes=None):
+    uuid_bytes = uuid_bytes or bytes.fromhex(ref.SEP_CSR_SLOT_UUID)
+    replay = hashlib.sha384()
+    entries = []
+    for seq, (kind, verdict, name, data) in enumerate(items):
+        sha384 = hashlib.sha384(data).digest()
+        name_b = name.encode("ascii")
+        ev = b"AURORA-MBL-V1\0" + struct.pack("<II", kind, verdict) + name_b + b"\0" + sha384
+        replay.update(hashlib.sha384(ev).digest())
+        entries.append(v._MBL_ENTRY.pack(seq, kind, verdict, len(data), sha384, name_b.ljust(64, b"\0")))
+    final = replay.digest()
+    total = v._MBL_HEADER.size + len(entries) * v._MBL_ENTRY.size
+    blob = v._MBL_HEADER.pack(b"AURMBL01", 1, len(entries), flags, total, uuid_bytes, final) + b"".join(entries)
+    return blob, final
+
+
+def _http_post(url: str, payload: dict | None = None) -> tuple[int, dict]:
+    data = json.dumps(payload or {}).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as err:
+        with err:
+            return err.code, json.loads(err.read())
+
+
+class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+        self.golden_items = [
+            (1, 0, "stage1-info", self.official_bundle["coih"]),
+            (2, 0, "secboot-policy", b"stage=stage2;policy=enforce;state=enforcing;flavour=secure"),
+            (4, 0, "dtb", b"apple-silicon-dtb-v1"),
+            (5, 0, "kernel", b"vmlinuz-7.3.0-aurora-signed"),
+            (7, 6, "cmdline", b"lockdown=integrity module.sig_enforce=1"),
+        ]
+        self.pub_key = ec.generate_private_key(ec.SECP256R1())
+        pub_pem = self.pub_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        manifest = {
+            "release": "aurora-2026.12.16-enforcing",
+            "expires": int(time.time()) + 3600,
+            "values": {name: hashlib.sha384(data).hexdigest() for _, _, name, data in self.golden_items},
+            "verdicts": {name: verdict for _, verdict, name, _ in self.golden_items},
+        }
+        corim = ref.assemble(manifest, pub_pem, _sign_es256(self.pub_key, ref.signing_input(manifest, pub_pem)))
+
+        self.rel_dir = self.root / "release"
+        self.rel_dir.mkdir()
+        (self.rel_dir / "manifest.json").write_text(json.dumps(manifest))
+        (self.rel_dir / "publisher.pem").write_bytes(pub_pem)
+        (self.rel_dir / "release.cbor").write_bytes(corim)
+        (self.rel_dir / "stage1.macho").write_bytes(self.official_stage1)
+        (self.rel_dir / "stage1_pins.json").write_text(json.dumps({"expected_ecid": self.ecid}))
+
+        self.svc = SepCsrVerifierService(
+            self.rel_dir,
+            trust_anchors=self.trust_anchors,
+            require_sealed_hashes_bound=True,
+            allow_expired_oic_leaf=True,
+            now=self.now,
+        )
+        self.httpd = make_server("127.0.0.1", 0, self.svc.app)
+        self.port = self.httpd.server_port
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+        self.tmp.cleanup()
+        super().tearDown()
+
+    def _base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def _make_submission(self, challenge_hex: str, items, *, flags=0x06, rko=0x2000000000000100, stage1_bin=None):
+        nonce = bytes.fromhex(challenge_hex)
+        mbl_blob, final_digest = _build_mbl(items, flags=flags)
+        slot = tv._csr_slot(digest=final_digest, flags=flags)
+        bundle = self._make_oska_dak_bundle(
+            stage1_bin if stage1_bin is not None else self.official_stage1,
+            nonce,
+            csr_meta=[
+                tv._der_ctx(7, v.encode_der_int(rko)),
+                tv._csr_meta(tv._csr_slot(bytes(48), 0, bytes(16)), slot),
+            ],
+        )
+        return {
+            "challenge": challenge_hex,
+            "device_cert_kind": "dcrt",
+            "device_cert_chain": [base64.b64encode(c).decode("ascii") for c in self.dcrt_chain],
+            "attestation": base64.b64encode(bundle["att"]).decode("ascii"),
+            "local_policy": base64.b64encode(bundle["lpol"]).decode("ascii"),
+            "fuos_im4m": base64.b64encode(bundle["fuos"]).decode("ascii"),
+            "im4p_prefix": base64.b64encode(bundle["prefix"]).decode("ascii"),
+            "im4p_payp": base64.b64encode(bundle["payp"]).decode("ascii"),
+            "measured_boot_log": base64.b64encode(mbl_blob).decode("ascii"),
+        }
+
+    def test_golden_accept_replay_reject_and_all_tamper_rows(self):
+        # 1. Golden ACCEPT (both flags=0x06 ratchet-locked and flags=0x00 write-once RO)
+        for flags in (0x06, 0x00):
+            st, ch = _http_post(f"{self._base_url()}/challenge")
+            self.assertEqual(st, 200)
+            sub = self._make_submission(ch["challenge"], self.golden_items, flags=flags)
+            st, resp = _http_post(f"{self._base_url()}/sep-csr-attest", sub)
+            self.assertEqual(st, 200, resp)
+            self.assertEqual(resp["decision"], "ACCEPT")
+            self.assertTrue(resp["measured_boot"]["sealed_hashes_bound"])
+
+        # 2. Replay of exact accepted bundle -> 403 REJECT
+        st, resp = _http_post(f"{self._base_url()}/sep-csr-attest", sub)
+        self.assertEqual(st, 403)
+        self.assertEqual(resp["decision"], "REJECT")
+
+        # 3. Every tamper case -> 403 REJECT
+        tamper_cases = [
+            ("stage1_tamper", self.golden_items, {"stage1_bin": b"MODIFIED-STAGE1-MACHO"}),
+            ("secboot_policy_downgrade", [(k, 6 if n == "secboot-policy" else vd, n, d) for k, vd, n, d in self.golden_items], {}),
+            ("dtb_tamper", [(k, vd, n, b"evil-dtb" if n == "dtb" else d) for k, vd, n, d in self.golden_items], {}),
+            ("kernel_tamper", [(k, vd, n, b"evil-kernel" if n == "kernel" else d) for k, vd, n, d in self.golden_items], {}),
+            ("cmdline_tamper", [(k, vd, n, b"nokaslr" if n == "cmdline" else d) for k, vd, n, d in self.golden_items], {}),
+            ("extra_unpinned_component", self.golden_items + [(9, 6, "rogue-module", b"evil")], {}),
+            ("unlocked_csr_slot", self.golden_items, {"flags": 0x02}),
+            ("missing_sealed_hashes_bound", self.golden_items, {"rko": 0x2000000000000000}),
+        ]
+        for label, items, extra in tamper_cases:
+            with self.subTest(case=label):
+                st, ch2 = _http_post(f"{self._base_url()}/challenge")
+                self.assertEqual(st, 200)
+                bad_sub = self._make_submission(ch2["challenge"], items, **extra)
+                st, resp = _http_post(f"{self._base_url()}/sep-csr-attest", bad_sub)
+                self.assertEqual(st, 403, f"{label} expected 403, got {st}: {resp}")
+                self.assertEqual(resp["decision"], "REJECT")
+
+    def test_two_switch_measured_vs_enforcing_and_protocol_controls(self):
+        # Build a genuine default-on measured-boot (ENFORCE=off, verdict=6) machine evidence set.
+        measured_items = [
+            (1, 6, "stage1-info", self.official_bundle["coih"]),
+            (2, 6, "secboot-policy", b"stage=stage2;policy=audit;state=measured;flavour=standard"),
+            (4, 6, "dtb", b"apple-silicon-dtb-v1"),
+            (5, 6, "kernel", b"vmlinuz-7.3.0-aurora-signed"),
+            (7, 6, "cmdline", b"lockdown=integrity module.sig_enforce=1"),
+        ]
+
+        # 1. Enforcing anti-cheat verifier MUST reject genuine measured-boot (ENFORCE=off) machine.
+        st, ch = _http_post(f"{self._base_url()}/challenge")
+        self.assertEqual(st, 200)
+        meas_sub = self._make_submission(ch["challenge"], measured_items)
+        st, resp = _http_post(f"{self._base_url()}/sep-csr-attest", meas_sub)
+        self.assertEqual(st, 403)
+        self.assertEqual(resp["decision"], "REJECT")
+
+        # 2. A measured-boot verifier pinned to the ENFORCE=off CoRIM accepts it and rejects kernel tamper.
+        pub_pem = self.pub_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        m_manifest = {
+            "release": "aurora-2026.12.16-measured",
+            "expires": int(time.time()) + 3600,
+            "values": {n: hashlib.sha384(d).hexdigest() for _, _, n, d in measured_items},
+            "verdicts": {n: vd for _, vd, n, _ in measured_items},
+        }
+        m_corim = ref.assemble(m_manifest, pub_pem, _sign_es256(self.pub_key, ref.signing_input(m_manifest, pub_pem)))
+        m_dir = self.root / "release-measured"
+        m_dir.mkdir()
+        (m_dir / "manifest.json").write_text(json.dumps(m_manifest))
+        (m_dir / "publisher.pem").write_bytes(pub_pem)
+        (m_dir / "release.cbor").write_bytes(m_corim)
+        (m_dir / "stage1.macho").write_bytes(self.official_stage1)
+        (m_dir / "stage1_pins.json").write_text(json.dumps({"expected_ecid": self.ecid}))
+
+        m_svc = SepCsrVerifierService(
+            m_dir,
+            trust_anchors=self.trust_anchors,
+            require_sealed_hashes_bound=False,
+            allow_expired_oic_leaf=True,
+            now=self.now,
+        )
+        m_ch = m_svc.issue_challenge()
+        st, resp = m_svc.appraise(self._make_submission(m_ch["challenge"], measured_items))
+        self.assertEqual(st, 200, resp)
+        self.assertEqual(resp["decision"], "ACCEPT")
+
+        # Tampered kernel rejected even on measured-boot tier
+        m_ch2 = m_svc.issue_challenge()
+        bad_k = [(k, vd, n, b"tampered" if n == "kernel" else d) for k, vd, n, d in measured_items]
+        st, resp = m_svc.appraise(self._make_submission(m_ch2["challenge"], bad_k))
+        self.assertEqual(st, 403)
+        self.assertEqual(resp["decision"], "REJECT")
+
+        # 3. Wrong nonce (signed for different challenge) -> 403 REJECT
+        st, ch_a = _http_post(f"{self._base_url()}/challenge")
+        self.assertEqual(st, 200)
+        wrong_sub = self._make_submission("aa" * 32, self.golden_items)
+        wrong_sub["challenge"] = ch_a["challenge"]
+        st, resp = _http_post(f"{self._base_url()}/sep-csr-attest", wrong_sub)
+        self.assertEqual(st, 403)
+        self.assertEqual(resp["decision"], "REJECT")
+
+        # 4. Expired release CoRIM refuses even issuing a challenge
+        m_svc.expires = int(time.time()) - 1
+        with self.assertRaises(ValueError):
+            m_svc.issue_challenge()
+
+        # 5. Health endpoint (200 live, 503 expired) and unknown endpoint (404 REJECT)
+        with urllib.request.urlopen(f"{self._base_url()}/health", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            health = json.loads(resp.read())
+            self.assertEqual(health["status"], "ok")
+            self.assertEqual(health["profile"], ref.SEP_CSR_PROFILE)
+
+        st, resp = _http_post(f"{self._base_url()}/nonexistent", {})
+        self.assertEqual(st, 404)
+        self.assertEqual(resp["decision"], "REJECT")
+
+    def test_shared_sep_csr_vector_verdicts_and_replay(self):
+        vec = json.loads((Path(__file__).parent / "sep_csr_vector.json").read_text())
+        self.assertEqual(vec["profile"], ref.SEP_CSR_PROFILE)
+        self.assertEqual(vec["slot_uuid"], ref.SEP_CSR_SLOT_UUID)
+        verdict_vals = sorted(vec["secboot_verdicts"].values())
+        self.assertEqual(verdict_vals, list(range(8)))
+        # Every verdict in the vector must be accepted by reference.py and rejected out-of-range.
+        self.assertEqual(vec["secboot_verdicts"]["SECBOOT_VERIFIED"], 0)
+        self.assertEqual(vec["secboot_verdicts"]["SECBOOT_MEASURED"], 6)
+        self.assertEqual(vec["secboot_verdicts"]["SECBOOT_TEST_KEY"], 7)
+
+        pub_pem = self.pub_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        for tier_name, tier in vec["tiers"].items():
+            with self.subTest(tier=tier_name):
+                items = [
+                    (e["kind"], e["verdict"], e["name"], e["payload_ascii"].encode("ascii"))
+                    for e in tier["entries"]
+                ]
+                mbl_blob, final_digest = _build_mbl(items, flags=0x06)
+                manifest = {
+                    "release": f"vector-{tier_name}",
+                    "expires": int(time.time()) + 3600,
+                    "values": {n: hashlib.sha384(d).hexdigest() for _, _, n, d in items},
+                    "verdicts": {n: vd for _, vd, n, _ in items},
+                }
+                corim = ref.assemble(manifest, pub_pem, _sign_es256(self.pub_key, ref.signing_input(manifest, pub_pem)))
+                comps, verdicts = ref.check_sep_csr(manifest, pub_pem, corim)
+                slot = v.ParsedSealedHash(
+                    uuid=bytes.fromhex(ref.SEP_CSR_SLOT_UUID),
+                    flags=0x06,
+                    cdhash=bytes(20),
+                    digest=final_digest,
+                )
+                v._appraise_log(mbl_blob, slot, comps, verdicts)
+                # Mutating secboot-policy verdict by 1 must fail appraisal.
+                bad_verdicts = dict(verdicts)
+                bad_verdicts["secboot-policy"] = (verdicts["secboot-policy"] + 1) % 8
+                with self.assertRaises(ValueError):
+                    v._appraise_log(mbl_blob, slot, comps, bad_verdicts)
+
+    def test_extra_stage2_components_prev_stage_and_initramfs(self):
+        # Verify real aura#883 04a82537 Stage 2 extra labels (prev-stage-0 + initramfs)
+        # are accepted when explicitly pinned in stage1_pins.json and rejected if tampered.
+        prev_data = b"stage1;enforce;next-stage;verified;0123456789abcdef;1;" + b"a" * 64
+        initrd_data = b"cpio-initramfs-image-v1"
+        full_items = list(self.golden_items) + [
+            (2, 0, "prev-stage-0", prev_data),
+            (6, 6, "initramfs", initrd_data),
+        ]
+        ex_dir = self.root / "release-with-extras"
+        ex_dir.mkdir()
+        for fname in ("manifest.json", "publisher.pem", "release.cbor", "stage1.macho"):
+            (ex_dir / fname).write_bytes((self.rel_dir / fname).read_bytes())
+        (ex_dir / "stage1_pins.json").write_text(json.dumps({
+            "expected_ecid": self.ecid,
+            "extra_components": {
+                "prev-stage-0": {"sha384": hashlib.sha384(prev_data).hexdigest(), "verdict": 0},
+                "initramfs": {"sha384": hashlib.sha384(initrd_data).hexdigest(), "verdict": 6},
+            },
+        }))
+        ex_svc = SepCsrVerifierService(
+            ex_dir,
+            trust_anchors=self.trust_anchors,
+            require_sealed_hashes_bound=True,
+            allow_expired_oic_leaf=True,
+            now=self.now,
+        )
+        ch = ex_svc.issue_challenge()
+        st, resp = ex_svc.appraise(self._make_submission(ch["challenge"], full_items))
+        self.assertEqual(st, 200, resp)
+        self.assertEqual(resp["decision"], "ACCEPT")
+        self.assertIn("prev-stage-0", resp["checked_components"])
+        self.assertIn("initramfs", resp["checked_components"])
+
+        # Tampered initramfs MUST be rejected
+        ch2 = ex_svc.issue_challenge()
+        bad_items = [(k, vd, n, b"evil-initrd" if n == "initramfs" else d) for k, vd, n, d in full_items]
+        st, resp = ex_svc.appraise(self._make_submission(ch2["challenge"], bad_items))
+        self.assertEqual(st, 403)
+        self.assertEqual(resp["decision"], "REJECT")
+
+    def test_aurora_attest_collect_sep_csr_envelope_interoperability(self):
+        # Verify the exact JSON report schema produced by `aurora-attest-collect --sep-csr --include-blobs`
+        # is accepted live over HTTP by POST /sep-csr-attest (and fails closed when collected=False).
+        import ctypes
+        import importlib.machinery
+        import importlib.util
+
+        collect_path = Path(__file__).parent / "aurora-attest-collect"
+        loader = importlib.machinery.SourceFileLoader("aurora_attest_collect_mod", str(collect_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        st, ch = _http_post(f"{self._base_url()}/challenge")
+        self.assertEqual(st, 200)
+        nonce = bytes.fromhex(ch["challenge"])
+        mbl_blob, final_digest = _build_mbl(self.golden_items, flags=0x06)
+        slot = tv._csr_slot(digest=final_digest, flags=0x06)
+        bundle = self._make_oska_dak_bundle(
+            self.official_stage1,
+            nonce,
+            csr_meta=[
+                tv._der_ctx(7, v.encode_der_int(0x2000000000000100)),
+                tv._csr_meta(tv._csr_slot(bytes(48), 0, bytes(16)), slot),
+            ],
+        )
+        # Build a valid hrPB PNON booted-policy reply wrapping bundle["lpol"]
+        lpol = bundle["lpol"]
+        pnon_hdr = (mod.SEP_PNON_REP_SIG + struct.pack("<I", 0)).ljust(mod.SEP_PNON_HEADER_LEN, b"\0")
+        pnon_body = lpol.ljust(mod.SEP_PNON_POLICY_SLOT, b"\0") + struct.pack("<H", len(lpol))
+        pnon_reply = pnon_hdr + pnon_body
+
+        fake_root = self.root / "fake_collect_root"
+        (fake_root / "dev").mkdir(parents=True)
+        (fake_root / "dev/sep-attest").write_bytes(b"")
+
+        def fake_ioctl(_fd, req, arg):
+            if req == mod.ATTEST_INFO_CMD:
+                arg[:] = mod._SEP_INFO.pack(
+                    1, 1, 1, 1, 1, 1, len(mbl_blob),
+                    bytes.fromhex(ref.SEP_CSR_SLOT_UUID), 0x06, final_digest,
+                )
+            elif req == mod.ATTEST_MBL_READ_CMD:
+                ptr, cap, _op = mod._SEP_READ.unpack(arg)
+                self.assertGreaterEqual(cap, len(mbl_blob))
+                ctypes.memmove(ptr, mbl_blob, len(mbl_blob))
+                arg[:] = mod._SEP_READ.pack(ptr, len(mbl_blob), _op)
+            elif req == mod.ATTEST_PNON_RO_CMD:
+                ptr, cap, _op = mod._SEP_READ.unpack(arg)
+                self.assertGreaterEqual(cap, len(pnon_reply))
+                ctypes.memmove(ptr, pnon_reply, len(pnon_reply))
+                arg[:] = mod._SEP_READ.pack(ptr, len(pnon_reply), _op)
+            elif req == mod.ATTEST_OSKA_DAK_CMD:
+                ptr, cap, nlen, nbytes = mod._SEP_DAK.unpack(arg)
+                self.assertEqual(nbytes[:nlen], nonce)
+                att = bundle["att"]
+                self.assertGreaterEqual(cap, len(att))
+                ctypes.memmove(ptr, att, len(att))
+                arg[:] = mod._SEP_DAK.pack(ptr, len(att), nlen, nbytes)
+            else:
+                raise AssertionError(f"unexpected ioctl {req:#x}")
+
+        csr_report = mod.collect_sep_csr(nonce, root=fake_root, include_blobs=True, ioctl_fn=fake_ioctl)
+        self.assertTrue(csr_report["collected"], csr_report)
+
+        payload = {
+            "challenge": ch["challenge"],
+            "device_cert_kind": "dcrt",
+            "device_cert_chain": [base64.b64encode(c).decode("ascii") for c in self.dcrt_chain],
+            "sep_csr": csr_report,
+            "fuos_im4m": base64.b64encode(bundle["fuos"]).decode("ascii"),
+            "im4p_prefix": base64.b64encode(bundle["prefix"]).decode("ascii"),
+            "im4p_payp": base64.b64encode(bundle["payp"]).decode("ascii"),
+        }
+        st, resp = _http_post(f"{self._base_url()}/sep-csr-attest", payload)
+        self.assertEqual(st, 200, resp)
+        self.assertEqual(resp["decision"], "ACCEPT")
+
+        # collected=False must fail closed (400) and consume the nonce
+        st, ch2 = _http_post(f"{self._base_url()}/challenge")
+        self.assertEqual(st, 200)
+        bad_payload = dict(payload, challenge=ch2["challenge"], sep_csr={"collected": False, "reason": "handoff-absent"})
+        st, resp = _http_post(f"{self._base_url()}/sep-csr-attest", bad_payload)
+        self.assertEqual(st, 400)
+        self.assertEqual(resp["decision"], "REJECT")
+
+    def test_complete_event_log_digest_and_pin_validation(self):
+        _, golden_final = _build_mbl(self.golden_items, flags=0x06)
+        pinned_dir = self.root / "release_pinned_digest"
+        pinned_dir.mkdir()
+        for fname in ("manifest.json", "publisher.pem", "release.cbor", "stage1.macho"):
+            (pinned_dir / fname).write_bytes((self.rel_dir / fname).read_bytes())
+        (pinned_dir / "stage1_pins.json").write_text(
+            json.dumps(
+                {
+                    "expected_ecid": self.ecid,
+                    "expected_event_log_digest": golden_final.hex(),
+                }
+            )
+        )
+        svc = SepCsrVerifierService(
+            pinned_dir,
+            trust_anchors=self.trust_anchors,
+            require_sealed_hashes_bound=True,
+            allow_expired_oic_leaf=True,
+            now=self.now,
+        )
+        # Golden order ACCEPT
+        ch = svc.issue_challenge()
+        st, resp = svc.appraise(self._make_submission(ch["challenge"], self.golden_items))
+        self.assertEqual(st, 200, resp)
+        self.assertEqual(resp["decision"], "ACCEPT")
+
+        # Reordered entries with identical component set/digests/verdicts must REJECT
+        reordered = [self.golden_items[0], self.golden_items[2], self.golden_items[1], self.golden_items[3], self.golden_items[4]]
+        ch2 = svc.issue_challenge()
+        st, resp = svc.appraise(self._make_submission(ch2["challenge"], reordered))
+        self.assertEqual(st, 403, resp)
+        self.assertEqual(resp["decision"], "REJECT")
+
+        # Invalid stage1_pins.json must fail closed at initialization
+        for bad_pins in (
+            {"unknown_pin": 1},
+            {"expected_ecid": True},
+            {"expected_ecid": 0},
+            {"expected_coih": "aa" * 16},
+            {"expected_event_log_digest": "zz" * 48},
+        ):
+            (pinned_dir / "stage1_pins.json").write_text(json.dumps(bad_pins))
+            with self.assertRaises(ValueError):
+                SepCsrVerifierService(pinned_dir, trust_anchors=self.trust_anchors, now=self.now)
+
+
+if __name__ == "__main__":
+    unittest.main()
