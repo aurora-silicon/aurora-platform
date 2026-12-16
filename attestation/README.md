@@ -246,9 +246,13 @@ optional `stage1.macho`, and optional `stage1_pins.json` (`expected_coih`,
 CoRIMs pin either the payload boot pair (`dtb`, `kernel`, optional
 `initramfs`), the direct-ESP Stage 2 boot pair (`esp-dtb`, `esp-kernel`,
 optional `esp-initramfs`), or a U-Boot chain (`u-boot`, optional `uki` /
-`dtb` / `esp-dtb`), together with core `stage1-info`, `secboot-policy`,
-`cmdline`, and optional `prev-stage-N` chain records. Unpinned or duplicate
-`AURMBL01` components fail closed with HTTP 403.
+`dtb` / `esp-dtb`), together with core `stage1-info` and `secboot-policy`,
+an optional `cmdline`, and optional `prev-stage-N` chain records. Stage 2
+logs `cmdline` only when `/chosen/bootargs` is set when it runs, so U-Boot
+and GRUB boots have none; their kernel, initramfs and command line come from
+the UEFI/UKI event log. Unpinned or duplicate `AURMBL01` components fail
+closed with HTTP 403, so a release that lists `cmdline` requires it and one
+that omits it refuses a log that adds it.
 
 ```sh
 python3 attestation/sep_csr_service.py /path/to/release_dir \
