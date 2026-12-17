@@ -40,6 +40,17 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def json_object(raw):
+    def unique(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), "duplicate JSON member")
+        return result
+
+    obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    require(isinstance(obj, dict), "expected JSON object")
+    return obj
+
+
 def sha(data):
     return hashlib.sha256(data).digest()
 
@@ -192,7 +203,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--signature", type=Path, help="64-byte HSM output")
     args = parser.parse_args()
-    manifest = json.loads(args.manifest.read_bytes())
+    manifest = json_object(args.manifest.read_bytes())
     signer = args.public_key.read_bytes()
     if args.signature:
         result = assemble(manifest, signer, args.signature.read_bytes())

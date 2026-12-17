@@ -88,7 +88,7 @@ class Stage1Service(Verifier):
 
         # These are private, per-enrolment inputs. Never load pins or a device identity
         # from the quote request. Neither certificate expiry exception is enabled.
-        enrolled = json.loads((root / "device.json").read_bytes())
+        enrolled = ref.json_object((root / "device.json").read_bytes())
         require(enrolled["osks_oracle_confirmed_safe"] is True, "unconfirmed device assurance")
         identity = {k: enrolled[k] for k in ("expected_ecid", "expected_chip", "expected_bord")}
         require(all(type(n) is int and n >= 0 for n in identity.values())
