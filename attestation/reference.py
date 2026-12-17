@@ -24,7 +24,6 @@ SEP_CSR_FIELDS = {"stage1-info", "secboot-policy", "dtb", "kernel", "cmdline"}
 # (TPM_GUEST) event log. The signed CoRIM still pins the exact component set, so a
 # release that lists cmdline requires it, and one that omits it rejects an added one.
 SEP_CSR_CORE_FIELDS = {"stage1-info", "secboot-policy"}
-SEP_CSR_ESP_FIELDS = {"stage1-info", "secboot-policy", "esp-dtb", "esp-kernel", "cmdline"}
 _SEP_CSR_STD_ONLY = {"dtb", "kernel", "initramfs"}
 _SEP_CSR_ESP_ONLY = {"esp-dtb", "esp-kernel", "esp-initramfs"}
 _SEP_CSR_COMMON_OPT = {"u-boot", "uki", "payloads", "cmdline"}
