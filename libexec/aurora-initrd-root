@@ -33,20 +33,98 @@ while IFS='=' read -r key value; do
   esac
 done < "$layout"
 [[ $format == 1 && -n $BOOT_UUID && -n $AURORA_ROOT_UUID ]] || exit 1
-property=${AURORA_ESP_PROPERTY:-/sys/firmware/devicetree/base/chosen/aurora,efi-system-partition}
-# LEGACY-ASAHI(2027-02-28): aura builds before the rename write only the asahi, name.
-if [[ -z ${AURORA_ESP_PROPERTY:-} && ! -r $property ]]; then
-  property=/sys/firmware/devicetree/base/chosen/asahi,efi-system-partition
-fi
-[[ -r $property ]] || { echo 'Apple EFI partition handoff is missing' >&2; exit 1; }
-ESP_PARTUUID=$(tr -d '\000' < "$property")
-[[ $ESP_PARTUUID =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || exit 1
-ESP_DEVICE=/dev/disk/by-partuuid/$ESP_PARTUUID
-udevadm wait --timeout=60 "$ESP_DEVICE"
-ESP_UUID=$(blkid -c /dev/null -s UUID -o value "$ESP_DEVICE")
-[[ $ESP_UUID =~ ^[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}$ ]] || exit 1
+ESP_PARTUUID=""
+ESP_DEVICE=""
+AURORA_HANDOFF_PROBLEM=""
 
 omarchy_mac_encrypt_say() { printf 'aurora-root: %s\n' "$*"; }
+
+# BEGIN Aurora EFI partition handoff
+# Stage 1 hands the PARTUUID of the EFI partition it started from to the
+# kernel in /chosen. It names the disk this Mac booted from, and the
+# conversion pins every partition it writes to that disk. Some boot paths do
+# not set it: an older Stage 1 configuration, a one-shot or trial kboot, a
+# proxy kboot. Those still reach an installed root (aurora_root_main).
+aurora_esp_handoff() {
+  local property=${AURORA_ESP_PROPERTY:-/sys/firmware/devicetree/base/chosen/aurora,efi-system-partition}
+  local partuuid device uuid
+  # LEGACY-ASAHI(2027-02-28): aura builds before the rename write only the asahi, name.
+  if [[ -z ${AURORA_ESP_PROPERTY:-} && ! -r $property ]]; then
+    property=/sys/firmware/devicetree/base/chosen/asahi,efi-system-partition
+  fi
+  if [[ ! -r $property ]]; then
+    AURORA_HANDOFF_PROBLEM='the boot loader did not hand over the EFI partition (/chosen/aurora,efi-system-partition is missing)'
+    return 1
+  fi
+  partuuid=$(tr -d '\000' < "$property") || partuuid=""
+  if [[ ! $partuuid =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]]; then
+    AURORA_HANDOFF_PROBLEM='the EFI partition handoff in /chosen is not a partition UUID'
+    return 1
+  fi
+  device=/dev/disk/by-partuuid/$partuuid
+  if ! udevadm wait --timeout=60 "$device"; then
+    AURORA_HANDOFF_PROBLEM="the handed-over EFI partition $partuuid did not appear"
+    return 1
+  fi
+  uuid=$(blkid -c /dev/null -s UUID -o value "$device") || uuid=""
+  if [[ ! $uuid =~ ^[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}$ ]]; then
+    AURORA_HANDOFF_PROBLEM="the handed-over partition $partuuid is not a FAT EFI partition"
+    return 1
+  fi
+  ESP_PARTUUID=$partuuid
+  ESP_DEVICE=$device
+  ESP_UUID=$uuid
+}
+# END Aurora EFI partition handoff
+
+# BEGIN Aurora shared image IDs
+# Every image build has its own EFI partition serial, Boot UUID and Root UUID,
+# and the installer writes them unchanged. The same build installed twice on a
+# disk, or installed again beside an attempt that was never removed, leaves two
+# partitions with one ID, and /dev/disk/by-uuid then names either of them. This
+# unit could read the other installation's Boot and encrypt the other
+# installation's root, and fstab could mount the other /boot and ESP. Refuse
+# before anything is written or any state is trusted, and name the partitions.
+# Copies on other disks are left to the checks that pin Boot and root to the
+# boot disk. A btrfs root that `btrfs device add` spread over two partitions
+# shares its UUID too; only a copy also shares the device UUID (UUID_SUB).
+aurora_refuse_shared_ids() {
+  local disk=$1 esp_uuid=${2:-} part type uuid fstype sub
+  local -a esp=() boot=() problems=()
+  local -A root_count=() root_parts=()
+  [[ -n $disk ]] || return 0
+  while read -r part type; do
+    [[ $type == part ]] || continue
+    uuid=$(blkid -c /dev/null -s UUID -o value "$part" 2>/dev/null) || continue
+    fstype=$(blkid -c /dev/null -s TYPE -o value "$part" 2>/dev/null) || fstype=""
+    if [[ -n $esp_uuid && $fstype == vfat && ${uuid^^} == "${esp_uuid^^}" ]]; then
+      esp+=("$part")
+    elif [[ $uuid == "$BOOT_UUID" ]]; then
+      boot+=("$part")
+    elif [[ $fstype == btrfs && $uuid == "$AURORA_ROOT_UUID" ]]; then
+      sub=$(blkid -c /dev/null -s UUID_SUB -o value "$part" 2>/dev/null) || sub=""
+      sub=${sub:-none}
+      root_count[$sub]=$(( ${root_count[$sub]:-0} + 1 ))
+      root_parts[$sub]+="${root_parts[$sub]:+ }$part"
+    fi
+  done < <(lsblk -lnpo NAME,TYPE "/dev/$disk")
+  if (( ${#esp[@]} > 1 )); then
+    problems+=("EFI partition ID $esp_uuid (${esp[*]})")
+  fi
+  if (( ${#boot[@]} > 1 )); then
+    problems+=("Boot ID $BOOT_UUID (${boot[*]})")
+  fi
+  for sub in "${!root_count[@]}"; do
+    if [[ ${root_count[$sub]} -gt 1 ]]; then
+      problems+=("Root ID $AURORA_ROOT_UUID (${root_parts[$sub]})")
+    fi
+  done
+  (( ${#problems[@]} > 0 )) || return 0
+  local joined
+  joined=$(printf '%s; ' "${problems[@]}")
+  omarchy_mac_encrypt_fail "Partitions on /dev/$disk share this installation's ${joined%; }. The same Aurora image was installed twice on this disk, or an earlier installation attempt was not removed, so Aurora cannot tell which partitions belong to this installation, and it changed nothing. Start macOS, remove the installation or the partitions you don't need, then restart."
+}
+# END Aurora shared image IDs
 
 # BEGIN Aurora LUKS2 header geometry
 # The converter formats with cryptsetup's default 16 KiB LUKS2 metadata area.
@@ -127,6 +205,10 @@ omarchy_mac_encrypt_surface_failure() {
   local marker=${OMARCHY_MAC_ENCRYPT_FAILED_FILE:-/run/omarchy-mac-encrypt.failed}
   printf '%s\n' "$*" >"$marker" 2>/dev/null || true
   OMARCHY_MAC_ENCRYPT_SURFACED=1
+  # A failure ends in the initrd's emergency target, which quits the splash.
+  # The kernel log at KERN_CRIT still reaches the text console under "quiet",
+  # and the serial and network consoles.
+  { printf '<2>aurora-root: %s\n' "$*" >"${AURORA_KMSG:-/dev/kmsg}"; } 2>/dev/null || true
   if omarchy_mac_encrypt_splash; then
     aurora_splash_message "Aurora could not encrypt this Mac: $*"
   elif [[ -w ${OMARCHY_MAC_ENCRYPT_CONSOLE:-/dev/console} ]]; then
@@ -326,6 +408,136 @@ omarchy_mac_encrypt_open_continue() {
   omarchy_mac_encrypt_fail 'The root passphrase did not unlock this installation'
 }
 
+# BEGIN Aurora boot without the EFI partition handoff
+# Without the handoff this unit writes nothing to the disk. Only a conversion
+# needs the handoff: a fresh image about to be encrypted, or a conversion that
+# has not finished. Those stop here and say why on every console. Every other
+# root boots as it is: a plaintext root that is not fresh, or whose encryption
+# was declined, is left alone, and a converted root is unlocked as on any boot
+# (the opened root must still carry this image's filesystem UUID). This
+# service's failure fails sysroot.mount, so returning 0 is what lets them boot.
+aurora_mount_boot_without_handoff() {
+  local boot_device=/dev/disk/by-uuid/$BOOT_UUID
+  udevadm wait --timeout=60 "$boot_device" 2>/dev/null || true
+  if [[ ! -b $boot_device ]]; then
+    omarchy_mac_encrypt_say "Boot partition UUID=$BOOT_UUID is absent"
+    return 1
+  fi
+  BOOT_MNT=/run/aurora-root/boot
+  mkdir -p "$BOOT_MNT"
+  if ! mount -o ro -t ext4 "$boot_device" "$BOOT_MNT"; then
+    omarchy_mac_encrypt_say "could not mount Boot UUID=$BOOT_UUID read-only"
+    return 1
+  fi
+  BOOT_MOUNTED=1
+  AURORA_BOOT_DEVICE=$boot_device
+}
+
+# Without the handoff there is no disk to pin the root to. Boot, when it is
+# there, holds the journal and the throwaway key, so it must share a disk with
+# the root those are for.
+aurora_check_root_without_handoff() {
+  local type parent boot_parent uuid
+  type=$(lsblk -ndo TYPE "$ROOT_DEV")
+  parent=$(lsblk -ndo PKNAME "$ROOT_DEV")
+  [[ $type == part && -n $parent ]] || omarchy_mac_encrypt_fail "resolved root $ROOT_DEV is not a partition"
+  if [[ ${BOOT_MOUNTED:-0} == 1 ]]; then
+    boot_parent=$(lsblk -ndo PKNAME "$AURORA_BOOT_DEVICE")
+    [[ $boot_parent == "$parent" ]] ||
+      omarchy_mac_encrypt_fail 'Boot and root are on different disks, and without the EFI partition handoff Aurora cannot tell which one this Mac started from'
+  fi
+  if [[ $(omarchy_mac_encrypt_fstype "$ROOT_DEV") == btrfs ]]; then
+    uuid=$(blkid -c /dev/null -s UUID -o value "$ROOT_DEV")
+    [[ $uuid == "$AURORA_ROOT_UUID" ]] || omarchy_mac_encrypt_fail 'Root UUID differs from this image'
+  fi
+}
+
+aurora_refuse_without_handoff() {
+  omarchy_mac_encrypt_fail "$1, and $AURORA_HANDOFF_PROBLEM. Without it Aurora cannot tell which disk to encrypt, so it changed nothing. Start this Mac through its Aurora boot loader (Stage 1) to finish the setup."
+}
+
+aurora_main_without_handoff() {
+  set -euo pipefail
+  ESP_MNT=""
+  ESP_MOUNTED=0
+  ESP_WAS_RO=0
+  BOOT_MNT=""
+  BOOT_MOUNTED=0
+  BOOT_KEY=""
+  ROOT_DEV=""
+  ROOT_MNT=""
+  ROOT_MOUNTED=0
+  PROBE_MOUNTED=0
+  PROGRESS_CREEP=""
+  STATE_FORMAT=""
+  STATE_PHASE=""
+  STATE_PARTITION=""
+  LUKS_UUID=""
+  STATE_EXTRA=""
+  AURORA_BOOT_DEVICE=""
+
+  trap 'omarchy_mac_encrypt_surface_unexpected $?; omarchy_mac_encrypt_cleanup' EXIT
+  udevadm settle 2>/dev/null || true
+  omarchy_mac_encrypt_say "no EFI partition handoff: $AURORA_HANDOFF_PROBLEM; a root that needs no conversion boots as it is"
+  local has_state=0 fstype current_part
+  if aurora_mount_boot_without_handoff && omarchy_mac_encrypt_read_state; then
+    has_state=1
+  fi
+  # Resolve and pin the root before trusting any state, declined included:
+  # a declined Boot on another disk must not let this disk's root through.
+  omarchy_mac_encrypt_resolve_root
+  aurora_check_root_without_handoff
+  aurora_refuse_shared_ids "$(lsblk -ndo PKNAME "$ROOT_DEV")"
+  if [[ $has_state == 1 && $STATE_PHASE == declined ]]; then
+    omarchy_mac_encrypt_say 'encryption was declined at install time; leaving the root alone'
+    return 0
+  fi
+
+  fstype=$(omarchy_mac_encrypt_fstype "$ROOT_DEV")
+  current_part=$(omarchy_mac_encrypt_partuuid "$ROOT_DEV")
+
+  if [[ $has_state == 1 ]]; then
+    if [[ -n $STATE_PARTITION && $STATE_PARTITION != unknown && $current_part != unknown &&
+          $STATE_PARTITION != "$current_part" ]]; then
+      omarchy_mac_encrypt_inconsistent "encrypt.state partition=$STATE_PARTITION does not match $current_part"
+    fi
+    case $STATE_PHASE in
+      configured|rekeyed|finished)
+        [[ $fstype == crypto_LUKS ]] ||
+          omarchy_mac_encrypt_inconsistent "phase=$STATE_PHASE but type=$fstype"
+        omarchy_mac_encrypt_open_continue
+        ;;
+      *)
+        aurora_refuse_without_handoff "The disk encryption stopped at phase=$STATE_PHASE and resumes only on a boot with the EFI partition handoff"
+        ;;
+    esac
+    return 0
+  fi
+
+  if [[ $fstype == btrfs ]]; then
+    if omarchy_mac_encrypt_fresh_image; then
+      aurora_refuse_without_handoff 'This is a fresh Aurora image, which is encrypted on its first boot'
+    fi
+    omarchy_mac_encrypt_say 'no encrypt.state and no first-boot marker: not a fresh image; leaving the root alone'
+    return 0
+  fi
+  if [[ $fstype == crypto_LUKS ]]; then
+    omarchy_mac_encrypt_say 'no encrypt.state but the root is already LUKS; leaving unlock to sd-encrypt'
+    return 0
+  fi
+  omarchy_mac_encrypt_inconsistent "no encrypt.state but root type=$fstype (expected plaintext btrfs)"
+}
+# END Aurora boot without the EFI partition handoff
+
+aurora_root_main() {
+  if aurora_esp_handoff; then
+    aurora_refuse_shared_ids "$(lsblk -ndo PKNAME "$ESP_DEVICE")" "$ESP_UUID"
+    omarchy_mac_encrypt_main "$@"
+  else
+    aurora_main_without_handoff
+  fi
+}
+
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
-  omarchy_mac_encrypt_main "$@"
+  aurora_root_main "$@"
 fi

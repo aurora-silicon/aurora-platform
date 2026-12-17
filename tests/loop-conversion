@@ -58,6 +58,31 @@ export OMARCHY_MAC_ENCRYPT_CMDLINE="$scratch/cmdline"
 export OMARCHY_MAC_ENCRYPT_SYSTEMD_RUN="$scratch/systemd"
 export OMARCHY_MAC_ENCRYPT_FAILED_FILE="$scratch/failure"
 export OMARCHY_MAC_ENCRYPT_PROGRESS_FILE="$scratch/progress"
+export OMARCHY_MAC_ENCRYPT_CONSOLE="$scratch/console"
+export AURORA_KMSG="$scratch/kmsg"
+touch "$scratch/console"
+# A boot whose loader did not hand over the EFI partition: an older Stage 1
+# configuration, a one-shot or trial kboot, a proxy kboot.
+no_handoff() {
+  AURORA_ESP_PROPERTY="$scratch/no-handoff" timeout --kill-after=5s 120s bash -x "$repo/libexec/aurora-initrd-root"
+}
+# Without the handoff a fresh image is refused on every console, and nothing
+# on the disk changes.
+before=$(sha256sum "$root")
+if no_handoff; then
+  echo 'A fresh image must not boot without the EFI partition handoff' >&2
+  exit 1
+fi
+[[ $(sha256sum "$root") == "$before" ]]
+for surface in failure console; do
+  grep -q 'This is a fresh Aurora image.*changed nothing' "$scratch/$surface"
+done
+grep -q '^<2>aurora-root: This is a fresh Aurora image' "$scratch/kmsg"
+mount "$boot" "$scratch/mnt"
+[[ ! -e $scratch/mnt/omarchy ]]
+umount "$scratch/mnt"
+rm "$scratch/failure" "$scratch/kmsg"
+: > "$scratch/console"
 mount "$esp" "$scratch/mnt"
 mkdir -p "$scratch/mnt/omarchy"
 printf 'format=1\nencrypt=0\nlane=edge\n' > "$scratch/mnt/omarchy/install.conf"
@@ -65,6 +90,11 @@ umount "$scratch/mnt"
 before=$(sha256sum "$root")
 timeout --kill-after=5s 120s bash -x "$repo/libexec/aurora-initrd-root"
 [[ $(sha256sum "$root") == "$before" ]]
+# hardware-validation#129: the declined Mac started without the handoff boots
+# as it is.
+no_handoff
+[[ $(sha256sum "$root") == "$before" ]]
+[[ ! -e $scratch/failure ]]
 # systemd-growfs still grows a plaintext root smaller than its partition.
 mount -o ro,subvol=root "$root" "$scratch/mnt"
 grow=0
@@ -159,9 +189,23 @@ timeout --kill-after=5s 120s bash -x "$repo/libexec/aurora-initrd-root"
 [[ -b /dev/mapper/root ]]
 cryptsetup status root | grep -E '^ *flags:.*\bdiscards\b' >/dev/null
 cryptsetup close root
+# Without the handoff a converted root still unlocks, and its journal stays.
+no_handoff
+[[ -b /dev/mapper/root ]]
+cryptsetup status root | grep -E '^ *flags:.*\bdiscards\b' >/dev/null
+cryptsetup close root
 mount "$boot" "$scratch/mnt"
+grep -qx phase=configured "$scratch/mnt/omarchy/encrypt.state"
 sed -i 's/^phase=configured$/phase=encrypted/' "$scratch/mnt/omarchy/encrypt.state"
 umount "$scratch/mnt"
+# An unfinished conversion resumes only with the handoff.
+if no_handoff; then
+  echo 'An unfinished conversion must not resume without the EFI partition handoff' >&2
+  exit 1
+fi
+[[ ! -e /dev/mapper/root ]]
+grep -q 'stopped at phase=encrypted' "$scratch/failure"
+rm "$scratch/failure"
 timeout --kill-after=5s 120s bash -x "$repo/libexec/aurora-initrd-root"
 [[ -b /dev/mapper/root ]]
 mount "$boot" "$scratch/mnt"
@@ -178,4 +222,4 @@ cryptsetup close root
 # Exercise the configured/bootstrap-key resume before owner retirement on a
 # separate owner slot: the revoked key must not be used to open the mapping.
 # Password prompting is verified in a booted initrd/hardware qualification.
-echo 'PASS plaintext decline, real Btrfs-to-LUKS conversion, content preservation, root growth, discards, configured/encrypted resume and owner-key replacement'
+echo 'PASS plaintext decline, boots without the EFI partition handoff, real Btrfs-to-LUKS conversion, content preservation, root growth, discards, configured/encrypted resume and owner-key replacement'
