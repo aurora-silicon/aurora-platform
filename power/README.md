@@ -138,7 +138,7 @@ and put back outside those profiles and when the service stops.
 | --- | --- | --- | --- | --- |
 | `rt_floor` (`kernel.sched_util_clamp_min_rt_default`) | `0`: realtime threads (threaded IRQs, PipeWire) no longer run their CPU at its top clock | at most `256` (never raised above the boot baseline): stops RT wakeups spiking clusters to max clock while keeping audio headroom | as found | as found |
 | `aspm` (PCIe ASPM policy) | `powersupersave`: Wi-Fi, Bluetooth and SD reader links use L1.1/L1.2 | `powersupersave` | as found | as found |
-| `eas` (`kernel.sched_energy_aware`, when an energy model is present) | `1`: packs work onto efficiency/medium cores | `1` | as found | as found |
+| `eas` (`kernel.sched_energy_aware`, when the kernel reports EAS available via `sched_is_eas_possible()`; does not check for a registered energy model) | `1`: packs work onto efficiency/medium cores | `1` | as found | as found |
 | `platform` (every `/sys/class/platform-profile` handler except `apple-clpc`) | `low-power` | `balanced` | `balanced` | `performance` |
 
 The `platform` leg is there because tuned-ppd drives only the ACPI

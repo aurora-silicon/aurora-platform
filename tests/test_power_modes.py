@@ -149,6 +149,45 @@ class Legs(unittest.TestCase):
         pm.drop_baselines(str(saved))
         self.assertFalse(saved.exists())
 
+    def test_clean_stop_preserves_unrestored_baselines(self):
+        saved = self.base / 'run' / 'baselines.json'
+        legs = pm.legs_from_config(self.no_platform, self.legs)
+        for leg in legs:
+            leg.start()
+        pm.save_baselines(legs, str(saved))
+        for leg in legs:
+            leg.apply('power-saver')
+        # Simulate crash, then restart while eas transiently reads empty.
+        self.eas.write_text('')
+        found = pm.load_baselines(str(saved))
+        started = [leg for leg in pm.legs_from_config(self.no_platform, self.legs)
+                   if leg.start(found.get(leg.path))]
+        unrestored = {k: v for k, v in found.items() if k not in {leg.path for leg in started}}
+        pm.save_baselines(started, str(saved), saved=found)
+        # Clean stop restores active legs and keeps only the unrestored eas baseline.
+        for leg in started:
+            leg.end()
+        pm.drop_baselines(str(saved), keep=unrestored)
+        self.assertEqual(self.rt.read_text(), '1024')
+        self.assertEqual(self.aspm.read_text(), 'default')
+        self.assertEqual(pm.load_baselines(str(saved)), {str(self.eas): '0'})
+        # Next start after eas comes back (still holding '1') keeps boot baseline '0'.
+        self.eas.write_text('1\n')
+        found = pm.load_baselines(str(saved))
+        legs = [leg for leg in pm.legs_from_config(self.no_platform, self.legs)
+                if leg.start(found.get(leg.path))]
+        self.assertEqual({leg.name: leg.baseline for leg in legs},
+                         {'rt_floor': '1024', 'aspm': 'default', 'eas': '0'})
+        for leg in legs:
+            leg.apply('balanced')
+        self.assertEqual(self.eas.read_text(), '0')
+        # Final clean stop with all legs active removes the file.
+        for leg in legs:
+            leg.end()
+        unrestored = {k: v for k, v in found.items() if k not in {leg.path for leg in legs}}
+        pm.drop_baselines(str(saved), keep=unrestored)
+        self.assertFalse(saved.exists())
+
     def test_config_override_and_off(self):
         conf = dict(self.no_platform, aspm='off', eas='off', **{'rt_floor.balanced': '0'})
         legs = pm.legs_from_config(conf, self.legs)

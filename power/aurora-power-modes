@@ -16,10 +16,13 @@ clocks:
   aspm      the PCIe ASPM policy.  Power Saver and Balanced on battery use
             powersupersave, so links that support L1.1/L1.2 (Wi-Fi, Bluetooth,
             the SD reader) enter them whenever unplugged.
-  eas       kernel.sched_energy_aware (skipped when the kernel has no energy
-            model).  Power Saver and Balanced on battery enable it (1) so light
-            work packs onto efficiency/medium cores; Balanced on AC and
-            Performance keep the boot baseline unless overridden in config.
+  eas       kernel.sched_energy_aware (skipped when the kernel reports EAS
+            unavailable — i.e. sched_is_eas_possible() is false so the sysctl
+            reads empty — or when the sysctl is absent; this does not check for
+            a registered CPU energy model).  Power Saver and Balanced on battery
+            enable it (1) so light work packs onto efficiency/medium cores when
+            an energy model is present; Balanced on AC and Performance keep the
+            boot baseline unless overridden in config.
   platform  every kernel platform-profile handler (/sys/class/platform-profile)
             follows the profile: low-power, balanced, performance.  Only
             while the profile daemon does not drive the class itself:
@@ -479,7 +482,11 @@ def save_baselines(legs, path=BASELINES, saved=None):
         log('cannot save the baselines to %s: %s' % (path, e))
 
 
-def drop_baselines(path=BASELINES):
+def drop_baselines(path=BASELINES, keep=None):
+    """Remove saved baselines, or rewrite the file with only unrestored entries."""
+    if keep:
+        save_baselines((), path=path, saved=keep)
+        return
     try:
         os.unlink(path)
     except OSError:
@@ -502,6 +509,8 @@ def main():
     conf = load_config()
     saved = load_baselines()
     legs = [leg for leg in legs_from_config(conf) if leg.start(saved.get(leg.path))]
+    active = {leg.path for leg in legs}
+    unrestored = {k: v for k, v in saved.items() if k not in active}
     save_baselines(legs, saved=saved)
     mode = conf.get('low_power_mode', 'never').lower()
     if mode not in LOW_POWER_MODES:
@@ -514,8 +523,9 @@ def main():
     def stop(*_):
         for leg in legs:
             leg.end()
-        # Clean stop: every leg is back at its baseline, so the next start reads the files again.
-        drop_baselines()
+        # Clean stop: drop baselines for the active legs we just restored,
+        # keeping any unrestored entries saved from an earlier crashed run.
+        drop_baselines(keep=unrestored)
         write_status({'profile': None, 'legs': {}})
         sys.exit(0)
 
