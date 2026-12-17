@@ -95,6 +95,7 @@ class VerifierHardeningTests(tv.ServiceFixture):
                 self.app.challenge()
 
 
+@unittest.skipUnless(s1_tests.manifest.openssl_supports_ml_dsa_87(), "OpenSSL ML-DSA-87 required")
 class Stage1DeviceJsonHardeningTests(unittest.TestCase):
     def setUp(self):
         self.fixture = s1_tests.JoinedTest()
@@ -111,6 +112,33 @@ class Stage1DeviceJsonHardeningTests(unittest.TestCase):
                 s1.Stage1Service(self.fixture.root, channel="edge")
         finally:
             path.write_bytes(original)
+
+
+class Stage1DeviceJsonStubbedHardeningTests(tv.ServiceFixture):
+    combined = use_ima = pcr11 = True
+
+    def test_duplicate_key_in_device_json_rejected_without_mldsa(self):
+        import datetime
+        from types import SimpleNamespace
+
+        stage1_dir = self.root / "stage1"
+        stage1_dir.mkdir(exist_ok=True)
+        (stage1_dir / "device.json").write_bytes(
+            b'{"osks_oracle_confirmed_safe":false,"osks_oracle_confirmed_safe":true,'
+            b'"expected_ecid":1,"expected_chip":0,"expected_bord":0}'
+        )
+        now = datetime.datetime.now(datetime.timezone.utc)
+        stub_release = SimpleNamespace(
+            issued_at=now - datetime.timedelta(minutes=5),
+            expires_at=now + datetime.timedelta(hours=1),
+            chip_id=None,
+            board_id=None,
+            approved_coih_sha384=None,
+            approved_im4p_sha384=None,
+        )
+        with patch.object(s1, "check_image", return_value=(stub_release, b"", b"", {})):
+            with self.assertRaisesRegex(ValueError, "duplicate JSON member"):
+                s1.Stage1Service(self.root, channel="edge")
 
 
 class KeylimeHardeningTests(unittest.TestCase):
