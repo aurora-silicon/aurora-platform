@@ -134,11 +134,12 @@ of a power mode that are not CPU clocks. It follows the same D-Bus profile and
 writes only what a profile changes; every value it touches is read at start
 and put back outside those profiles and when the service stops.
 
-| Leg | Power Saver | Balanced | Performance |
-| --- | --- | --- | --- |
-| `rt_floor` (`kernel.sched_util_clamp_min_rt_default`) | 0: realtime threads (threaded IRQs, PipeWire) no longer run their CPU at its top clock | as found | as found |
-| `aspm` (PCIe ASPM policy) | `powersupersave`: Wi-Fi, Bluetooth and SD reader links use L1.1/L1.2 | as found | as found |
-| `platform` (every `/sys/class/platform-profile` handler except `apple-clpc`) | `low-power` | `balanced` | `performance` |
+| Leg | Power Saver | Balanced (battery) | Balanced (AC / desktop) | Performance |
+| --- | --- | --- | --- | --- |
+| `rt_floor` (`kernel.sched_util_clamp_min_rt_default`) | `0`: realtime threads (threaded IRQs, PipeWire) no longer run their CPU at its top clock | at most `256` (never raised above the boot baseline): stops RT wakeups spiking clusters to max clock while keeping audio headroom | as found | as found |
+| `aspm` (PCIe ASPM policy) | `powersupersave`: Wi-Fi, Bluetooth and SD reader links use L1.1/L1.2 | `powersupersave` | as found | as found |
+| `eas` (`kernel.sched_energy_aware`, when an energy model is present) | `1`: packs work onto efficiency/medium cores | `1` | as found | as found |
+| `platform` (every `/sys/class/platform-profile` handler except `apple-clpc`) | `low-power` | `balanced` | `balanced` | `performance` |
 
 The `platform` leg is there because tuned-ppd drives only the ACPI
 `platform_profile` file, which Apple device tree boots do not have.
@@ -159,9 +160,10 @@ line commented out, so the defaults apply) has the same setting:
 ```
 # never (default, as on macOS) | always | battery | adapter
 low_power_mode = battery
-# turn a leg off, or change its value for one profile
+# turn a leg off, or change its value for one profile (optionally .battery / .adapter)
 # aspm = off
-# rt_floor.balanced = 0
+# rt_floor.balanced.battery = 0
+# eas.balanced.adapter = 1
 ```
 
 When the power source starts to match, the profile switches to Power Saver;

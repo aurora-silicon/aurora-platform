@@ -9,10 +9,17 @@ clocks:
 
   rt_floor  kernel.sched_util_clamp_min_rt_default.  The kernel default (1024)
             runs a CPU at its top clock whenever a realtime thread (threaded
-            IRQs, PipeWire's data loop) runs on it.  Power Saver sets 0.
-  aspm      the PCIe ASPM policy.  Power Saver uses powersupersave, so links
-            that support L1.1/L1.2 (Wi-Fi, Bluetooth, the SD reader) enter
-            them.
+            IRQs, PipeWire's data loop) runs on it.  Power Saver sets 0;
+            Balanced on battery lowers it to at most 256 (never raising a lower
+            boot baseline) so RT wakeups stop spiking clusters to max clock
+            while keeping audio headroom.
+  aspm      the PCIe ASPM policy.  Power Saver and Balanced on battery use
+            powersupersave, so links that support L1.1/L1.2 (Wi-Fi, Bluetooth,
+            the SD reader) enter them whenever unplugged.
+  eas       kernel.sched_energy_aware (skipped when the kernel has no energy
+            model).  Power Saver and Balanced on battery enable it (1) so light
+            work packs onto efficiency/medium cores; Balanced on AC and
+            Performance keep the boot baseline unless overridden in config.
   platform  every kernel platform-profile handler (/sys/class/platform-profile)
             follows the profile: low-power, balanced, performance.  Only
             while the profile daemon does not drive the class itself:
@@ -57,17 +64,32 @@ PPD = (
     ('net.hadess.PowerProfiles', '/net/hadess/PowerProfiles'),
 )
 PROFILES = ('power-saver', 'balanced', 'performance')
+SOURCES = ('battery', 'adapter')
 SOURCE_PERIOD = 5.0     # seconds between power source checks, only without uevents
 NETLINK_KOBJECT_UEVENT = 15
 UEVENT_KERNEL_GROUP = 1  # the kernel's own uevents, before udev
 LOW_POWER_MODES = ('never', 'always', 'battery', 'adapter')
 
-# Policy: the value of each leg per profile.  A profile without an entry gets
-# the value found at start.
+# Policy: the value of each leg per profile (or '<profile>.<source>' when
+# battery and AC differ).  A profile without a matching entry gets the value
+# found at start.
 LEGS = {
-    'rt_floor': ('/proc/sys/kernel/sched_util_clamp_min_rt_default', {'power-saver': '0'}),
-    'aspm': ('/sys/module/pcie_aspm/parameters/policy', {'power-saver': 'powersupersave'}),
+    'rt_floor': (
+        '/proc/sys/kernel/sched_util_clamp_min_rt_default',
+        {'power-saver': '0', 'balanced.battery': '256'},
+    ),
+    'aspm': (
+        '/sys/module/pcie_aspm/parameters/policy',
+        {'power-saver': 'powersupersave', 'balanced.battery': 'powersupersave'},
+    ),
+    'eas': (
+        '/proc/sys/kernel/sched_energy_aware',
+        {'power-saver': '1', 'balanced.battery': '1'},
+    ),
 }
+# Integer legs that only ever cap downward from the boot baseline (so e.g. an
+# admin who configured rt_floor=0 via sysctl.d is never raised to 256).
+CAP_AT_BASELINE_LEGS = {'rt_floor'}
 
 
 def log(msg):
@@ -98,15 +120,16 @@ def current_value(path):
 
 
 class Leg:
-    def __init__(self, name, path, values):
+    def __init__(self, name, path, values, capped_keys=()):
         self.name, self.path, self.values = name, path, dict(values)
+        self.capped_keys = frozenset(capped_keys)
         self.baseline = None
         self.applied = None
 
     def start(self, saved=None):
         """Take the baseline: the value saved earlier this boot if there is one, else the file's."""
         try:
-            found = current_value(self.path)
+            found = current_value(self.path) or None
         except OSError:
             found = None
         self.baseline = saved if saved is not None and found is not None else found
@@ -116,11 +139,31 @@ class Leg:
         self.applied = found
         return self.baseline is not None
 
-    def want(self, profile):
-        return self.values.get(profile, self.baseline)
+    @property
+    def uses_source(self):
+        return any('.' in k for k in self.values)
 
-    def apply(self, profile):
-        value = self.want(profile)
+    def want(self, profile, source=None):
+        key = None
+        if source in SOURCES:
+            scoped = '%s.%s' % (profile, source)
+            if scoped in self.values:
+                key = scoped
+        if key is None and profile in self.values:
+            key = profile
+        if key is None:
+            return self.baseline
+        value = self.values[key]
+        if key in self.capped_keys and self.baseline is not None:
+            try:
+                if int(value) > int(self.baseline):
+                    return self.baseline
+            except ValueError:
+                pass
+        return value
+
+    def apply(self, profile, source=None):
+        value = self.want(profile, source)
         if value is None or value == self.applied:
             return False
         try:
@@ -181,17 +224,28 @@ def platform_legs(root=PLATFORM_PROFILE):
 
 
 def legs_from_config(conf, legs=LEGS):
-    """The legs, with config overrides: <leg>.<profile> = value, <leg> = off."""
+    """The legs, with config overrides: <leg>.<profile>[.<source>] = value, <leg> = off."""
     out = []
     for name, (path, values) in legs.items():
         if conf.get(name, '').lower() in ('off', 'no', '0', 'false'):
             continue
         values = dict(values)
+        capped = set(values) if name in CAP_AT_BASELINE_LEGS else set()
         for profile in PROFILES:
             key = '%s.%s' % (name, profile)
             if key in conf:
                 values[profile] = conf[key]
-        out.append(Leg(name, path, values))
+                capped.discard(profile)
+                for src in SOURCES:
+                    values.pop('%s.%s' % (profile, src), None)
+                    capped.discard('%s.%s' % (profile, src))
+            for src in SOURCES:
+                skey = '%s.%s.%s' % (name, profile, src)
+                if skey in conf:
+                    scoped = '%s.%s' % (profile, src)
+                    values[scoped] = conf[skey]
+                    capped.discard(scoped)
+        out.append(Leg(name, path, values, capped_keys=capped))
     if conf.get('platform', '').lower() not in ('off', 'no', '0', 'false'):
         out.extend(platform_legs(conf.get('_platform_root', PLATFORM_PROFILE)))
     return out
@@ -321,14 +375,15 @@ def daemon_drives_class():
     return False
 
 
-def apply_legs(legs, profile, class_driven):
-    """Apply the profile to each leg; the platform legs let go while the
-    profile daemon drives the class.  Returns the names of the legs written."""
+def apply_legs(legs, profile, class_driven, source=None):
+    """Apply the profile (and power source, when relevant) to each leg; the
+    platform legs let go while the profile daemon drives the class.  Returns
+    the names of the legs written."""
     changed = []
     for leg in legs:
         if class_driven and leg.name.startswith('platform:'):
             leg.let_go()
-        elif profile in PROFILES and leg.apply(profile):
+        elif profile in PROFILES and leg.apply(profile, source):
             changed.append(leg.name)
     return changed
 
@@ -409,12 +464,16 @@ def load_baselines(path=BASELINES):
     return {k: v for k, v in saved.items() if isinstance(k, str) and isinstance(v, str)}
 
 
-def save_baselines(legs, path=BASELINES):
+def save_baselines(legs, path=BASELINES, saved=None):
+    merged = dict(saved) if saved else {}
+    for leg in legs:
+        if leg.baseline is not None:
+            merged[leg.path] = leg.baseline
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + '.tmp'
         with open(tmp, 'w') as f:
-            json.dump({leg.path: leg.baseline for leg in legs if leg.baseline is not None}, f)
+            json.dump(merged, f)
         os.replace(tmp, path)
     except OSError as e:
         log('cannot save the baselines to %s: %s' % (path, e))
@@ -434,15 +493,16 @@ def write_status(state):
         with open(tmp, 'w') as f:
             json.dump(state, f)
         os.replace(tmp, STATUS)
+        return True
     except OSError:
-        pass
+        return False
 
 
 def main():
     conf = load_config()
     saved = load_baselines()
     legs = [leg for leg in legs_from_config(conf) if leg.start(saved.get(leg.path))]
-    save_baselines(legs)
+    save_baselines(legs, saved=saved)
     mode = conf.get('low_power_mode', 'never').lower()
     if mode not in LOW_POWER_MODES:
         log('low_power_mode %r unknown; using never' % mode)
@@ -462,13 +522,17 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     mon = monitor()
-    # Only these modes follow the power source.
-    follow_source = mode in ('battery', 'adapter')
+    source = power_source()
+    # Follow power-supply uevents on battery-equipped machines whenever Low Power
+    # Mode scheduling or any leg distinguishes battery from adapter power.
+    follow_source = mode in ('battery', 'adapter') or (
+        source is not None and any(leg.uses_source for leg in legs)
+    )
     events = uevents() if follow_source else None
     profile = active_profile()
     driven = daemon_drives_class()
     said_driven = False
-    source = power_source()
+    last_state = None
     while True:
         target = sched.update(source, profile)
         if target and set_profile(target):
@@ -478,12 +542,15 @@ def main():
             log('the profile daemon %s the platform profile: platform legs %s' % (
                 ('drives', 'left to it') if driven else ('does not drive', 'follow the profile')))
         said_driven = driven
-        changed = apply_legs(legs, profile, driven)
+        changed = apply_legs(legs, profile, driven, source)
         if changed:
-            log('profile %s: %s' % (profile, ', '.join('%s=%s' % (leg.name, leg.applied) for leg in legs)))
-        write_status({'profile': profile, 'source': source, 'low_power_mode': mode,
-                      'legs': {leg.name: leg.applied for leg in legs},
-                      'restore': sched.previous})
+            where = '%s (%s)' % (profile, source) if source else str(profile)
+            log('profile %s: %s' % (where, ', '.join('%s=%s' % (leg.name, leg.applied) for leg in legs)))
+        state = {'profile': profile, 'source': source, 'low_power_mode': mode,
+                 'legs': {leg.name: leg.applied for leg in legs},
+                 'restore': sched.previous}
+        if state != last_state and write_status(state):
+            last_state = state
         # Wait for a profile change on D-Bus or a power supply uevent. Only
         # when busctl, or the uevent socket a mode needs, is missing are the
         # two read on a timer.

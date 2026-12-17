@@ -20,8 +20,14 @@ class Legs(unittest.TestCase):
         self.rt.write_text('1024\n')
         self.aspm = self.base / 'aspm'
         self.aspm.write_text('[default] performance powersave powersupersave\n')
-        self.legs = {'rt_floor': (str(self.rt), {'power-saver': '0'}),
-                     'aspm': (str(self.aspm), {'power-saver': 'powersupersave'})}
+        self.eas = self.base / 'eas'
+        self.eas.write_text('0\n')
+        self.no_platform = {'_platform_root': str(self.base / 'no-platform')}
+        self.legs = {
+            'rt_floor': (str(self.rt), {'power-saver': '0', 'balanced.battery': '256'}),
+            'aspm': (str(self.aspm), {'power-saver': 'powersupersave', 'balanced.battery': 'powersupersave'}),
+            'eas': (str(self.eas), {'power-saver': '1', 'balanced.battery': '1'}),
+        }
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -30,54 +36,105 @@ class Legs(unittest.TestCase):
         self.assertEqual(pm.current_value(str(self.aspm)), 'default')
 
     def test_power_saver_then_back(self):
-        legs = pm.legs_from_config({}, self.legs)
+        legs = pm.legs_from_config(self.no_platform, self.legs)
         for leg in legs:
             self.assertTrue(leg.start())
         for leg in legs:
             leg.apply('power-saver')
         self.assertEqual(self.rt.read_text(), '0')
         self.assertEqual(self.aspm.read_text(), 'powersupersave')
+        self.assertEqual(self.eas.read_text(), '1')
         for leg in legs:
             leg.apply('balanced')
         self.assertEqual(self.rt.read_text(), '1024')
         self.assertEqual(self.aspm.read_text(), 'default')
+        self.assertEqual(self.eas.read_text(), '0')
+
+    def test_balanced_battery_and_adapter(self):
+        legs = pm.legs_from_config(self.no_platform, self.legs)
+        self.assertTrue(any(leg.uses_source for leg in legs))
+        for leg in legs:
+            self.assertTrue(leg.start())
+        # Balanced on AC: all legs stay at boot baseline.
+        self.assertEqual(pm.apply_legs(legs, 'balanced', False, 'adapter'), [])
+        self.assertEqual(self.rt.read_text(), '1024\n')
+        self.assertEqual(self.aspm.read_text(), '[default] performance powersave powersupersave\n')
+        self.assertEqual(self.eas.read_text(), '0\n')
+        # Unplug to battery in balanced: RT floor 256, ASPM powersupersave, EAS on.
+        self.assertEqual(pm.apply_legs(legs, 'balanced', False, 'battery'), ['rt_floor', 'aspm', 'eas'])
+        self.assertEqual(self.rt.read_text(), '256')
+        self.assertEqual(self.aspm.read_text(), 'powersupersave')
+        self.assertEqual(self.eas.read_text(), '1')
+        # Plug back in: all legs restore to boot baseline.
+        self.assertEqual(pm.apply_legs(legs, 'balanced', False, 'adapter'), ['rt_floor', 'aspm', 'eas'])
+        self.assertEqual(self.rt.read_text(), '1024')
+        self.assertEqual(self.aspm.read_text(), 'default')
+        self.assertEqual(self.eas.read_text(), '0')
+        # Desktop (no battery, source=None) in balanced: no writes needed.
+        self.assertEqual(pm.apply_legs(legs, 'balanced', False, None), [])
+
+    def test_rt_floor_never_raises_lower_baseline(self):
+        self.rt.write_text('0\n')
+        legs = pm.legs_from_config(self.no_platform, self.legs)
+        for leg in legs:
+            self.assertTrue(leg.start())
+        self.assertEqual(pm.apply_legs(legs, 'balanced', False, 'battery'), ['aspm', 'eas'])
+        self.assertEqual(self.rt.read_text(), '0\n')
+        # Explicit admin override in power-modes.conf is still honored.
+        conf = dict(self.no_platform, aspm='off', eas='off', **{'rt_floor.performance': '512'})
+        legs = pm.legs_from_config(conf, self.legs)
+        legs[0].start()
+        self.assertTrue(legs[0].apply('performance', 'adapter'))
+        self.assertEqual(self.rt.read_text(), '512')
 
     def test_untouched_outside_power_saver(self):
-        legs = pm.legs_from_config({}, self.legs)
+        legs = pm.legs_from_config(self.no_platform, self.legs)
         for leg in legs:
             leg.start()
             self.assertFalse(leg.apply('performance'))  # baseline already in place: no write needed
         self.assertEqual(self.rt.read_text(), '1024\n')
+        self.assertEqual(self.eas.read_text(), '0\n')
 
     def test_end_restores(self):
-        legs = pm.legs_from_config({}, self.legs)
+        legs = pm.legs_from_config(self.no_platform, self.legs)
         for leg in legs:
             leg.start()
             leg.apply('power-saver')
             leg.end()
         self.assertEqual(self.rt.read_text(), '1024')
+        self.assertEqual(self.eas.read_text(), '0')
 
     def test_restart_after_crash_keeps_the_boot_baseline(self):
         saved = self.base / 'run' / 'baselines.json'
-        legs = pm.legs_from_config({}, self.legs)
+        legs = pm.legs_from_config(self.no_platform, self.legs)
         first = pm.load_baselines(str(saved))
         self.assertEqual(first, {})
         for leg in legs:
             leg.start(first.get(leg.path))
-        pm.save_baselines(legs, str(saved))
+        pm.save_baselines(legs, str(saved), saved=first)
         for leg in legs:
             leg.apply('power-saver')
-        # The daemon dies here without end(): power-saver values stay in sysfs.
-        legs = pm.legs_from_config({}, self.legs)
+        # Simulate a restart while eas reads empty (e.g. non-schedutil governor):
+        # its saved boot baseline must survive into baselines.json.
+        self.eas.write_text('')
+        legs = pm.legs_from_config(self.no_platform, self.legs)
+        found = pm.load_baselines(str(saved))
+        started = [leg for leg in legs if leg.start(found.get(leg.path))]
+        self.assertEqual([leg.name for leg in started], ['rt_floor', 'aspm'])
+        pm.save_baselines(started, str(saved), saved=found)
+        # Next restart sees eas back (still holding power-saver's '1') and keeps baseline '0'.
+        self.eas.write_text('1\n')
+        legs = pm.legs_from_config(self.no_platform, self.legs)
         found = pm.load_baselines(str(saved))
         for leg in legs:
             self.assertTrue(leg.start(found.get(leg.path)))
         self.assertEqual({leg.name: leg.baseline for leg in legs},
-                         {'rt_floor': '1024', 'aspm': 'default'})
+                         {'rt_floor': '1024', 'aspm': 'default', 'eas': '0'})
         for leg in legs:
             leg.apply('balanced')
         self.assertEqual(self.rt.read_text(), '1024')
         self.assertEqual(self.aspm.read_text(), 'default')
+        self.assertEqual(self.eas.read_text(), '0')
 
     def test_without_saved_baselines_the_files_are_read(self):
         self.assertEqual(pm.load_baselines(str(self.base / 'missing.json')), {})
@@ -85,7 +142,7 @@ class Legs(unittest.TestCase):
         bad.write_text('[1, 2]')
         self.assertEqual(pm.load_baselines(str(bad)), {})
         saved = self.base / 'baselines.json'
-        legs = pm.legs_from_config({}, self.legs)
+        legs = pm.legs_from_config(self.no_platform, self.legs)
         for leg in legs:
             leg.start()
         pm.save_baselines(legs, str(saved))
@@ -93,15 +150,36 @@ class Legs(unittest.TestCase):
         self.assertFalse(saved.exists())
 
     def test_config_override_and_off(self):
-        legs = pm.legs_from_config({'aspm': 'off', 'rt_floor.balanced': '0'}, self.legs)
+        conf = dict(self.no_platform, aspm='off', eas='off', **{'rt_floor.balanced': '0'})
+        legs = pm.legs_from_config(conf, self.legs)
         self.assertEqual([leg.name for leg in legs], ['rt_floor'])
+        self.assertFalse(legs[0].uses_source)
         legs[0].start()
-        legs[0].apply('balanced')
+        # Unscoped rt_floor.balanced overrides the built-in balanced.battery default.
+        legs[0].apply('balanced', 'battery')
         self.assertEqual(self.rt.read_text(), '0')
 
-    def test_missing_path_skipped(self):
-        legs = pm.legs_from_config({}, {'x': (str(self.base / 'nope'), {'power-saver': '1'})})
+    def test_config_source_override(self):
+        conf = dict(self.no_platform, aspm='off', eas='off', **{'rt_floor.balanced.battery': '0'})
+        legs = pm.legs_from_config(conf, self.legs)
+        legs[0].start()
+        legs[0].apply('balanced', 'battery')
+        self.assertEqual(self.rt.read_text(), '0')
+        legs[0].apply('balanced', 'adapter')
+        self.assertEqual(self.rt.read_text(), '1024')
+
+    def test_missing_or_empty_path_skipped(self):
+        empty = self.base / 'empty'
+        empty.write_text('')
+        legs = pm.legs_from_config(
+            self.no_platform,
+            {
+                'missing': (str(self.base / 'nope'), {'power-saver': '1'}),
+                'empty': (str(empty), {'power-saver': '1'}),
+            },
+        )
         self.assertFalse(legs[0].start())
+        self.assertFalse(legs[1].start())
 
 
 class Platform(unittest.TestCase):
@@ -113,7 +191,7 @@ class Platform(unittest.TestCase):
             (d / 'name').write_text('apple-smc\n')
             (d / 'choices').write_text('low-power balanced performance\n')
             (d / 'profile').write_text('balanced\n')
-            legs = pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', '_platform_root': str(root)})
+            legs = pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', '_platform_root': str(root)})
             self.assertEqual([leg.name for leg in legs], ['platform:apple-smc'])
             leg = legs[0]
             leg.start()
@@ -140,7 +218,7 @@ class Platform(unittest.TestCase):
         self.assertEqual(pm.load_config(str(ROOT / 'power/power-modes.conf')), {})
 
     def test_off(self):
-        self.assertEqual(pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'platform': 'off'}), [])
+        self.assertEqual(pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'platform': 'off'}), [])
 
     def test_budget_handlers_are_left_to_aurora_power_budget(self):
         with tempfile.TemporaryDirectory() as t:
@@ -150,7 +228,7 @@ class Platform(unittest.TestCase):
                 (d / 'name').write_text(name + '\n')
                 (d / 'choices').write_text('low-power balanced performance\n')
                 (d / 'profile').write_text('low-power\n')
-            legs = pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', '_platform_root': t})
+            legs = pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', '_platform_root': t})
             self.assertEqual([leg.name for leg in legs], ['platform:apple-smc'])
 
     def test_profile_daemon_that_drives_the_class_owns_it(self):
