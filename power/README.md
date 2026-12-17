@@ -140,6 +140,7 @@ and put back outside those profiles and when the service stops.
 | `aspm` (PCIe ASPM policy) | `powersupersave`: Wi-Fi, Bluetooth and SD reader links use L1.1/L1.2 | `powersupersave` | as found | as found |
 | `eas` (`kernel.sched_energy_aware`, when the kernel reports EAS available via `sched_is_eas_possible()`; does not check for a registered energy model) | `1`: packs work onto efficiency/medium cores | `1` | as found | as found |
 | `platform` (every `/sys/class/platform-profile` handler except `apple-clpc`) | `low-power` | `balanced` | `balanced` | `performance` |
+| `secondary_clusters` (opt-in, off by default; gated on `apple_sleep.cluster_power_down=Y` and `/sys/kernel/debug/apple-sleep/clusters`) | as found (`offline` when `secondary_clusters = on`) | as found | as found | as found |
 
 The `platform` leg is there because tuned-ppd drives only the ACPI
 `platform_profile` file, which Apple device tree boots do not have.
@@ -149,7 +150,27 @@ stop, so a restart of this daemon (every package upgrade) never puts its
 start-time value back over power-profiles-daemon's choice. `apple-clpc` is the exception: aurora-power-budget hands it the profile,
 because its own Power Saver cap depends on whether the handler holds it (see
 above). A leg here would also put back its start-time value when this daemon
-stops, under the profile aurora-power-budget had just given the handler.
+stops, under the profile `aurora-power-budget` had just given the handler.
+
+`secondary_clusters` is off by default. It only activates when configured in
+`/etc/aurora/power-modes.conf` (for example `secondary_clusters = on` or
+`secondary_clusters.power-saver.battery = offline`) and only offlines a cluster
+when `/sys/module/apple_sleep/parameters/cluster_power_down` is enabled (`Y`)
+and `/sys/kernel/debug/apple-sleep/clusters` lists that cluster as `ready=1` and
+not `faulted`. This avoids offlining CPUs on kernels or SoCs without dynamic
+cluster power-down, where leaving cores parked in WFE increases draw instead of
+saving power. If `cluster_power_down` is disabled at runtime, the daemon
+re-onlines its clusters on the next profile, power-supply or sleep event (it
+does not poll the parameter). If a write fails partway through a cluster,
+already-offlined CPUs in that cluster are brought back online immediately.
+While any cluster is offlined, the daemon holds a logind sleep `delay`
+inhibitor (`systemd-inhibit`) and listens for `PrepareForSleep`: on
+`PrepareForSleep(true)` it brings offlined clusters back online before suspend
+and releases the inhibitor (covering dark-wake re-entry, ANE wakes, and
+back-to-back suspends), and on `PrepareForSleep(false)` it re-applies the
+active profile (also bouncing one CPU `1` then `0` as a backstop if a cluster
+is still offline with `stopped=0`). Suspends triggered directly through sysfs
+that bypass logind still keep the kernel's `-EBUSY` caveat.
 
 ### Low Power Mode on battery
 

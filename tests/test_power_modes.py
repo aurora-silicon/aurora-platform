@@ -402,5 +402,267 @@ class Schedule(unittest.TestCase):
         self.assertIsNone(pm.Scheduler('adapter').update('battery', 'balanced'))
 
 
+class SecondaryClusters(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.cpu_root = self.base / 'cpu'
+        for c in range(6, 18):
+            d = self.cpu_root / f'cpu{c}'
+            d.mkdir(parents=True)
+            (d / 'online').write_text('1\n')
+        self.param = self.base / 'cluster_power_down'
+        self.param.write_text('Y\n')
+        self.debugfs = self.base / 'clusters'
+        self.debugfs.write_text(
+            'global_enabled: 1\n'
+            'cluster 1: state=on ready=1 stopped=0 cpus=6-11 ps=0xf seq=0x100\n'
+            'cluster 2: state=on ready=1 stopped=0 cpus=12-17 ps=0x2f seq=0x100\n'
+        )
+        self.base_conf = {
+            'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'platform': 'off',
+            '_cpu_root': str(self.cpu_root),
+            '_cluster_param': str(self.param),
+            '_clusters_debugfs': str(self.debugfs),
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_parse_cpulist_and_debugfs(self):
+        self.assertEqual(pm.parse_cpulist('6-11'), [6, 7, 8, 9, 10, 11])
+        self.assertEqual(pm.parse_cpulist('0, 2-4, 7'), [0, 2, 3, 4, 7])
+        self.assertEqual(pm.parse_cpulist(''), [])
+        with self.assertRaises(ValueError):
+            pm.parse_cpulist('5-2')
+        parsed = pm.parse_clusters_debugfs(str(self.debugfs))
+        self.assertEqual(parsed[1]['cpus'], list(range(6, 12)))
+        self.assertTrue(parsed[1]['ready'])
+        self.assertFalse(parsed[1]['stopped'])
+
+    def test_off_by_default(self):
+        self.assertEqual(pm.legs_from_config(self.base_conf), [])
+
+    def test_opt_in_round_trip_and_source_scoping(self):
+        conf = dict(self.base_conf, **{'secondary_clusters.power-saver.battery': 'offline'})
+        legs = pm.legs_from_config(conf)
+        self.assertEqual([leg.name for leg in legs], ['cluster:1', 'cluster:2'])
+        self.assertTrue(all(leg.uses_source for leg in legs))
+        for leg in legs:
+            self.assertTrue(leg.start())
+        # On AC, stays online.
+        self.assertEqual(pm.apply_legs(legs, 'power-saver', False, 'adapter'), [])
+        # On battery in power-saver, offlines both clusters.
+        self.assertEqual(pm.apply_legs(legs, 'power-saver', False, 'battery'), ['cluster:1', 'cluster:2'])
+        for c in range(6, 18):
+            self.assertEqual((self.cpu_root / f'cpu{c}' / 'online').read_text().strip(), '0')
+        # Back to balanced restores all CPUs.
+        self.assertEqual(pm.apply_legs(legs, 'balanced', False, 'battery'), ['cluster:1', 'cluster:2'])
+        for c in range(6, 18):
+            self.assertEqual((self.cpu_root / f'cpu{c}' / 'online').read_text().strip(), '1')
+
+    def test_gates_on_param_and_debugfs_and_runtime_disable(self):
+        conf = dict(self.base_conf, secondary_clusters='on')
+        self.param.write_text('N\n')
+        legs = pm.legs_from_config(conf)
+        for leg in legs:
+            self.assertTrue(leg.start())
+        self.assertEqual(pm.apply_legs(legs, 'power-saver', False), [])
+        # Enable param -> offline works.
+        self.param.write_text('Y\n')
+        self.assertEqual(pm.apply_legs(legs, 'power-saver', False), ['cluster:1', 'cluster:2'])
+        # Disable param at runtime -> next apply restores online instead of staying parked.
+        self.param.write_text('N\n')
+        self.assertEqual(pm.apply_legs(legs, 'power-saver', False), ['cluster:1', 'cluster:2'])
+        self.assertEqual((self.cpu_root / 'cpu6' / 'online').read_text().strip(), '1')
+        # Missing debugfs (e.g. non-T6050 SoC) -> no cluster legs created even when param=Y.
+        self.param.write_text('Y\n')
+        self.debugfs.unlink()
+        self.assertEqual(pm.legs_from_config(conf), [])
+
+    def test_skips_not_ready_faulted_boot_cpu_and_all_offline(self):
+        self.debugfs.write_text(
+            'cluster 1: state=on ready=0 stopped=0 cpus=6-11\n'
+            'cluster 2: state=faulted ready=1 stopped=0 cpus=12-17\n'
+        )
+        self.assertEqual(pm.legs_from_config(dict(self.base_conf, secondary_clusters='on')), [])
+        # Cluster with missing online file (boot CPU) cannot start.
+        self.debugfs.write_text('cluster 1: state=on ready=1 stopped=0 cpus=6-11\n')
+        (self.cpu_root / 'cpu6' / 'online').unlink()
+        legs = pm.legs_from_config(dict(self.base_conf, secondary_clusters='on'))
+        self.assertFalse(legs[0].start())
+        # Cluster already completely offline at boot is left untouched.
+        (self.cpu_root / 'cpu6' / 'online').write_text('0\n')
+        for c in range(7, 12):
+            (self.cpu_root / f'cpu{c}' / 'online').write_text('0\n')
+        self.assertFalse(legs[0].start())
+
+    def test_partial_offline_failure_rolls_back(self):
+        self.debugfs.write_text('cluster 1: state=on ready=1 stopped=0 cpus=6-8\n')
+        leg = pm.legs_from_config(dict(self.base_conf, secondary_clusters='on'))[0]
+        self.assertTrue(leg.start())
+        # Fail when offlining cpu7.
+        orig_write = leg._write_online
+        def fail_cpu7(cpu, val):
+            if cpu == 7 and val == '0':
+                raise OSError('busy')
+            return orig_write(cpu, val)
+        leg._write_online = fail_cpu7
+        self.assertFalse(leg.apply('power-saver'))
+        self.assertEqual(leg.applied, 'online')
+        self.assertEqual((self.cpu_root / 'cpu6' / 'online').read_text().strip(), '1')
+        self.assertEqual((self.cpu_root / 'cpu7' / 'online').read_text().strip(), '1')
+
+    def test_crash_restart_preserves_cpu_baselines_and_preoffline_cpu(self):
+        self.debugfs.write_text('cluster 1: state=on ready=1 stopped=0 cpus=6-8\n')
+        (self.cpu_root / 'cpu8' / 'online').write_text('0\n')
+        saved = self.base / 'run' / 'baselines.json'
+        conf = dict(self.base_conf, secondary_clusters='on')
+        leg = pm.legs_from_config(conf)[0]
+        self.assertTrue(leg.start())
+        pm.save_baselines([leg], str(saved))
+        self.assertTrue(leg.apply('power-saver'))
+        # Simulate crash and restart while all three CPUs are 0.
+        found = pm.load_baselines(str(saved))
+        leg2 = pm.legs_from_config(conf)[0]
+        self.assertTrue(leg2.start(found))
+        self.assertEqual(leg2.baseline, 'online')
+        self.assertEqual(leg2.applied, 'offline')
+        leg2.end()
+        self.assertEqual((self.cpu_root / 'cpu6' / 'online').read_text().strip(), '1')
+        self.assertEqual((self.cpu_root / 'cpu7' / 'online').read_text().strip(), '1')
+        self.assertEqual((self.cpu_root / 'cpu8' / 'online').read_text().strip(), '0')
+
+    def test_resume_reconcile_bounces_one_cpu(self):
+        self.debugfs.write_text('cluster 1: state=on ready=1 stopped=0 cpus=6-8\n')
+        leg = pm.legs_from_config(dict(self.base_conf, secondary_clusters='on'))[0]
+        self.assertTrue(leg.start())
+        self.assertTrue(leg.apply('power-saver'))
+        writes = []
+        orig_write = leg._write_online
+        def record(cpu, val):
+            writes.append((cpu, val))
+            return orig_write(cpu, val)
+        leg._write_online = record
+        # Already off after s2idle -> no bounce.
+        self.debugfs.write_text('cluster 1: state=off ready=1 stopped=1 cpus=6-8\n')
+        self.assertFalse(leg.reconcile_after_resume())
+        self.assertEqual(writes, [])
+        # Woken by deep S2R (state=on, stopped=0) -> bounce cpu6 1 -> 0.
+        self.debugfs.write_text('cluster 1: state=on ready=1 stopped=0 cpus=6-8\n')
+        self.assertTrue(leg.reconcile_after_resume())
+        self.assertEqual(writes, [(6, '1'), (6, '0')])
+        self.assertEqual(leg.applied, 'offline')
+        # If the offline half of the bounce fails, restore whole cluster.
+        def fail_off(cpu, val):
+            writes.append((cpu, val))
+            if cpu == 6 and val == '0':
+                raise OSError('busy')
+            return orig_write(cpu, val)
+        leg._write_online = fail_off
+        writes.clear()
+        self.assertTrue(leg.reconcile_after_resume())
+        self.assertEqual(leg.applied, 'online')
+        for c in (6, 7, 8):
+            self.assertEqual((self.cpu_root / f'cpu{c}' / 'online').read_text().strip(), '1')
+
+    def test_sleep_event_state_and_prepare_for_sleep(self):
+        self.assertIs(pm.sleep_event_state(
+            b'{"type":"signal","interface":"org.freedesktop.login1.Manager",'
+            b'"member":"PrepareForSleep","payload":{"type":"b","data":[false]}}\n'
+        ), False)
+        self.assertIs(pm.sleep_event_state(
+            b'{"type":"signal","interface":"org.freedesktop.login1.Manager",'
+            b'"member":"PrepareForSleep","payload":{"type":"b","data":[true]}}\n'
+        ), True)
+        self.assertIsNone(pm.sleep_event_state(b'not json'))
+        self.debugfs.write_text('cluster 1: state=on ready=1 stopped=0 cpus=6-8\n')
+        leg = pm.legs_from_config(dict(self.base_conf, secondary_clusters='on'))[0]
+        self.assertTrue(leg.start())
+        self.assertTrue(leg.apply('power-saver'))
+        self.assertTrue(leg.prepare_for_sleep())
+        self.assertEqual(leg.applied, 'online')
+        for c in (6, 7, 8):
+            self.assertEqual((self.cpu_root / f'cpu{c}' / 'online').read_text().strip(), '1')
+
+    def test_partial_offline_at_start_and_rollback_failure_repaired(self):
+        self.debugfs.write_text('cluster 1: state=on ready=1 stopped=0 cpus=6-8\n')
+        (self.cpu_root / 'cpu6' / 'online').write_text('0\n')
+        saved = {str(self.cpu_root / f'cpu{c}' / 'online'): '1' for c in (6, 7, 8)}
+        leg = pm.legs_from_config(dict(self.base_conf, secondary_clusters='on'))[0]
+        self.assertTrue(leg.start(saved))
+        self.assertIsNone(leg.applied)
+        self.assertTrue(leg.apply('balanced'))
+        self.assertEqual(leg.applied, 'online')
+        self.assertEqual((self.cpu_root / 'cpu6' / 'online').read_text().strip(), '1')
+        # Rollback failure sets applied=None so next apply retries.
+        orig_write = leg._write_online
+        fail = {'on': True}
+        def fail_offline_and_rollback(cpu, val):
+            if fail['on'] and ((cpu == 7 and val == '0') or (cpu == 6 and val == '1')):
+                raise OSError('busy')
+            return orig_write(cpu, val)
+        leg._write_online = fail_offline_and_rollback
+        self.assertFalse(leg.apply('power-saver'))
+        self.assertIsNone(leg.applied)
+        fail['on'] = False
+        self.assertTrue(leg.apply('balanced'))
+        self.assertEqual((self.cpu_root / 'cpu6' / 'online').read_text().strip(), '1')
+
+    def test_restore_orphaned_cpus_and_end_failed_baselines(self):
+        (self.cpu_root / 'cpu6' / 'online').write_text('0\n')
+        unrestored = {
+            str(self.cpu_root / 'cpu6' / 'online'): '1',
+            str(self.cpu_root / 'cpu99' / 'online'): '1',
+            '/proc/sys/kernel/sched_energy_aware': '0',
+        }
+        rem = pm.restore_orphaned_cpus(unrestored, cpu_root=str(self.cpu_root))
+        self.assertEqual((self.cpu_root / 'cpu6' / 'online').read_text().strip(), '1')
+        self.assertNotIn(str(self.cpu_root / 'cpu6' / 'online'), rem)
+        self.assertIn(str(self.cpu_root / 'cpu99' / 'online'), rem)
+        self.assertIn('/proc/sys/kernel/sched_energy_aware', rem)
+        # end() returns failed CPU baselines so stop() keeps them.
+        self.debugfs.write_text('cluster 1: state=on ready=1 stopped=0 cpus=6-7\n')
+        leg = pm.legs_from_config(dict(self.base_conf, secondary_clusters='on'))[0]
+        self.assertTrue(leg.start())
+        self.assertTrue(leg.apply('power-saver'))
+        orig_write = leg._write_online
+        def fail_cpu7_on(cpu, val):
+            if cpu == 7 and val == '1':
+                raise OSError('busy')
+            return orig_write(cpu, val)
+        leg._write_online = fail_cpu7_on
+        failed = leg.end()
+        self.assertEqual(failed, {str(self.cpu_root / 'cpu7' / 'online'): '1'})
+
+    def test_faulted_cluster_stops_retrying(self):
+        import errno
+        self.debugfs.write_text('cluster 1: state=on ready=1 stopped=0 cpus=6-7\n')
+        leg = pm.legs_from_config(dict(self.base_conf, secondary_clusters='on'))[0]
+        self.assertTrue(leg.start())
+        self.assertTrue(leg.apply('power-saver'))
+        # Transition to faulted in debugfs: want() returns None and does not try to online.
+        self.debugfs.write_text('cluster 1: state=faulted ready=1 stopped=0 cpus=6-7\n')
+        self.assertIsNone(leg.want('power-saver'))
+        self.assertFalse(leg.apply('balanced'))
+        # EIO during online also marks faulted and stops retries.
+        for c in (6, 7):
+            (self.cpu_root / f'cpu{c}' / 'online').write_text('1\n')
+        self.debugfs.write_text('cluster 1: state=on ready=1 stopped=0 cpus=6-7\n')
+        leg2 = pm.legs_from_config(dict(self.base_conf, secondary_clusters='on'))[0]
+        self.assertTrue(leg2.start())
+        self.assertTrue(leg2.apply('power-saver'))
+        calls = []
+        def fail_eio(cpu, val):
+            calls.append((cpu, val))
+            raise OSError(errno.EIO, 'io error')
+        leg2._write_online = fail_eio
+        leg2.apply('balanced')
+        n = len(calls)
+        self.assertGreater(n, 0)
+        leg2.apply('balanced')
+        self.assertEqual(len(calls), n)
+
+
 if __name__ == '__main__':
     unittest.main()
