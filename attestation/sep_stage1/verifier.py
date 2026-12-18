@@ -274,6 +274,15 @@ def _reject_json_constant(val: str) -> Any:
     raise ValueError(f"Non-standard JSON constant {val!r} is not permitted")
 
 
+def _reject_duplicate_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"Duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -902,7 +911,11 @@ def load_trust_anchors(source: TrustAnchorSource) -> Dict[str, TrustAnchor]:
 
     if path.is_file():
         if path.suffix.lower() == ".json":
-            data = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+            data = json.loads(
+                path.read_text(encoding="utf-8"),
+                object_pairs_hook=_reject_duplicate_json_keys,
+                parse_constant=_reject_json_constant,
+            )
             if not isinstance(data, dict):
                 raise ValueError(f"Trust anchor JSON must be an object: {path}")
             table = data["roots"] if "roots" in data and isinstance(data["roots"], dict) else data

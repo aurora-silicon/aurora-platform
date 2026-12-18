@@ -29,6 +29,17 @@ CHALLENGE_TTL = 120
 MAX_PENDING_CHALLENGES = 1024
 
 
+def _json_object(raw: bytes) -> dict:
+    def unique(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), "duplicate JSON member")
+        return result
+
+    obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    require(isinstance(obj, dict), "expected JSON object")
+    return obj
+
+
 class SepCsrVerifierService:
     """Stateless-policy, single-use-nonce HTTP verifier for SEP CSR boots."""
 
@@ -46,7 +57,7 @@ class SepCsrVerifierService:
         challenge_ttl: int = CHALLENGE_TTL,
     ):
         self.release_dir = Path(release_dir)
-        manifest = json.loads((self.release_dir / "manifest.json").read_bytes())
+        manifest = _json_object((self.release_dir / "manifest.json").read_bytes())
         publisher = (self.release_dir / "publisher.pem").read_bytes()
         corim = (self.release_dir / "release.cbor").read_bytes()
         self.components, self.verdicts = ref.check_sep_csr(manifest, publisher, corim)
@@ -63,12 +74,13 @@ class SepCsrVerifierService:
         self.allow_expired_leaf = allow_expired_leaf
         self.allow_expired_oic_leaf = allow_expired_oic_leaf
         self.now = now
+        require(type(challenge_ttl) is int and challenge_ttl > 0, "invalid challenge TTL")
         self.challenge_ttl = challenge_ttl
 
         # Optional per-release operator pins (approved Stage 1 Mach-O / COIH / device identity /
         # complete event-log digest / extra Stage 2 AURMBL01 components such as prev-stage-0 or initramfs).
         pins_path = self.release_dir / "stage1_pins.json"
-        raw_pins = json.loads(pins_path.read_bytes()) if pins_path.exists() else {}
+        raw_pins = _json_object(pins_path.read_bytes()) if pins_path.exists() else {}
         require(isinstance(raw_pins, dict), "stage1_pins.json must be an object")
         allowed_pin_keys = {
             "expected_coih",
@@ -113,22 +125,24 @@ class SepCsrVerifierService:
         self.approved_stage1_macho = stage1_path.read_bytes() if stage1_path.exists() else None
 
         self._lock = threading.Lock()
-        self._pending: dict[bytes, float] = {}
+        self._pending: dict[bytes, tuple[float, float]] = {}
 
-    def _prune_locked(self, now: float) -> None:
-        expired = [k for k, exp in self._pending.items() if exp <= now]
+    def _prune_locked(self, now: float, elapsed: float) -> None:
+        expired = [k for k, (wall, deadline) in self._pending.items()
+                   if wall <= now or deadline <= elapsed]
         for k in expired:
             del self._pending[k]
 
     def issue_challenge(self) -> dict:
-        now = time.time()
-        require(now < self.expires, "release CoRIM expired")
         nonce = secrets.token_bytes(32)
-        exp = min(now + self.challenge_ttl, float(self.expires))
         with self._lock:
-            self._prune_locked(now)
+            elapsed, now = time.monotonic(), time.time()
+            require(now < self.expires, "release CoRIM expired")
+            exp = min(now + self.challenge_ttl, float(self.expires))
+            self._prune_locked(now, elapsed)
             require(len(self._pending) < MAX_PENDING_CHALLENGES, "challenge queue full")
-            self._pending[nonce] = exp
+            require(nonce not in self._pending, "challenge collision")
+            self._pending[nonce] = (exp, elapsed + (exp - now))
         return {
             "challenge": nonce.hex(),
             "expires": int(exp),
@@ -137,11 +151,9 @@ class SepCsrVerifierService:
         }
 
     def _consume_nonce(self, nonce: bytes) -> bool:
-        now = time.time()
         with self._lock:
-            self._prune_locked(now)
-            exp = self._pending.pop(nonce, None)
-        return exp is not None and exp > now
+            self._prune_locked(time.time(), time.monotonic())
+            return self._pending.pop(nonce, None) is not None
 
     def appraise(self, body: dict) -> tuple[int, dict]:
         try:
@@ -224,6 +236,9 @@ class SepCsrVerifierService:
             **self.verify_pins,
         )
 
+        if time.time() >= self.expires:
+            return 403, {"decision": "REJECT", "reason": "release CoRIM expired"}
+
         if (
             res.accepted
             and res.verdict == sep_verifier.Verdict.ACCEPT
@@ -269,7 +284,7 @@ class SepCsrVerifierService:
                 require(0 < length <= MAX_BODY, "body size out of bounds")
                 raw = environ["wsgi.input"].read(length)
                 require(len(raw) == length, "truncated body")
-                body = json.loads(raw)
+                body = _json_object(raw)
             except Exception as exc:
                 status, payload = 400, {"decision": "REJECT", "reason": f"bad request: {exc}"}
             else:
@@ -285,7 +300,7 @@ class SepCsrVerifierService:
             404: "404 Not Found",
             503: "503 Service Unavailable",
         }
-        start_response(reasons[status], [("Content-Type", "application/json"), ("Content-Length", str(len(data)))])
+        start_response(reasons[status], [("Content-Type", "application/json"), ("Content-Length", str(len(data))), ("Cache-Control", "no-store")])
         return [data]
 
 
