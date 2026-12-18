@@ -27,7 +27,11 @@ userspace (`nvidia_icd.json`, `10_nvidia.json`, `nvidia-drm_gbm.so`,
   `__EGL_VENDOR_LIBRARY_FILENAMES`, `GBM_BACKEND`, `AQ_DRM_DEVICES`, and
   `KWIN_DRM_DEVICES` (NVIDIA primary card first, followed by remaining
   display-capable DRM cards so KDE Plasma KWin presents zero-copy on eGPU
-  monitors while keeping built-in/Mac displays usable). When x86_64 Wine NGX
+  monitors while keeping built-in/Mac displays usable). If KWin's device list
+  includes an `apple-drm` card with connectors, the generator lists a readable
+  `50_mesa.json` after `10_nvidia.json` so KWin can open the Apple render node.
+  This EGL list applies to all clients inheriting the environment. Vulkan, GLX
+  and GBM selection stay unchanged. When x86_64 Wine NGX
   DLLs (`<nvidia_lib_dir>/nvidia/wine/nvngx.dll`) are installed, they also
   export `NVIDIA_WINE_DLL_DIR`, `PROTON_ENABLE_NVAPI=1`, and
   `DXVK_ENABLE_NVAPI=1`. Aurora-owned overrides are cleared cleanly when

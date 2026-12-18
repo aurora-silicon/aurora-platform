@@ -187,6 +187,21 @@ for candidate in \
   fi
 done
 if [[ -n "$EGL" ]]; then
+  # KWin needs a render device for the Apple display controller too.
+  # Keep NVIDIA first and leave Vulkan and the primary GPU unchanged.
+  for card in "$SYSFS_ROOT"/class/drm/card[0-9]*; do
+    name=${card##*/}
+    [[ "$name" =~ ^card[0-9]+$ && -L "$card/device/driver" ]] || continue
+    [[ "$(readlink -f "$card/device/driver" || true)" == */apple-drm ]] || continue
+    has_drm_connector "$name" || continue
+    for mesa in "$USR_ROOT/share/glvnd/egl_vendor.d/50_mesa.json" "$ETC_ROOT/glvnd/egl_vendor.d/50_mesa.json"; do
+      if [[ -f "$mesa" && -r "$mesa" ]]; then
+        EGL+=":$mesa"
+        break
+      fi
+    done
+    break
+  done
   printf 'AURORA_EGPU_EGL_FILENAMES=%s\n' "$EGL"
   printf '__EGL_VENDOR_LIBRARY_FILENAMES=%s\n' "$EGL"
 fi
