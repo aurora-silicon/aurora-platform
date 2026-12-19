@@ -2182,6 +2182,157 @@ class ParsedMeasuredBootLog:
     entries: Tuple[MblEntry, ...]
 
 
+STAGE1_SIG_ALG_NONE = 0
+STAGE1_SIG_ALG_ED25519 = 1
+STAGE1_SIG_ALG_HYBRID_MLDSA65 = 2
+STAGE1_SIG_ALG_NAMES: Dict[int, str] = {
+    STAGE1_SIG_ALG_NONE: "none",
+    STAGE1_SIG_ALG_ED25519: "ed25519",
+    STAGE1_SIG_ALG_HYBRID_MLDSA65: "ed25519+ml-dsa-65",
+}
+_STAGE1_ALG_TOKENS: Dict[str, int] = {
+    "0": STAGE1_SIG_ALG_NONE,
+    "none": STAGE1_SIG_ALG_NONE,
+    "1": STAGE1_SIG_ALG_ED25519,
+    "ed25519": STAGE1_SIG_ALG_ED25519,
+    "aursig01": STAGE1_SIG_ALG_ED25519,
+    "2": STAGE1_SIG_ALG_HYBRID_MLDSA65,
+    "ed25519+ml-dsa-65": STAGE1_SIG_ALG_HYBRID_MLDSA65,
+    "hybrid-mldsa65": STAGE1_SIG_ALG_HYBRID_MLDSA65,
+    "aursig02": STAGE1_SIG_ALG_HYBRID_MLDSA65,
+}
+SECBOOT_VERDICT_TO_CODE: Dict[str, int] = {
+    "verified": 0,
+    "bad-sig": 1,
+    "bad-hash": 2,
+    "unknown-key": 3,
+    "rollback": 4,
+    "unsigned": 5,
+    "measured": 6,
+    "test-key": 7,
+}
+_PREV_STAGE_LABEL_RE = re.compile(r"\Aprev-stage-[0-9]+\Z")
+_HEX16_RE = re.compile(r"\A[0-9a-f]{16}\Z")
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_UINT_RE = re.compile(r"\A(?:0|[1-9][0-9]*)\Z")
+
+
+@dataclass(frozen=True)
+class PrevStageEvidence:
+    """Parsed ``chosen/aurora,measure-N`` (``prev-stage-N``) hand-off evidence string."""
+
+    stage: str
+    policy: str
+    component: str
+    verdict: str
+    verdict_code: int
+    key_id: str
+    security_version: int
+    sha256: str
+    sig_alg: int
+    alg_explicit: bool
+    raw: str
+
+    @property
+    def is_pq_hybrid(self) -> bool:
+        return self.sig_alg == STAGE1_SIG_ALG_HYBRID_MLDSA65
+
+    @property
+    def sig_alg_name(self) -> str:
+        return STAGE1_SIG_ALG_NAMES[self.sig_alg]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "stage": self.stage,
+            "policy": self.policy,
+            "component": self.component,
+            "verdict": self.verdict,
+            "verdict_code": self.verdict_code,
+            "key_id": self.key_id,
+            "security_version": self.security_version,
+            "sha256": self.sha256,
+            "sig_alg": self.sig_alg,
+            "sig_alg_name": self.sig_alg_name,
+            "alg_explicit": self.alg_explicit,
+            "pq_verified": self.is_pq_hybrid and self.verdict_code == 0,
+        }
+
+
+def parse_prev_stage_evidence(raw: Union[str, bytes]) -> PrevStageEvidence:
+    """Parse a 7-field (b21/b22) or 8-field (b23 PQ-tagged) ``prev-stage-N`` evidence string."""
+    if isinstance(raw, (bytes, bytearray)):
+        if b"\x00" in raw:
+            raise ValueError("prev-stage evidence must not contain NUL bytes")
+        try:
+            text = bytes(raw).decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise ValueError("prev-stage evidence must be ASCII") from exc
+    elif isinstance(raw, str):
+        if "\x00" in raw or not raw.isascii():
+            raise ValueError("prev-stage evidence must be NUL-free ASCII")
+        text = raw
+    else:
+        raise ValueError("prev-stage evidence must be str or bytes")
+
+    fields = text.split(";")
+    if len(fields) not in (7, 8):
+        raise ValueError(f"Expected 7 or 8 semicolon-separated prev-stage fields, got {len(fields)}")
+    stage, policy, component, verdict, key_id, secver_s, sha256_s = fields[:7]
+    if not stage or not all(32 < ord(ch) < 127 for ch in stage):
+        raise ValueError(f"Invalid prev-stage stage field: {stage!r}")
+    if policy not in ("off", "audit", "enforce"):
+        raise ValueError(f"Invalid prev-stage policy field: {policy!r}")
+    if component != "next-stage":
+        raise ValueError(f"Unexpected prev-stage component: {component!r}")
+    verdict_code = SECBOOT_VERDICT_TO_CODE.get(verdict)
+    if verdict_code is None:
+        raise ValueError(f"Unknown prev-stage verdict: {verdict!r}")
+    if _HEX16_RE.fullmatch(key_id) is None:
+        raise ValueError(f"Invalid prev-stage key_id: {key_id!r}")
+    if _UINT_RE.fullmatch(secver_s) is None:
+        raise ValueError(f"Invalid prev-stage security_version: {secver_s!r}")
+    secver = int(secver_s, 10)
+    if secver >= (1 << 32):
+        raise ValueError(f"prev-stage security_version out of uint32 range: {secver}")
+    if _HEX64_RE.fullmatch(sha256_s) is None:
+        raise ValueError(f"Invalid prev-stage sha256: {sha256_s!r}")
+
+    unsigned_verdict = verdict in ("unsigned", "measured")
+    if len(fields) == 7:
+        alg_explicit = False
+        if unsigned_verdict:
+            if key_id != "0" * 16:
+                raise ValueError("Unsigned/measured prev-stage evidence must have all-zero key_id")
+            sig_alg = STAGE1_SIG_ALG_NONE
+        else:
+            sig_alg = STAGE1_SIG_ALG_ED25519
+    else:
+        alg_explicit = True
+        alg_tok = fields[7].lower()
+        if alg_tok not in _STAGE1_ALG_TOKENS:
+            raise ValueError(f"Unknown prev-stage signature algorithm: {fields[7]!r}")
+        sig_alg = _STAGE1_ALG_TOKENS[alg_tok]
+        if unsigned_verdict:
+            if sig_alg != STAGE1_SIG_ALG_NONE or key_id != "0" * 16:
+                raise ValueError("Unsigned/measured prev-stage evidence cannot declare a signing algorithm or key_id")
+        elif sig_alg == STAGE1_SIG_ALG_NONE:
+            raise ValueError(f"Signed verdict {verdict!r} cannot declare alg=none")
+
+    return PrevStageEvidence(
+        stage=stage,
+        policy=policy,
+        component=component,
+        verdict=verdict,
+        verdict_code=verdict_code,
+        key_id=key_id,
+        security_version=secver,
+        sha256=sha256_s,
+        sig_alg=sig_alg,
+        alg_explicit=alg_explicit,
+        raw=text,
+    )
+
+
 def parse_measured_boot_log(blob: bytes) -> ParsedMeasuredBootLog:
     """Check AURMBL01 framing and replay. Only the signed SEP slot authenticates the result."""
     if len(blob) < _MBL_HEADER.size:
@@ -2218,6 +2369,11 @@ def parse_measured_boot_log(blob: bytes) -> ParsedMeasuredBootLog:
 def _appraise_log(
     blob: bytes, slot: ParsedSealedHash, components: Mapping[str, bytes], verdicts: Mapping[str, int],
     expected_event_sequence: Optional[Sequence[MblEntry]] = None,
+    *,
+    prev_stage_evidence: Optional[Mapping[str, Union[str, bytes]]] = None,
+    require_pq_stage1: bool = False,
+    min_stage2_security_version: Optional[int] = None,
+    allowed_stage1_key_ids: Optional[Collection[str]] = None,
 ) -> Dict[str, Any]:
     log = parse_measured_boot_log(blob)
     if log.slot_uuid != slot.uuid or log.slot_flags != slot.flags or not hmac.compare_digest(log.final_digest, slot.digest):
@@ -2239,13 +2395,113 @@ def _appraise_log(
             raise ValueError(f"Unexpected SHA-384 for {name!r}")
         if not _is_strict_int(verdicts[name]) or by_name[name].verdict != verdicts[name]:
             raise ValueError(f"Unexpected verdict for {name!r}")
-    return {
+
+    if min_stage2_security_version is not None:
+        if not _is_strict_int(min_stage2_security_version) or not (0 <= min_stage2_security_version < (1 << 32)):
+            raise ValueError("min_stage2_security_version must be a uint32 integer")
+
+    allowed_key_id_set: Optional[frozenset[str]] = None
+    if allowed_stage1_key_ids is not None:
+        if isinstance(allowed_stage1_key_ids, (str, bytes)) or not isinstance(allowed_stage1_key_ids, Collection):
+            raise ValueError("allowed_stage1_key_ids must be a non-empty collection of 16-hex key IDs")
+        norm_kids: List[str] = []
+        for kid in allowed_stage1_key_ids:
+            if not isinstance(kid, str) or _HEX16_RE.fullmatch(kid.lower()) is None:
+                raise ValueError(f"Invalid Stage 1 key_id in allowlist: {kid!r}")
+            norm_kids.append(kid.lower())
+        if not norm_kids:
+            raise ValueError("allowed_stage1_key_ids must be non-empty")
+        allowed_key_id_set = frozenset(norm_kids)
+
+    mbl_prev_labels = sorted(
+        (name for name in by_name if _PREV_STAGE_LABEL_RE.fullmatch(name)),
+        key=lambda s: int(s.split("-")[-1]),
+    )
+
+    parsed_prev: Dict[str, PrevStageEvidence] = {}
+    if prev_stage_evidence is not None:
+        if not isinstance(prev_stage_evidence, Mapping):
+            raise ValueError("prev_stage_evidence must be a mapping of prev-stage-N labels to raw strings")
+        for label, raw_ev in prev_stage_evidence.items():
+            if not isinstance(label, str) or _PREV_STAGE_LABEL_RE.fullmatch(label) is None:
+                raise ValueError(f"Invalid prev-stage evidence label: {label!r}")
+            if label not in by_name:
+                raise ValueError(f"prev-stage evidence supplied for absent AURMBL01 entry {label!r}")
+            ev = parse_prev_stage_evidence(raw_ev)
+            ev_sha384 = hashlib.sha384(ev.raw.encode("ascii")).digest()
+            if not hmac.compare_digest(ev_sha384, by_name[label].component_sha384):
+                raise ValueError(f"SHA-384 mismatch binding {label!r} evidence to AURMBL01")
+            if ev.verdict_code != by_name[label].verdict:
+                raise ValueError(
+                    f"Verdict mismatch binding {label!r} evidence ({ev.verdict_code}) "
+                    f"to AURMBL01 ({by_name[label].verdict})"
+                )
+            parsed_prev[label] = ev
+
+    need_prev_policy = bool(
+        require_pq_stage1
+        or min_stage2_security_version is not None
+        or allowed_key_id_set is not None
+    )
+    if need_prev_policy:
+        if "prev-stage-0" not in by_name:
+            raise ValueError("Stage 1 PQ/rollback/key policy requires prev-stage-0 measurement in AURMBL01")
+        missing_ev = [lbl for lbl in mbl_prev_labels if lbl not in parsed_prev]
+        if missing_ev:
+            raise ValueError(f"Missing authenticated prev-stage evidence for: {', '.join(missing_ev)}")
+        for lbl in mbl_prev_labels:
+            ev = parsed_prev[lbl]
+            if require_pq_stage1:
+                if ev.verdict_code != 0:
+                    raise ValueError(
+                        f"PQ Stage 1 policy rejected {lbl!r} with non-verified verdict {ev.verdict!r}"
+                    )
+                if not ev.is_pq_hybrid:
+                    raise ValueError(
+                        f"PQ Stage 1 policy rejected classic/unauthenticated {lbl!r} "
+                        f"(sig_alg={ev.sig_alg}/{ev.sig_alg_name}; require alg=2 ed25519+ml-dsa-65)"
+                    )
+            if min_stage2_security_version is not None and ev.security_version < min_stage2_security_version:
+                raise ValueError(
+                    f"Stage 1 rollback rejected on {lbl!r}: security_version ({ev.security_version}) "
+                    f"< minimum ({min_stage2_security_version})"
+                )
+            if allowed_key_id_set is not None and ev.key_id not in allowed_key_id_set:
+                raise ValueError(f"Stage 1 key_id {ev.key_id!r} on {lbl!r} is not in allowed_stage1_key_ids")
+
+    stage1_entry = by_name.get("stage1-info")
+    all_prev_covered = bool(mbl_prev_labels) and all(lbl in parsed_prev for lbl in mbl_prev_labels)
+    ordered_prev = [parsed_prev[lbl] for lbl in mbl_prev_labels if lbl in parsed_prev]
+    eff_alg = min((ev.sig_alg for ev in ordered_prev), default=None) if all_prev_covered else None
+    stage1_info: Dict[str, Any] = {
+        "present": stage1_entry is not None,
+        "verdict": stage1_entry.verdict if stage1_entry is not None else None,
+        "sha384": stage1_entry.component_sha384.hex() if stage1_entry is not None else None,
+        "prev_stage_labels": mbl_prev_labels,
+        "prev_stage_count": len(mbl_prev_labels),
+        "prev_stage_evidence_verified": all_prev_covered,
+        "sig_alg": eff_alg,
+        "sig_alg_name": STAGE1_SIG_ALG_NAMES[eff_alg] if eff_alg is not None else None,
+        "pq_verified": bool(
+            all_prev_covered and ordered_prev and all(ev.is_pq_hybrid and ev.verdict_code == 0 for ev in ordered_prev)
+        ),
+        "pq_policy_required": bool(require_pq_stage1),
+        "min_security_version": min((ev.security_version for ev in ordered_prev), default=None),
+        "key_ids": [ev.key_id for ev in ordered_prev],
+        "policies": [ev.policy for ev in ordered_prev],
+    }
+
+    result: Dict[str, Any] = {
         "slot_uuid": slot.uuid.hex(),
         "flags": slot.flags,
         "digest": slot.digest.hex(),
         "event_count": len(log.entries),
         "checked_components": list(components),
+        "stage1_info": stage1_info,
     }
+    if parsed_prev:
+        result["prev_stages"] = {lbl: parsed_prev[lbl].to_dict() for lbl in sorted(parsed_prev)}
+    return result
 
 
 @dataclass
@@ -2895,6 +3151,10 @@ def verify_stage1_attestation(
     expected_components: Optional[Mapping[str, bytes]] = None,
     required_verdicts: Optional[Mapping[str, int]] = None,
     require_sealed_hashes_bound: bool = False,
+    prev_stage_evidence: Optional[Mapping[str, Union[str, bytes]]] = None,
+    require_pq_stage1: bool = False,
+    min_stage2_security_version: Optional[int] = None,
+    allowed_stage1_key_ids: Optional[Collection[str]] = None,
 ) -> VerificationResult:
     """Verify a SEP Stage 1 attestation end-to-end against all 5 verification gates.
 
@@ -2939,6 +3199,8 @@ def verify_stage1_attestation(
         event_log_bytes is not None or expected_event_log_digest is not None
         or expected_event_sequence is not None
         or expected_components is not None or required_verdicts is not None or require_sealed_hashes_bound
+        or prev_stage_evidence is not None or require_pq_stage1
+        or min_stage2_security_version is not None or allowed_stage1_key_ids is not None
     ):
         gates["measured_boot"] = False
     errors: List[str] = []
@@ -3763,7 +4025,15 @@ def verify_stage1_attestation(
             return fail(Verdict.REJECT_CSR_INVALID, "Measured boot requires a log and component digest/verdict policy")
         try:
             appraisal = _appraise_log(
-                event_log_bytes, slot, expected_components, required_verdicts, expected_event_sequence
+                event_log_bytes,
+                slot,
+                expected_components,
+                required_verdicts,
+                expected_event_sequence,
+                prev_stage_evidence=prev_stage_evidence,
+                require_pq_stage1=require_pq_stage1,
+                min_stage2_security_version=min_stage2_security_version,
+                allowed_stage1_key_ids=allowed_stage1_key_ids,
             )
         except ValueError as exc:
             return fail(Verdict.REJECT_CSR_EVENT_LOG_MISMATCH, str(exc))
@@ -3825,6 +4095,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_full.add_argument("--require-component", action="append", metavar="NAME:VERDICT:SHA384",
                         help="Required component, numeric verdict and approved SHA-384 hex (repeatable)")
     p_full.add_argument("--require-sealed-hashes-bound", action="store_true", help="Require keyOptions bit 8")
+    p_full.add_argument("--prev-stage-evidence", action="append", metavar="LABEL=VALUE",
+                        help="Raw prev-stage-N evidence string authenticated against AURMBL01 SHA-384 (repeatable)")
+    p_full.add_argument("--require-pq-stage1", action="store_true",
+                        help="Require hybrid alg=2 (Ed25519 + ML-DSA-65) verified prev-stage-N evidence")
+    p_full.add_argument("--min-stage2-security-version", type=int, default=None,
+                        help="Minimum Stage 1->Stage 2 security_version required on prev-stage-N evidence")
+    p_full.add_argument("--allowed-stage1-key-id", action="append", metavar="HEX16",
+                        help="Allowlisted 16-hex Stage 1 key_id for prev-stage-N evidence (repeatable)")
     p_full.add_argument("--lpol", type=Path, required=True, help="LocalPolicy IM4M")
     p_full.add_argument("--fuos", type=Path, default=None, help="Optional fuos.im4m (pair with --im4p-prefix & --stage1)")
     p_full.add_argument("--im4p-prefix", type=Path, default=None)
@@ -4071,6 +4349,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 verdicts[name] = int(verdict, 0)
             except ValueError as exc:
                 p.error(f"invalid --require-component: {exc}")
+        prev_ev: Dict[str, str] = {}
+        for item in args.prev_stage_evidence or []:
+            label, sep, val = item.partition("=")
+            if not sep or not label or label in prev_ev:
+                p.error("invalid --prev-stage-evidence (expected unique LABEL=VALUE)")
+            prev_ev[label] = val
         res = verify_stage1_attestation(
             device_cert_chain_ders=_load_certs_from_file(args.cert),
             device_cert_kind=args.cert_kind,
@@ -4080,6 +4364,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             expected_components=components or None,
             required_verdicts=verdicts or None,
             require_sealed_hashes_bound=args.require_sealed_hashes_bound,
+            prev_stage_evidence=prev_ev or None,
+            require_pq_stage1=args.require_pq_stage1,
+            min_stage2_security_version=args.min_stage2_security_version,
+            allowed_stage1_key_ids=args.allowed_stage1_key_id or None,
             expected_nonce=bytes.fromhex(args.nonce_hex),
             local_policy_im4m=args.lpol.read_bytes(),
             trust_anchors=args.trust_anchors,

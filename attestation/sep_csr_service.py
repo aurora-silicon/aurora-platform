@@ -51,6 +51,8 @@ class SepCsrVerifierService:
         trust_anchors=None,
         require_sealed_hashes_bound: bool = False,
         require_exact_components: bool = True,
+        require_pq_stage1: bool = False,
+        min_stage2_security_version: int | None = None,
         allow_expired_leaf: bool = False,
         allow_expired_oic_leaf: bool = False,
         now=None,
@@ -60,7 +62,9 @@ class SepCsrVerifierService:
         manifest = _json_object((self.release_dir / "manifest.json").read_bytes())
         publisher = (self.release_dir / "publisher.pem").read_bytes()
         corim = (self.release_dir / "release.cbor").read_bytes()
-        self.components, self.verdicts = ref.check_sep_csr(manifest, publisher, corim)
+        self.components, self.verdicts, self.stage1_policy = ref.check_sep_csr_policy(
+            manifest, publisher, corim
+        )
         self.release = manifest["release"]
         self.expires = manifest["expires"]
 
@@ -71,6 +75,29 @@ class SepCsrVerifierService:
             self.trust_anchors = sep_verifier.load_trust_anchors(Path(trust_anchors_path))
         self.require_sealed_hashes_bound = require_sealed_hashes_bound
         self.require_exact_components = require_exact_components
+        corim_pq = bool(self.stage1_policy and self.stage1_policy.get("require_pq"))
+        self.require_pq_stage1 = bool(require_pq_stage1 or corim_pq)
+        corim_min_sv = (
+            self.stage1_policy.get("min_security_version")
+            if self.stage1_policy and "min_security_version" in self.stage1_policy
+            else None
+        )
+        if min_stage2_security_version is not None:
+            require(
+                type(min_stage2_security_version) is int and 0 <= min_stage2_security_version < (1 << 32),
+                "bad min_stage2_security_version",
+            )
+        if corim_min_sv is not None and min_stage2_security_version is not None:
+            self.min_stage2_security_version = max(corim_min_sv, min_stage2_security_version)
+        else:
+            self.min_stage2_security_version = (
+                corim_min_sv if corim_min_sv is not None else min_stage2_security_version
+            )
+        self.allowed_stage1_key_ids = (
+            tuple(self.stage1_policy["allowed_key_ids"])
+            if self.stage1_policy and "allowed_key_ids" in self.stage1_policy
+            else None
+        )
         self.allow_expired_leaf = allow_expired_leaf
         self.allow_expired_oic_leaf = allow_expired_oic_leaf
         self.now = now
@@ -192,10 +219,20 @@ class SepCsrVerifierService:
                 attest_der = b64_from(csr_obj, "oska_dak_b64")
                 local_policy = b64_from(csr_obj, "booted_local_policy_b64")
                 mbl_bytes = b64_from(csr_obj, "measured_boot_log_b64")
+                raw_prev = body.get("prev_stage_evidence")
+                if raw_prev is None:
+                    raw_prev = csr_obj.get("prev_stage_evidence")
             else:
                 attest_der = b64_from(body, "attestation")
                 local_policy = b64_from(body, "local_policy")
                 mbl_bytes = b64_from(body, "measured_boot_log")
+                raw_prev = body.get("prev_stage_evidence")
+            prev_stage_evidence = None
+            if raw_prev is not None:
+                require(isinstance(raw_prev, dict), "prev_stage_evidence must be an object")
+                for pk, pv in raw_prev.items():
+                    require(isinstance(pk, str) and isinstance(pv, str), "prev_stage_evidence entries must be strings")
+                prev_stage_evidence = raw_prev
             fuos_im4m = b64_from(body, "fuos_im4m") if body.get("fuos_im4m") is not None else None
             im4p_prefix = b64_from(body, "im4p_prefix") if body.get("im4p_prefix") is not None else None
             im4p_payp = b64_from(body, "im4p_payp") if body.get("im4p_payp") is not None else b""
@@ -230,6 +267,10 @@ class SepCsrVerifierService:
             expected_components=self.components,
             required_verdicts=self.verdicts,
             require_sealed_hashes_bound=self.require_sealed_hashes_bound,
+            prev_stage_evidence=prev_stage_evidence,
+            require_pq_stage1=self.require_pq_stage1,
+            min_stage2_security_version=self.min_stage2_security_version,
+            allowed_stage1_key_ids=self.allowed_stage1_key_ids,
             allow_expired_leaf=self.allow_expired_leaf,
             allow_expired_oic_leaf=self.allow_expired_oic_leaf,
             now=self.now,
@@ -245,13 +286,16 @@ class SepCsrVerifierService:
             and res.gates.get("measured_boot") is True
             and not res.errors
         ):
+            mb = res.details.get("measured_boot", {})
             return 200, {
                 "decision": "ACCEPT",
                 "release": self.release,
                 "profile": ref.SEP_CSR_PROFILE,
                 "checked_components": sorted(self.components),
                 "sealed_hashes_bound_required": self.require_sealed_hashes_bound,
-                "measured_boot": res.details.get("measured_boot", {}),
+                "require_pq_stage1": self.require_pq_stage1,
+                "stage1_info": mb.get("stage1_info", {}),
+                "measured_boot": mb,
             }
         return 403, {
             "decision": "REJECT",
@@ -272,7 +316,10 @@ class SepCsrVerifierService:
                 "release": self.release,
                 "profile": ref.SEP_CSR_PROFILE,
                 "expires": self.expires,
+                "require_pq_stage1": self.require_pq_stage1,
             }
+            if self.stage1_policy is not None:
+                payload["stage1_policy"] = self.stage1_policy
         elif method == "POST" and path == "/challenge":
             try:
                 status, payload = 200, self.issue_challenge()
@@ -311,11 +358,15 @@ def main():
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8089)
     p.add_argument("--require-sealed-hashes-bound", action="store_true")
+    p.add_argument("--require-pq-stage1", action="store_true")
+    p.add_argument("--min-stage2-security-version", type=int, default=None)
     args = p.parse_args()
     svc = SepCsrVerifierService(
         args.release_dir,
         trust_anchors_path=args.trust_anchors,
         require_sealed_hashes_bound=args.require_sealed_hashes_bound,
+        require_pq_stage1=args.require_pq_stage1,
+        min_stage2_security_version=args.min_stage2_security_version,
     )
     with make_server(args.host, args.port, svc.app) as httpd:
         httpd.serve_forever()
