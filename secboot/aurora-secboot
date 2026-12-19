@@ -1041,7 +1041,8 @@ def cmd_uki_build(sysobj, cfg, args):
             run(argv + ['--output', final])
         with open(final, 'rb') as f:
             os.fsync(f.fileno())
-        if active and (not is_uki(final) or verdict(final, cert) != 'verified'):
+        # Check the staged file before replacing any previously signed image.
+        if sign and (not is_uki(final) or verdict(final, cert) != 'verified'):
             raise Refusal('the new UKI did not verify with the owner certificate.')
         os.chmod(final, 0o600 if retained else 0o644)
 

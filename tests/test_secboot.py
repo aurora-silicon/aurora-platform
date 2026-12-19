@@ -594,6 +594,22 @@ class UkiTests(TempCase):
         self.assertEqual(list(fx.uki().parent.iterdir()), [fx.uki()])
         self.assertEqual(list(scratch.iterdir()), [])
 
+    def test_verification_failure_preserves_signed_esp_image(self):
+        fx = self.fixture()
+        fx.run('keys', 'create').check_returncode()
+        fx.run('uki', 'build', KVER).check_returncode()
+        previous = fx.uki().read_bytes()
+        (fx.root / 'etc/kernel/cmdline').write_text('root=UUID=x ro quiet\n')
+        scratch = fx.base / 'scratch'
+        scratch.mkdir()
+        (fx.bin / 'sbverify').write_text(f'#!{sys.executable}\nimport sys\nsys.exit(1)\n')
+        r = fx.run('uki', 'build', KVER, env={**fx.env, 'TMPDIR': str(scratch)})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('did not verify', r.stderr)
+        self.assertEqual(fx.uki().read_bytes(), previous)
+        self.assertEqual(list(fx.uki().parent.iterdir()), [fx.uki()])
+        self.assertEqual(list(scratch.iterdir()), [])
+
     def test_failed_ukify_leaves_no_temporary_files(self):
         fx = self.fixture()
         (fx.bin / 'ukify').write_text(f'#!{sys.executable}\nimport sys\nsys.stderr.write("boom\\n")\nsys.exit(3)\n')
