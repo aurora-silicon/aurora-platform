@@ -93,6 +93,18 @@ class BootSafetyTests(unittest.TestCase):
         self.assertIn("not spent", _abnormal({"trial": {"marker": "armed"}}, {"ok": 1}, 90.0, 240))
 
 
+class VmCmdlineTests(unittest.TestCase):
+    def test_vm_device_timeout_is_raised(self) -> None:
+        from types import SimpleNamespace
+
+        from qa.firstboot.vm_runner import _build_vm_cmdline
+
+        disk = SimpleNamespace(image_root_uuid="r0", root_uuid="r1", boot_uuid="b1", esp_serial="E1",
+                               orig_root_bytes=1)
+        line = _build_vm_cmdline("quiet", disk, boot_num=1, budget=420)
+        self.assertIn("systemd.default_device_timeout_sec=300", line.split())
+
+
 class ReceiptTests(unittest.TestCase):
     def test_receipt_passes_only_measured_families(self) -> None:
         from qa.firstboot.receipt import REQUIRED_CHIP_FAMILIES, build_receipt
