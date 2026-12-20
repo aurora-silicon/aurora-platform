@@ -458,7 +458,9 @@ def run_vm_qa(
             b2_failures_extra.append(
                 f"boot 2 cmdline still references image root UUID {disk.image_root_uuid}"
             )
-        if disk.root_uuid not in boot2_artifacts.cmdline:
+        # A cmdline that names Root by fstab (NixOS root=fstab) carries no UUID to check.
+        names_root_by_uuid = "root=UUID=" in boot2_artifacts.cmdline or "root=PARTUUID=" in boot2_artifacts.cmdline
+        if names_root_by_uuid and disk.root_uuid not in boot2_artifacts.cmdline:
             b2_failures_extra.append(
                 f"boot 2 cmdline missing new root UUID {disk.root_uuid}: {boot2_artifacts.cmdline}"
             )

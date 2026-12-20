@@ -123,6 +123,20 @@ class VmCmdlineTests(unittest.TestCase):
         self.assertIn("systemd.default_device_timeout_sec=300", line.split())
 
 
+class FallbackReportTests(unittest.TestCase):
+    def test_grow_is_judged_from_sizes_when_the_flag_is_missing(self) -> None:
+        base = {"boot_num": 1, "boot_seconds": 83.0, "page_size": 16384, "graphical_target_active": True,
+                "display_manager_active": True, "plymouth_seen": True, "failed_units_raw": ""}
+        grown = dict(base, orig_root_bytes=24149753856, root_size_bytes=26297237504)
+        same = dict(base, orig_root_bytes=24149753856, root_size_bytes=24149753856)
+        ok = evaluate_boot_report(grown, expect_root_uuid="", expect_boot_uuid="", expect_esp_serial="",
+                                  boot_num=1, budget_seconds=900, require_grow=True, require_ids_applied=False)
+        bad = evaluate_boot_report(same, expect_root_uuid="", expect_boot_uuid="", expect_esp_serial="",
+                                   boot_num=1, budget_seconds=900, require_grow=True, require_ids_applied=False)
+        self.assertFalse([f for f in ok.failures if "did not grow" in f])
+        self.assertTrue([f for f in bad.failures if "did not grow" in f])
+
+
 class MatrixPowercutTests(unittest.TestCase):
     def test_not_applicable_powercut_is_not_counted(self) -> None:
         res = {"mode": "vm", "profile": "nixos-kde", "release_tag": "payload-nixos-kde-1", "passed": True,

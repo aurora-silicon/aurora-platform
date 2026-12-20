@@ -123,7 +123,15 @@ def evaluate_boot_report(
         failures.append(f"boot {boot_num}: /boot/aurora/install-ids.applied missing new root UUID")
 
     if require_grow and boot_num == 1:
-        if not report.get("root_grew"):
+        grew = report.get("root_grew")
+        if grew is None:
+            # The fallback collector (guest without python3, e.g. NixOS) records the
+            # sizes but not the flag.
+            try:
+                grew = int(report.get("root_size_bytes") or 0) > int(report.get("orig_root_bytes") or 0) > 0
+            except (TypeError, ValueError):
+                grew = False
+        if not grew:
             failures.append(
                 f"boot 1: root filesystem did not grow (orig={report.get('orig_root_bytes')}, "
                 f"got={report.get('root_size_bytes')})"
