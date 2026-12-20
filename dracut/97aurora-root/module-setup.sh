@@ -5,7 +5,7 @@ depends() { echo 'systemd crypt btrfs'; }
 install() {
   local binary unit keyctl layout=${AURORA_IMAGE_LAYOUT:-/etc/aurora/image-layout}
   for binary in bash cryptsetup btrfs blkid lsblk awk findmnt mount umount readlink stat modprobe \
-    mkdir chmod dd date cat cp mv sync install grep sed kill sleep tr; do
+    mkdir rmdir mktemp chmod dd date cat cp mv sync install grep sed kill sleep tr; do
     inst_binary "$(command -v "$binary")" || return 1
   done
   # Per-install IDs on the first boot (aurora-initrd-root). Without them the
