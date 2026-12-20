@@ -405,6 +405,7 @@ def _build_hw_cmdline(
         f"aurora.qa.expect_boot={disk.boot_uuid}",
         f"aurora.qa.expect_esp={disk.esp_serial}",
         f"aurora.qa.orig_root_bytes={disk.orig_root_bytes}",
+        f"aurora.qa.install_ids={1 if getattr(disk, 'install_ids', True) else 0}",
         # BOOT-SAFETY step 3: PID 1 never takes over the adopted trial watchdog;
         # the kernel feeds it only until open_timeout, so a userspace hang resets.
         "panic=10",

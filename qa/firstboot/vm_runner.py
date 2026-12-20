@@ -118,6 +118,7 @@ def _build_vm_cmdline(
         f"aurora.qa.expect_boot={disk.boot_uuid}",
         f"aurora.qa.expect_esp={disk.esp_serial}",
         f"aurora.qa.orig_root_bytes={disk.orig_root_bytes}",
+        f"aurora.qa.install_ids={1 if getattr(disk, 'install_ids', True) else 0}",
         # TCG on a loaded build host can delay udev coldplug past the default
         # 90 s device timeout (seen 12-21 at load ~200). The lab-Mac leg keeps the
         # real default, so this only removes host-load noise from the VM leg.

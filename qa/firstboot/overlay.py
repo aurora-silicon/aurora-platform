@@ -385,7 +385,8 @@ if [ "$WATCHDOG_MODE" = "0" ]; then
       # aurora-firstboot logs via logger -t aurora-firstboot, so query tag OR unit separately.
       if { journalctl -b -t aurora-firstboot --no-pager 2>/dev/null; journalctl -b -u aurora-firstboot.service --no-pager 2>/dev/null; } | grep -q 'first-boot mode: text'; then
         OOBE_MODE="text"
-        if [ -r /boot/aurora/install-ids.applied ]; then
+        # A payload without aurora_install_ids never writes install-ids.applied.
+        if [ -r /boot/aurora/install-ids.applied ] || grep -qw 'aurora.qa.install_ids=0' /proc/cmdline; then
           cur_root_b=$(df -B1 --output=size / 2>/dev/null | tail -n 1 | tr -dc '0-9' || echo 0)
           if [ "$BOOT_NUM" != "1" ] || [ "${ORIG_ROOT_BYTES:-0}" = "0" ] || [ "${cur_root_b:-0}" -gt $((ORIG_ROOT_BYTES + 134217728)) ]; then
             OOBE_READY=1

@@ -121,6 +121,9 @@ class VmCmdlineTests(unittest.TestCase):
                                orig_root_bytes=1)
         line = _build_vm_cmdline("quiet", disk, boot_num=1, budget=420)
         self.assertIn("systemd.default_device_timeout_sec=300", line.split())
+        self.assertIn("aurora.qa.install_ids=1", line.split())
+        no_ids = SimpleNamespace(**{**vars(disk), "install_ids": False})
+        self.assertIn("aurora.qa.install_ids=0", _build_vm_cmdline("quiet", no_ids, boot_num=1, budget=420).split())
 
 
 class ReleaseCompletenessTests(unittest.TestCase):
