@@ -19,6 +19,7 @@ KBD_MODEL_MAP = (
     'de-latin1-nodeadkeys\tde\tpc105\t\tnodeadkeys\tterminate:ctrl_alt_bksp\n'
     'uk\t\t\tgb\tpc105\t\t-\t\tterminate:ctrl_alt_bksp\n'
     'dvorak\t\t\tus\tpc105\t\tdvorak\t\tterminate:ctrl_alt_bksp\n'
+    'cz-lat2\t\t\tcz\tpc105\t\tqwerty\t\tterminate:ctrl_alt_bksp\n'
 )
 
 
@@ -106,6 +107,22 @@ class KeyboardTests(unittest.TestCase):
                                        extra=f'localectl() {{ echo called >> {temporary}/log; }}')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse((Path(temporary) / 'log').exists())
+
+    def test_console_variant_can_differ_despite_matching_layout_prefix(self):
+        # cz-lat2 types QWERTY, while the default Czech desktop types QWERTZ.
+        with tempfile.TemporaryDirectory() as temporary:
+            vconsole = 'KEYMAP=cz-lat2\nXKBLAYOUT=cz\n'
+            result = self.run_keyboard(temporary, 'follow_desktop_keyboard', vconsole=vconsole)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            log = Path(temporary) / 'log'
+            self.assertIn('warn: the desktop keyboard layout (cz) differs from the console keymap (cz-lat2)',
+                          log.read_text() if log.exists() else '')
+            self.assertEqual((Path(temporary) / 'vconsole.conf').read_text(), vconsole)
+            log.unlink()
+            result = self.run_keyboard(temporary, 'follow_desktop_keyboard',
+                                       vconsole=vconsole + 'XKBVARIANT=qwerty\n')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(log.exists())
 
     def test_initrds_are_rebuilt_only_when_their_keymap_is_stale(self):
         with tempfile.TemporaryDirectory() as temporary:

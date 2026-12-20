@@ -785,18 +785,24 @@ plain_variant() {
 
 # Does the console keymap $3 type what the XKB layout $1 (variant $2) types?
 keymap_matches() {
-  local layout=$1 variant keymap=$3
+  local layout=$1 variant keymap=$3 mapping
   variant=$(plain_variant "$2")
   # NixOS builds this keymap from its XKB settings (console.useXkbConfig).
   [[ $keymap != /*-xkb-console-keymap ]] || return 0
-  if [[ -f $kbd_model_map ]] && awk -v keymap="$keymap" -v layout="$layout" -v variant="$variant" '
+  # A known variant takes precedence over the name prefix. For example,
+  # cz-lat2 is QWERTY and default Czech is QWERTZ. Check all rows for aliases.
+  if [[ -f $kbd_model_map ]] && mapping=$(awk -v keymap="$keymap" -v layout="$layout" -v variant="$variant" '
       function plain(v) { return (v == "-" || v ~ /dead/) ? "" : v }
       !/^#/ && $1 == keymap {
+        known = 1
         split($2, l, ","); split($4, v, ",")
         if (l[1] == layout && plain(v[1]) == variant) found = 1
       }
-      END { exit !found }' "$kbd_model_map"; then
-    return 0
+      END { if (known) print found ? "match" : "mismatch" }' "$kbd_model_map"); then
+    case $mapping in
+      match) return 0 ;;
+      mismatch) return 1 ;;
+    esac
   fi
   # Keymaps converted from XKB, and most others, are named after the layout.
   [[ $keymap == "$layout" && -z $variant || $keymap == "$layout-$variant" ]] && return 0
