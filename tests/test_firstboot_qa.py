@@ -240,6 +240,10 @@ class ReceiptTests(unittest.TestCase):
                             for r in only_vm["profiles"]["nixos-kde"]["families"].values()))
         with self.assertRaisesRegex(ValueError, "VM first-boot QA failed"):
             build_receipt([vm(False)], lab="ryan-lab", gap_issue=issue, evidence="e")
+        spun = vm(True)
+        spun["phases"]["boot1"]["warnings"] = ["boot 1: plymouth spinner animation not captured (unique non-blank frames=1); not required for this run"]
+        note = build_receipt([spun], lab="ryan-lab", gap_issue=issue, evidence="e")["profiles"]["nixos-kde"]["families"]["M1"]["release_note"]
+        self.assertIn("TCG-only; hardware check pending", note)
 
     def test_vm_boot_requires_network_when_asked(self) -> None:
         from qa.firstboot.assertions import evaluate_boot_report
