@@ -56,6 +56,24 @@ class BootSafetyTests(unittest.TestCase):
         opted = _build_hw_cmdline("quiet", disk, backing, boot_num=2, budget=240, allow_host_esp_writers=True)
         self.assertNotIn("systemd.mask=aurora-wifi-firmware.service", opted.split())
 
+    def test_cmdline_initrd_failure_reboots_never_powers_off(self) -> None:
+        from types import SimpleNamespace
+
+        from qa.firstboot.hw_runner import _build_hw_cmdline
+
+        disk = SimpleNamespace(image_root_uuid="r0", root_uuid="r1", boot_uuid="b1", esp_serial="E1",
+                               orig_root_bytes=1)
+        backing = {"uuid": "u", "relpath": "var/lib/aurora-qa/x/disk.img", "opts": ""}
+        # A base line that would power the Mac off (rd.shell=0, no action) or park it in a shell.
+        for base in ("quiet rd.shell=0", "quiet rd.shell=0 rd.emergency=poweroff",
+                     "quiet rd.emergency=halt rd.shell", "quiet rdshell rd.break=pre-mount", "quiet"):
+            tokens = _build_hw_cmdline(base, disk, backing, boot_num=1, budget=240).split()
+            self.assertIn("rd.emergency=reboot", tokens, base)
+            self.assertIn("rd.shell=0", tokens, base)
+            self.assertEqual([t for t in tokens if t.startswith("rd.emergency=")], ["rd.emergency=reboot"], base)
+            self.assertEqual([t for t in tokens if t.startswith(("rd.shell", "rdshell"))], ["rd.shell=0"], base)
+            self.assertFalse([t for t in tokens if t.startswith(("rd.break", "rdbreak"))], base)
+
     def test_soc_eligibility(self) -> None:
         from qa.firstboot.hw_runner import BootSafetyRefusal, check_soc_eligible
 

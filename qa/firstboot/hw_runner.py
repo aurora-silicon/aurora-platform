@@ -27,13 +27,19 @@ from .payload import (
 # 2. arm aura-try on the Mac's own ESP with a copy of the committed Stage 2, so
 #    Stage 1's trial watchdog resets a hung QA boot back to the saved default;
 # 3. grub2-reboot with PID 1 off the watchdog and the kernel feeding it only
-#    until watchdog.open_timeout, so a userspace hang also resets;
+#    until watchdog.open_timeout, so a userspace hang also resets. A dracut
+#    initrd that fails must reboot, not power off: with rd.shell=0 and no
+#    rd.emergency=, dracut runs 'poweroff -f', and macsmc-reboot then turns the
+#    Mac off for real (K114s 2026-12-20 23:40), so no watchdog can bring it back;
 # 4. pacing: one trial at a time, cool down after an abnormal return, at most
 #    two abnormal returns per Mac per hour (iBoot panic medic).
 TRIAL_IMAGE = "m1n1/edgetry.bin"
 STAGE2_SLOTS = ("aura/stage2.bin", "aurora/stage2.bin", "m1n1/boot.bin")
-# v2-watchdog SoCs (Linux apple_wdt adopts only the SMC deadline): the trial
-# watchdog recipe is proven on T8112 only. Re-prove on J713 before allowing.
+# v2-watchdog SoCs: Linux apple_wdt keeps the trial watchdog on WD2 with the
+# simple-reconfig route (T6050, T8132, T8140), or stops it and adopts only the
+# SMC deadline (T6041). The trial recipe is proven on T8112 only; re-prove on
+# each before allowing (the 12-20 K114s run powered off through dracut, see
+# step 3, so it proved nothing about the watchdog either way).
 V2_WATCHDOG_SOCS = frozenset({"t8132", "t6040", "t6041", "t8140", "t6050", "t6051", "t8142"})
 # No trial watchdog at all (aura 1.0.0b14.1 known issue): never eligible.
 NO_TRIAL_WATCHDOG_SOCS = frozenset({"t8142"})
@@ -41,6 +47,22 @@ NO_TRIAL_WATCHDOG_SOCS = frozenset({"t8142"})
 # tools that write it would write another install's partition. Mask them in
 # the guest unless a fix verification asks for them explicitly.
 HOST_ESP_WRITERS = ("aurora-wifi-firmware.service",)
+# A QA boot must come back by itself. dracut's failure path (dracut-emergency,
+# dracut-lib emergency_shell) opens a shell when rd.shell is on, and otherwise
+# runs rd.emergency=, which defaults to poweroff. Say reboot explicitly.
+QA_INITRD_FAILURE_ACTION = ("rd.shell=0", "rd.emergency=reboot")
+# Base cmdline tokens the QA boot sets itself; any copy in the base is dropped.
+QA_OWNED_CMDLINE_PREFIXES = (
+    "aurora.qa",
+    "systemd.watchdog_sec=",
+    "watchdog.open_timeout=",
+    "panic=",
+    "rd.shell",
+    "rdshell",
+    "rd.emergency=",
+    "rd.break",
+    "rdbreak",
+)
 COOLDOWN_SECONDS = 15 * 60
 MAX_ABNORMAL_PER_HOUR = 2
 
@@ -366,7 +388,7 @@ def _build_hw_cmdline(
     tokens = [
         t
         for t in base_cmdline.split()
-        if not t.startswith(("aurora.qa", "systemd.watchdog_sec=", "watchdog.open_timeout=", "panic="))
+        if not t.startswith(QA_OWNED_CMDLINE_PREFIXES)
     ]
     if not any(t.startswith("root=") for t in tokens):
         target_uuid = disk.image_root_uuid if boot_num == 1 else disk.root_uuid
@@ -388,6 +410,10 @@ def _build_hw_cmdline(
         "panic=10",
         "systemd.watchdog_sec=off",
         f"watchdog.open_timeout={budget + 60}",
+        # A failed dracut initrd reboots to the saved default at once: no
+        # emergency shell that waits for the watchdog, and never dracut's
+        # rd.shell=0 default of 'poweroff -f', which leaves the Mac off.
+        *QA_INITRD_FAILURE_ACTION,
         "systemd.gpt_auto=0",
     ]
     if not allow_host_esp_writers:
