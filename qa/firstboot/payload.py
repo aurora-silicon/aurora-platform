@@ -13,6 +13,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 import zipfile
 
@@ -627,6 +628,21 @@ def _copy_root_files(part: str, mnt: Path, root_files: list[tuple[str, Path]]) -
         run_cmd(["umount", str(mnt)], sudo=True, check=False)
 
 
+def _wait_for_block_nodes(loop_dev: str, nodes: tuple[str, ...], timeout: float = 30.0) -> None:
+    """Wait for the loop device's partition nodes. With two runs building disks at
+    once, udev can lag after partprobe and mkfs then fails on a missing node."""
+    deadline = time.monotonic() + timeout
+    while True:
+        missing = [n for n in nodes if not Path(n).exists()]
+        if not missing:
+            return
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"partition nodes did not appear: {', '.join(missing)}")
+        run_cmd(["partx", "-u", loop_dev], sudo=True, check=False)
+        run_cmd(["udevadm", "settle", "--timeout=5"], sudo=True, check=False)
+        time.sleep(0.5)
+
+
 def build_test_disk(
     info: PayloadInfo,
     disk_path: Path,
@@ -702,6 +718,7 @@ def build_test_disk(
         run_cmd(["udevadm", "settle", "--timeout=30"], sudo=True, check=False)
 
         p1, p2, p3, p4 = (f"{loop_dev}p{i}" for i in (1, 2, 3, 4))
+        _wait_for_block_nodes(loop_dev, (p1, p2, p3, p4))
 
         # 1. Format and populate ESP with fresh serial + aurora/install-ids + install.conf.
         run_cmd(
