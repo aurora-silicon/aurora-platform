@@ -310,6 +310,15 @@ class StepTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse([line for line in log if 'list-unit-files' in line])
 
+    def test_held_packages_are_still_installed(self):
+        listing = ('ii  zstd 1.5 arm64\nhi  linux-image-aurora 7.3 arm64\n'
+                   'iU  pending 1.0 arm64\nrc  oldtool 1.0 arm64\niiR broken 1.0 arm64\n')
+        for profile in ('debian-minimal', 'ubuntu-gnome'):
+            with self.subTest(profile=profile):
+                result, _, packages = self.run_step('package list', profile, {'dpkg-query': listing})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(packages, 'linux-image-aurora 7.3 arm64\nzstd 1.5 arm64\n')
+
     def test_debian_lists_only_its_installed_packages(self):
         # A removed package whose configuration files remain is in state rc.
         result, log, packages = self.run_step('package list', 'debian-kde',
