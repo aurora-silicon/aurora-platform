@@ -149,7 +149,7 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   fixed 16 KiB region of its built-in variable seed that ends in `AURORA-UEFI-SEED`, raw or inside the gzip member
   update-aura writes. The signature then covers the keys, so Stage 1 checks them with the rest. Signing is refused
   unless the Stage 2 holds exactly one such region, well formed; without UEFI keys the region is left empty, with a
-  warning, and under an enforcing Stage 1 that U-Boot boots nothing.
+  warning, only while Stage 1 is not enforcing.
   Every file (Stage 2 and a staged `.next`) is checked before any is written. Also refused (and `stage2 hook` leaves Stage 2 unsigned, or fails under `STAGE2_SIGN=yes`) when this Mac's Stage 1
   (`aurora,aura-stage1-version`, or `asahi,m1n1-stage1-version` from aura builds before the rename) is older than aura 1.0.0b11 and the Stage 2 does not step over an image trailer
   (aura#710; it looks for the line aura#711 logs, or #710's own): such a Stage 1 appends its ESP, NVMe and trial lines after the trailer, and an older Stage 2 stops there.
@@ -159,6 +159,12 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   signing is on, unchanged otherwise (also when the configuration is absent, or when the Stage 2's aura is
   older than 1.0.0b11 and cannot skip a trailer, unless `STAGE2_SIGN=yes`). Signing is deterministic, so the
   same input gives the same output. Exit 1 fails the update and the updater keeps the last Stage 2.
+
+When the running Stage 1 records an enforcing policy, both `stage2 sign` and `stage2 hook` require
+the signing key ID verified at boot and a U-Boot seed that verifies the installed
+`EFI/BOOT/BOOTAA64.EFI` UKI. The hook refuses unsigned fallback even if the configuration disappears.
+Check the mounted ESP and restore the enrolled keys if an update fails these checks. An installer
+preference of `ENFORCE=on` alone leaves the audit and key setup steps available.
 
 `status` also prints what this boot's Stage 1 recorded about Stage 2 and the verdict of the Stage 2 on the ESP.
 

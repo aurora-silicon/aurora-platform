@@ -2105,6 +2105,83 @@ class Stage1Tests(TempCase):
         old_prop.unlink()
         self.assertEqual(fx.run('stage2', 'sign').returncode, 1)
 
+    def test_enforcing_stage1_refuses_unsigned_hook_fallbacks(self):
+        for case in ('no config', 'no key', 'disabled', 'old image'):
+            with self.subTest(case=case):
+                fx = self.ready()
+                self.record(fx, policy='enforce')
+                if case == 'no config':
+                    (fx.root / 'etc/aurora/secboot.conf').unlink()
+                elif case == 'no key':
+                    (fx.keys / 'stage2.key').unlink()
+                elif case == 'disabled':
+                    fx.write_conf('owner', 'STAGE2_SIGN=no\n')
+                (fx.root / 'in.bin').write_bytes(stage2_image(old=case == 'old image'))
+                dst = fx.root / 'out.bin'
+                dst.write_bytes(b'last good image')
+                r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn('unsigned', r.stderr)
+                self.assertEqual(dst.read_bytes(), b'last good image')
+
+    def test_enforcing_stage1_requires_a_bootable_stage2_update(self):
+        fx = self.ready()
+        self.record(fx, policy='enforce')
+        boot = fx.esp / 'm1n1/boot.bin'
+        nxt = boot.with_suffix('.bin.next')
+        nxt.write_bytes(stage2_image(uboot='raw'))
+        src = fx.root / 'in.bin'
+        src.write_bytes(stage2_image())
+        dst = fx.root / 'out.bin'
+
+        def refused(why):
+            before = (boot.read_bytes(), nxt.read_bytes())
+            for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
+                with self.subTest(command=args[0], reason=why):
+                    r = fx.run('stage2', *args)
+                    self.assertEqual(r.returncode, 1, r.stderr)
+                    self.assertIn(why, r.stderr)
+                    self.assertEqual((boot.read_bytes(), nxt.read_bytes()), before)
+                    self.assertFalse(dst.exists())
+
+        refused('Secure Boot keys')
+        self.assertEqual(fx.run('keys', 'create').returncode, 0)
+        refused('BOOTAA64.EFI')
+        self.assertEqual(fx.run('uki', 'build', KVER).returncode, 0)
+        self.assertEqual(fx.run('enable').returncode, 0)
+        loader = fx.esp / sb.BOOT_LOADER
+        good = loader.read_bytes()
+        loader.write_bytes(fake_pe(['.linux']))
+        refused('BOOTAA64.EFI')
+        loader.write_bytes(good[:-1] + bytes([good[-1] ^ 1]))
+        refused('BOOTAA64.EFI')
+        loader.write_bytes(good)
+        # A bad second candidate must not leave the first one replaced.
+        before = boot.read_bytes()
+        nxt.write_bytes(stage2_image(uboot='none'))
+        r = fx.run('stage2', 'sign')
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn('0 U-Boot Secure Boot seed regions', r.stderr)
+        self.assertEqual(boot.read_bytes(), before)
+        nxt.write_bytes(stage2_image(uboot='raw'))
+        for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
+            r = fx.run('stage2', *args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(dst.read_bytes(), boot.read_bytes())
+        self.assertEqual(fx.run('stage2', 'verify').returncode, 0)
+        dst.unlink()
+        (fx.keys / 'stage2.key').write_bytes(bytes(32))
+        (fx.keys / 'stage2.pub').write_bytes(sb.ed25519_public(bytes(32)))
+        refused('key id')
+
+    def test_audit_boot_allows_staging_before_enrolment(self):
+        fx = self.ready(extra='ENFORCE=on\n')
+        self.record(fx, policy='audit')
+        (fx.root / 'in.bin').write_bytes(stage2_image())
+        r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sb.uboot_seed_state((fx.root / 'out.bin').read_bytes()), 'empty')
+
     def test_stage2_hook(self):
         fx = self.ready()
         src, dst = fx.root / 'in.bin', fx.root / 'out.bin'

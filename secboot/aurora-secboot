@@ -1767,6 +1767,26 @@ def trailer_strands(sysobj, data):
             'the trailer (aura#710) or update Stage 1 first.')
 
 
+def check_stage2_update(sysobj, cfg, signed, why=None):
+    """Keep an enforcing install bootable. The installer preference alone is not a live policy."""
+    _, entries = boot_record(sysobj)
+    s1 = stage1_check(entries)
+    if not s1 or s1['policy'] != 'enforce':
+        return
+    if signed is None:
+        raise Refusal(f'Stage 1 enforces signatures: refusing an unsigned Stage 2 update ({why}).')
+    kid = trailer_key_id(signed)
+    if not kid or s1['verdict'] != 'verified' or kid != s1['key_id']:
+        raise Refusal(f'Stage 1 did not verify this boot with Stage 2 key id {kid}. '
+                      'Restore the enrolled signing key before updating.')
+    if uboot_seed_state(signed) != 'owner keys':
+        raise Refusal('Stage 1 enforces signatures: the new U-Boot needs Secure Boot keys.')
+    loader = os.path.join(sysobj.esp(cfg), BOOT_LOADER)
+    if not os.path.exists(loader) or not is_uki(loader) or seed_verdict(loader, seed_db_certs(signed)) != 'verified':
+        raise Refusal(f'Stage 1 enforces signatures: {loader} must be a UKI that the new U-Boot verifies. '
+                      'Check the ESP and signing certificates before updating.')
+
+
 def cmd_stage2_sign(sysobj, cfg, args):
     key, why = stage2_signing(sysobj, cfg)
     if key is None:
@@ -1784,12 +1804,13 @@ def cmd_stage2_sign(sysobj, cfg, args):
         why = trailer_strands(sysobj, data)
         if why:
             raise Refusal(f'{p}: {why}')
-        images.append((p, data))
-    for p, data in images:
         if TRAILER not in data[:-16] and b'aurora,boot-security-v1' not in data:
             warn(f'{p} looks older than aura 1.0.0b11: it neither skips a trailer nor writes the boot record')
         out = sign_stage2_bytes(sysobj, cfg, args, data, key, secver)
-        if out == data:
+        check_stage2_update(sysobj, cfg, out)
+        images.append((p, out, out == data))
+    for p, out, unchanged in images:
+        if unchanged:
             print(f'{p}: already signed with this key (key id {trailer_key_id(out)}, secver {secver})')
             continue
         atomic_write(p, out, 0o644)
@@ -1828,6 +1849,7 @@ def cmd_stage2_hook(sysobj, cfg, args):
             raise Refusal(strand)
         key, why = None, strand
     out = data if key is None else sign_stage2_bytes(sysobj, cfg, args, data, key, stage2_secver(cfg))
+    check_stage2_update(sysobj, cfg, out if key is not None else None, why)
     atomic_write(args.output, out, 0o644)
     if key is None:
         print(f'aurora-secboot: Stage 2 left unsigned ({why})')
