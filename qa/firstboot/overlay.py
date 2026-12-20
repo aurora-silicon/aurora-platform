@@ -336,7 +336,7 @@ BOOT_NUM=$(get_arg aurora.qa.boot_num || echo 1)
 mkdir -p /run/aurora-qa
 
 if [ "$WATCHDOG_MODE" = "0" ] && [ "$PCUT" = "mid-firstboot" ]; then
-  # Wait for aurora-firstboot to start, then let it run 3s before hard-cutting power!
+  # Wait for aurora-firstboot to start, then let it run 3 s before cutting power.
   for _ in $(seq 1 60); do
     st=$(systemctl is-active aurora-firstboot.service 2>/dev/null || true)
     if [ "$st" = "activating" ] || [ "$st" = "active" ]; then

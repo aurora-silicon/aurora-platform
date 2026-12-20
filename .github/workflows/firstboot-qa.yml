@@ -28,10 +28,10 @@ on:
         required: true
         type: string
       budget:
-        description: Per-boot timeout budget in seconds
+        description: Per-boot timeout budget in seconds (TCG)
         required: false
         type: number
-        default: 420
+        default: 900
       powercut:
         description: Run power-cut injection and recovery phases
         required: false
@@ -60,9 +60,9 @@ on:
         type: string
         default: ''
       budget:
-        description: Per-boot timeout budget in seconds
+        description: Per-boot timeout budget in seconds (TCG)
         type: number
-        default: 420
+        default: 900
       powercut:
         description: Run power-cut injection and recovery phases
         type: boolean
@@ -78,7 +78,11 @@ concurrency:
 jobs:
   vm-firstboot:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    # ubuntu-24.04-arm has no /dev/kvm, so the guest runs under TCG: a boot takes
+    # 5-15 min. Pull requests run boot 1 + boot 2 only and do not block (the lab-Mac
+    # leg and payload runs gate); payload runs also do the power-cut phases.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 180 }}
+    continue-on-error: ${{ github.event_name == 'pull_request' }}
     steps:
       - name: Check out aurora-platform
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -100,8 +104,8 @@ jobs:
           IN_REPO: ${{ inputs.repo || github.event.client_payload.repo || '' }}
           IN_PROFILE: ${{ inputs.profile || github.event.client_payload.profile || 'debian-minimal' }}
           IN_TAG: ${{ inputs.tag || github.event.client_payload.tag || '' }}
-          IN_BUDGET: ${{ inputs.budget || github.event.client_payload.budget || '420' }}
-          IN_POWERCUT: ${{ format('{0}', inputs.powercut) != 'false' && format('{0}', github.event.client_payload.powercut) != 'false' }}
+          IN_BUDGET: ${{ inputs.budget || github.event.client_payload.budget || '900' }}
+          IN_POWERCUT: ${{ github.event_name != 'pull_request' && format('{0}', inputs.powercut) != 'false' && format('{0}', github.event.client_payload.powercut) != 'false' }}
           IS_PLATFORM_PR: ${{ github.event_name == 'pull_request' && github.repository == 'aurora-silicon/aurora-platform' }}
         run: |
           set -euo pipefail
@@ -117,27 +121,33 @@ jobs:
       - name: Run 16K-page QEMU aarch64 first-boot QA suite
         env:
           GH_TOKEN: ${{ github.token }}
+          QA_PROFILE: ${{ steps.target.outputs.profile }}
+          QA_BUDGET: ${{ steps.target.outputs.budget }}
+          QA_REPO: ${{ steps.target.outputs.repo }}
+          QA_TAG: ${{ steps.target.outputs.tag }}
+          QA_POWERCUT: ${{ steps.target.outputs.powercut }}
+          QA_INJECT_PLATFORM: ${{ steps.target.outputs.inject_platform }}
         run: |
           set -euo pipefail
           args=(
             vm
-            --profile "${{ steps.target.outputs.profile }}"
+            --profile "$QA_PROFILE"
             --work-dir "$RUNNER_TEMP/firstboot-qa"
             --cache-dir "$RUNNER_TEMP/payload-cache"
-            --budget "${{ steps.target.outputs.budget }}"
+            --budget "$QA_BUDGET"
             --smp 4
             --memory-mb 4096
           )
-          if [[ -n "${{ steps.target.outputs.repo }}" ]]; then
-            args+=(--repo "${{ steps.target.outputs.repo }}")
+          if [[ -n "$QA_REPO" ]]; then
+            args+=(--repo "$QA_REPO")
           fi
-          if [[ -n "${{ steps.target.outputs.tag }}" ]]; then
-            args+=(--tag "${{ steps.target.outputs.tag }}")
+          if [[ -n "$QA_TAG" ]]; then
+            args+=(--tag "$QA_TAG")
           fi
-          if [[ "${{ steps.target.outputs.powercut }}" != "true" ]]; then
+          if [[ "$QA_POWERCUT" != "true" ]]; then
             args+=(--no-powercut)
           fi
-          if [[ "${{ steps.target.outputs.inject_platform }}" == "true" ]]; then
+          if [[ "$QA_INJECT_PLATFORM" == "true" ]]; then
             args+=(--inject-initrd-root "$PWD/libexec/aurora-initrd-root")
           fi
           python3 tools/aurora-firstboot-qa "${args[@]}" | tee "$RUNNER_TEMP/matrix.md"

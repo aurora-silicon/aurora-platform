@@ -886,7 +886,7 @@ def inspect_disk_post_boot(disk_path: Path, out_boot_dir: Path) -> tuple[dict, B
         applied_path = boot_mnt / "aurora/install-ids.applied"
         ids_applied = _read_text_sudo(applied_path) if _path_exists_sudo(applied_path) else ""
 
-        # Copy p2 to a temp file? No, debugfs reads block device directly with sudo, or extract via boot_mnt!
+        # Boot 2 boots the kernel and initrd Boot 1 left on the disk's own Boot/ESP.
         artifacts = extract_boot_artifacts_from_mounts(boot_mnt, esp_mnt, out_boot_dir, root_uuid)
         state = {
             "esp_serial": esp_serial,
@@ -988,10 +988,9 @@ def inject_btrfs_changing_fsid_v2(disk_path: Path) -> None:
     try:
         run_cmd(["udevadm", "settle", "--timeout=15"], sudo=True, check=False)
         p3 = f"{loop_dev}p3"
-        # Use btrfstune's own superblock flag semantics via python checksum update or btrfstune -M?
-        # Even cleaner: set BTRFS_SUPER_FLAG_CHANGING_FSID_V2 (1 << 36) directly in all superblock copies
-        # and recompute their checksum using btrfs-progs's own CRC32C / xxhash!
-        # Wait: let's inspect csum_type first and update superblock copies cleanly.
+        # Leave the filesystem as an interrupted btrfstune -M would: set
+        # BTRFS_SUPER_FLAG_CHANGING_FSID_V2 (1 << 36) in every superblock copy and
+        # recompute each copy's checksum with the filesystem's own csum_type.
         py_patch = r'''
 import hashlib, struct, sys
 
