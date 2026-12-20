@@ -821,17 +821,17 @@ def _copy_file_sudo(src: Path, dst: Path) -> None:
 
 
 def _path_exists_sudo(path: Path) -> bool:
-    try:
-        return path.is_file()
-    except PermissionError:
-        return run_cmd(["test", "-f", str(path)], sudo=True, check=False).returncode == 0
+    # Path.is_file() returns False (it does not raise) when a parent directory
+    # is root-only, e.g. NixOS's /boot/grub, so ask as root whenever it says no.
+    if path.is_file():
+        return True
+    return run_cmd(["test", "-f", str(path)], sudo=True, check=False).returncode == 0
 
 
 def _dir_exists_sudo(path: Path) -> bool:
-    try:
-        return path.is_dir()
-    except PermissionError:
-        return run_cmd(["test", "-d", str(path)], sudo=True, check=False).returncode == 0
+    if path.is_dir():
+        return True
+    return run_cmd(["test", "-d", str(path)], sudo=True, check=False).returncode == 0
 
 
 def _list_dir_sudo(path: Path) -> list[Path]:
