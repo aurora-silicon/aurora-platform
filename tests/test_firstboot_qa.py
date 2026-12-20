@@ -690,3 +690,16 @@ class CatalogSelectionTests(unittest.TestCase):
             {"status": "enabled", "payloadArtifact": {"sourceURL": "https://example.org/a/b.zip"}}]}
         with self.assertRaises(RuntimeError):
             tag_from_catalog(other, self.REPO, "debian-minimal", "testing")
+
+
+class WorkflowProfilesTests(unittest.TestCase):
+    """The manual dispatch dropdown must offer every profile the harness knows."""
+
+    def test_dispatch_options_match_known_profiles(self) -> None:
+        from qa.firstboot.payload import KNOWN_PROFILES
+
+        wf = Path(__file__).resolve().parents[1] / ".github/workflows/firstboot-qa.yml"
+        text = wf.read_text()
+        block = text.split("workflow_dispatch:", 1)[1].split("options:", 1)[1].split("default:", 1)[0]
+        options = [line.strip()[2:] for line in block.splitlines() if line.strip().startswith("- ")]
+        self.assertEqual(sorted(options), sorted(KNOWN_PROFILES))

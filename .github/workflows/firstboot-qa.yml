@@ -46,17 +46,27 @@ on:
         type: choice
         options:
           - debian-kde
+          - debian-gnome
+          - debian-minimal
           - fedora-kde
+          - fedora-gnome
+          - fedora-minimal
           - arch-kde
+          - arch-gnome
+          - arch-minimal
           - omarchy-hyprland
           - nixos-kde
+          - nixos-gnome
+          - nixos-minimal
+          - ubuntu-gnome
+          - ubuntu-minimal
         default: debian-kde
       repo:
         description: Optional override repository
         type: string
         default: ''
       tag:
-        description: Optional release tag (blank = newest matching profile)
+        description: Optional release tag (blank = the payload the Nightly catalog serves)
         type: string
         default: ''
       budget:
