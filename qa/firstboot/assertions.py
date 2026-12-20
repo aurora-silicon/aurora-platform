@@ -87,7 +87,9 @@ def evaluate_boot_report(
                     f"boot {boot_num}: display-manager.service not active (unit={report.get('display_manager_unit')})"
                 )
 
-    failed_units = [u for u in (report.get("failed_units") or []) if u and u not in allowed]
+    # The shell collector used without Python writes comma-separated names.
+    units = report.get("failed_units") or (report.get("failed_units_raw") or "").split(",")
+    failed_units = [u for u in units if u and u not in allowed]
     if failed_units:
         failures.append(f"boot {boot_num}: failed systemd units: {', '.join(failed_units)}")
 

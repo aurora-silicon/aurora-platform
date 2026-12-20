@@ -471,6 +471,22 @@ done
 NET_NM_STATE=$(nmcli -t -f STATE general 2>/dev/null | head -n 1 || true)
 NET_IFACES=$(ls /sys/class/net 2>/dev/null | grep -v '^lo$' | paste -sd, - || true)
 
+# The greeter can appear while the transient ID rebuild is still writing
+# /boot. Keep BOOT_SECS at readiness, then let the writer finish within the
+# original budget. An absent or failed unit must not stall other profiles.
+wait_for_id_rebuild() {
+  [ "$WATCHDOG_MODE" = 0 ] && [ -z "$PCUT" ] || return 0
+  while [ -e "$1" ]; do
+    now=$(cut -d. -f1 /proc/uptime) || return 0
+    [ "$now" -lt "$BUDGET" ] || return 0
+    case "$(systemctl is-active aurora-initrd-ids.service 2>/dev/null)" in
+      active|activating|reloading) sleep 1 ;;
+      *) return 0 ;;
+    esac
+  done
+}
+wait_for_id_rebuild /var/lib/aurora/firstboot/ids-changed
+
 FAILED_UNITS=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | paste -sd, - || true)
 SG_UNIT="speakerguardd-v2.service"
 if ! systemctl cat speakerguardd-v2.service >/dev/null 2>&1; then

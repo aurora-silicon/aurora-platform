@@ -12,7 +12,7 @@ import unittest
 
 from qa.firstboot.assertions import evaluate_boot_report, is_ppm_nonblank
 from qa.firstboot.cli import format_matrix_markdown
-from qa.firstboot.overlay import build_newc_cpio, build_qa_overlay_cpio
+from qa.firstboot.overlay import COLLECTOR_SH, build_newc_cpio, build_qa_overlay_cpio
 from qa.firstboot.payload import (
     extract_uki,
     new_fat_serial,
@@ -150,6 +150,21 @@ class ReleaseCompletenessTests(unittest.TestCase):
 
 
 class FallbackReportTests(unittest.TestCase):
+    def test_failed_units_from_shell_collector(self) -> None:
+        base = dict(boot_seconds=14, page_size=16384, graphical_target_active=True,
+                    display_manager_active=True, plymouth_seen=True)
+        for raw, expected in [("", True), ("allowed.service", True),
+                              ("bad.service", False), ("allowed.service,bad.service", False)]:
+            with self.subTest(raw=raw):
+                result = evaluate_boot_report(
+                    dict(base, failed_units_raw=raw), boot_num=2, budget_seconds=240,
+                    expect_root_uuid="", expect_boot_uuid="", expect_esp_serial="",
+                    allow_failed_units={"allowed.service"},
+                )
+                self.assertEqual(result.passed, expected)
+                if not expected:
+                    self.assertEqual(result.failures, ["boot 2: failed systemd units: bad.service"])
+
     def test_grow_is_judged_from_sizes_when_the_flag_is_missing(self) -> None:
         base = {"boot_num": 1, "boot_seconds": 83.0, "page_size": 16384, "graphical_target_active": True,
                 "display_manager_active": True, "plymouth_seen": True, "failed_units_raw": ""}
@@ -388,6 +403,53 @@ menuentry "NixOS - Default" {
         self.assertEqual(k, "EFI/Linux/omarchy-linux-aurora.efi")
         self.assertEqual(i, "")
         self.assertIn("root=UUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", opts)
+
+
+class DeferredInitrdTests(unittest.TestCase):
+    def test_bounded_rebuild_wait(self):
+        # Run the collector's shell with a fake clock and transient service.
+        start = COLLECTOR_SH.index("wait_for_id_rebuild()")
+        call = COLLECTOR_SH.index("wait_for_id_rebuild /var/lib/aurora/firstboot/ids-changed")
+        self.assertLess(COLLECTOR_SH.index("BOOT_SECS="), start)
+        self.assertLess(call, COLLECTOR_SH.index("FAILED_UNITS="))
+        self.assertLess(call, COLLECTOR_SH.index('IDS_CHANGED_EXISTS="no"'))
+        script = COLLECTOR_SH[start:call] + r"""
+set -u
+WATCHDOG_MODE=$1 PCUT=$2 BUDGET=12 tick=10
+cut() { echo "$tick"; }
+systemctl() {
+  [ "$*" = "is-active aurora-initrd-ids.service" ] || exit 1
+  echo "$state"
+}
+sleep() {
+  tick=$((tick + 1))
+  if [ "$tick" -gt 12 ]; then exit 2; fi
+  if [ "$clear" = yes ]; then rm -f marker; fi
+}
+state=$3 clear=$4
+if [ "$state" = absent ]; then state=active; else touch marker; fi
+wait_for_id_rebuild marker
+echo "$tick"
+"""
+        cases = [
+            ("0", "", "active", "yes", 11),
+            ("0", "", "activating", "no", 12),
+            ("0", "", "failed", "no", 10),
+            ("0", "", "inactive", "no", 10),
+            ("0", "", "unknown", "no", 10),
+            ("0", "", "absent", "no", 10),
+            ("1", "", "active", "no", 10),
+            ("0", "mid-firstboot", "active", "no", 10),
+        ]
+        for watchdog, powercut, state, clear, expected in cases:
+            with self.subTest(state=state, watchdog=watchdog, powercut=powercut), (
+                tempfile.TemporaryDirectory()
+            ) as tmp:
+                elapsed = subprocess.check_output(
+                    ["sh", "-c", script, "test", watchdog, powercut, state, clear],
+                    cwd=tmp, text=True, timeout=5,
+                )
+                self.assertEqual(int(elapsed), expected)
 
 
 class OverlayCpioTests(unittest.TestCase):
