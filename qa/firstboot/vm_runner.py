@@ -402,6 +402,7 @@ def run_vm_qa(
         "image_esp_serial": disk.image_esp_serial,
         "image_boot_uuid": disk.image_boot_uuid,
         "image_root_uuid": disk.image_root_uuid,
+        "install_ids": disk.install_ids,
         "new_esp_serial": disk.esp_serial,
         "new_boot_uuid": disk.boot_uuid,
         "new_root_uuid": disk.root_uuid,
@@ -423,6 +424,7 @@ def run_vm_qa(
         )
         b1_assert = evaluate_boot_report(
             b1["report"],
+            require_ids_applied=disk.install_ids,
             expect_root_uuid=disk.root_uuid,
             expect_boot_uuid=disk.boot_uuid,
             expect_esp_serial=disk.esp_serial,
@@ -433,6 +435,7 @@ def run_vm_qa(
             require_graphical=not info.profile.endswith("-minimal"),
             require_plymouth_animation=not info.profile.endswith("-minimal"),
             plymouth_unique_frames=b1["unique_nonblank_frames"],
+            require_network=True,
         )
         summary["phases"]["boot1"] = {
             **b1,
@@ -447,7 +450,7 @@ def run_vm_qa(
         )
         summary["post_boot1_disk"] = post_b1_state
         b2_failures_extra: list[str] = []
-        if disk.image_root_uuid in boot2_artifacts.cmdline:
+        if disk.install_ids and disk.image_root_uuid in boot2_artifacts.cmdline:
             b2_failures_extra.append(
                 f"boot 2 cmdline still references image root UUID {disk.image_root_uuid}"
             )
@@ -470,6 +473,7 @@ def run_vm_qa(
         )
         b2_assert = evaluate_boot_report(
             b2["report"],
+            require_ids_applied=disk.install_ids,
             expect_root_uuid=disk.root_uuid,
             expect_boot_uuid=disk.boot_uuid,
             expect_esp_serial=disk.esp_serial,
@@ -479,6 +483,7 @@ def run_vm_qa(
             require_16k=True,
             require_graphical=not info.profile.endswith("-minimal"),
             require_plymouth_animation=False,
+            require_network=True,
         )
         all_b2_failures = b2_failures_extra + b2_assert.failures
         summary["phases"]["boot2"] = {
@@ -513,6 +518,7 @@ def run_vm_qa(
             )
             pc1_assert = evaluate_boot_report(
                 pc1["report"],
+                require_ids_applied=disk.install_ids,
                 expect_root_uuid=pc1_disk.root_uuid,
                 expect_boot_uuid=pc1_disk.boot_uuid,
                 expect_esp_serial=pc1_disk.esp_serial,
@@ -565,6 +571,7 @@ def run_vm_qa(
             )
             rec_assert = evaluate_boot_report(
                 rec["report"],
+                require_ids_applied=disk.install_ids,
                 expect_root_uuid=pc2_disk.root_uuid,
                 expect_boot_uuid=pc2_disk.boot_uuid,
                 expect_esp_serial=pc2_disk.esp_serial,

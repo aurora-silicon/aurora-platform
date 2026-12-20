@@ -139,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     p_rc = sub.add_parser("receipt", help="Build the schema-1 QA receipt adopt-set/promote-rc take")
-    p_rc.add_argument("files", nargs="+", help="hw-qa-result.json files (one payload per profile)")
+    p_rc.add_argument("files", nargs="+", help="hw-qa-result.json / vm-qa-result.json files (one payload per profile)")
     p_rc.add_argument("--lab", required=True, choices=["ryan-lab", "dj-lab"])
     p_rc.add_argument("--gap-issue", required=True, help="GitHub issue URL tracking the families without a pass")
     p_rc.add_argument("--evidence", required=True, help="Where the QA results live (URL or path)")

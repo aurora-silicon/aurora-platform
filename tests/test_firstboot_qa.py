@@ -147,6 +147,85 @@ class ReceiptTests(unittest.TestCase):
             build_receipt([res("j473", True)], lab="ryan-lab", gap_issue="no", evidence="e")
 
 
+    def test_receipt_records_vm_runs_as_gaps_and_refuses_vm_failures(self) -> None:
+        from qa.firstboot.receipt import REQUIRED_CHIP_FAMILIES, build_receipt
+
+        def vm(passed, tag="payload-nixos-kde-7"):
+            return {"mode": "vm", "profile": "nixos-kde", "repo": "aurora-silicon/nixos-aurora",
+                    "release_tag": tag, "passed": passed,
+                    "phases": {"boot1": {"failures": [] if passed else ["boot 1: network not up"]}}}
+
+        issue = "https://github.com/aurora-silicon/aurora-platform/issues/133"
+        hw = {"mode": "hw", "host": "j473", "profile": "nixos-kde", "repo": "aurora-silicon/nixos-aurora",
+              "release_tag": "payload-nixos-kde-7", "passed": True, "phases": {}}
+        receipt = build_receipt([vm(True), hw], lab="ryan-lab", gap_issue=issue, evidence="e")
+        fam = receipt["profiles"]["nixos-kde"]["families"]
+        self.assertEqual(set(fam), set(REQUIRED_CHIP_FAMILIES))
+        self.assertEqual(fam["M2"]["status"], "pass")
+        for family in ("M1", "M3", "M4", "M5", "A18 Pro", "M6"):
+            self.assertEqual(fam[family]["status"], "known-gap")
+            self.assertEqual(fam[family]["issue"], issue)
+            self.assertIn("16K-page aarch64 VM", fam[family]["release_note"])
+        self.assertIn("v2-watchdog", fam["M4"]["release_note"])
+        self.assertIn("no M6 Mac", fam["M6"]["release_note"])
+        only_vm = build_receipt([vm(True)], lab="ryan-lab", gap_issue=issue, evidence="e")
+        self.assertTrue(all(r["status"] == "known-gap"
+                            for r in only_vm["profiles"]["nixos-kde"]["families"].values()))
+        with self.assertRaisesRegex(ValueError, "VM first-boot QA failed"):
+            build_receipt([vm(False)], lab="ryan-lab", gap_issue=issue, evidence="e")
+
+    def test_vm_boot_requires_network_when_asked(self) -> None:
+        from qa.firstboot.assertions import evaluate_boot_report
+
+        base = {"boot_seconds": 10, "page_size": 16384, "root_uuid": "r", "boot_uuid": "b", "esp_serial": "E",
+                "graphical_target_active": True, "display_manager_active": True, "root_grew": True,
+                "aurora_initrd_root_result": "success", "aurora_firstboot_result": "success",
+                "ids_applied": "root_uuid=r", "plymouth_seen": True}
+        kw = dict(expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E", boot_num=2,
+                  budget_seconds=100, require_grow=False)
+        self.assertTrue(evaluate_boot_report({**base, "network_up": True}, require_network=True, **kw).passed)
+        down = evaluate_boot_report({**base, "network_up": False}, require_network=True, **kw)
+        self.assertFalse(down.passed)
+        self.assertIn("network not up", down.failures[0])
+        self.assertTrue(evaluate_boot_report({**base, "network_up": False}, **kw).passed)
+        unknown = evaluate_boot_report(dict(base), require_network=True, **kw)
+        self.assertTrue(unknown.passed)
+        self.assertTrue(any("network state not recorded" in w for w in unknown.warnings))
+
+
+    def test_payload_without_install_ids_keeps_image_ids(self) -> None:
+        import json, tempfile
+        from qa.firstboot.payload import inspect_payload
+        from qa.firstboot.assertions import evaluate_boot_report
+
+        def payload(entry_extra):
+            d = Path(tempfile.mkdtemp())
+            (d / "esp").mkdir()
+            (d / "boot.img").write_bytes(b"")
+            (d / "root.img").write_bytes(b"\0" * 4096)
+            entry = {"installation_profile": "nixos-kde", "layout_kind": "nixos-btrfs-v1",
+                     "partitions": [{"type": "EFI", "volume_id": "0x1FE07AA4"}], **entry_extra}
+            (d / "installer-data-nixos-kde.json").write_text(json.dumps({"os_list": [entry]}))
+            from unittest import mock
+            blkid = mock.Mock(return_value=mock.Mock(stdout="11111111-2222-3333-4444-555555555555\n"))
+            with mock.patch("qa.firstboot.payload.run_cmd", blkid):
+                return inspect_payload(d)
+
+        legacy = payload({})
+        self.assertFalse(legacy.has_install_ids)
+        self.assertEqual(legacy.image_esp_serial, "1FE0-7AA4")
+        ids = {"kind": "x", "esp_serial": "1FE0-7AA4", "boot_uuid": "b" * 8 + "-0000-0000-0000-" + "0" * 12,
+               "root_uuid": "c" * 8 + "-0000-0000-0000-" + "0" * 12}
+        self.assertTrue(payload({"aurora_install_ids": ids}).has_install_ids)
+
+        report = {"boot_seconds": 10, "page_size": 16384, "root_uuid": "r", "boot_uuid": "b", "esp_serial": "E",
+                  "graphical_target_active": True, "display_manager_active": True, "plymouth_seen": True}
+        kw = dict(expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E", boot_num=2, budget_seconds=100,
+                  require_grow=False)
+        self.assertFalse(evaluate_boot_report(dict(report), **kw).passed)
+        self.assertTrue(evaluate_boot_report(dict(report), require_ids_applied=False, **kw).passed)
+
+
 class BootConfigParserTests(unittest.TestCase):
     def test_parse_bls_entry(self) -> None:
         sample = """

@@ -685,6 +685,7 @@ def run_hw_qa(
             "image_esp_serial": disk.image_esp_serial,
             "image_boot_uuid": disk.image_boot_uuid,
             "image_root_uuid": disk.image_root_uuid,
+            "install_ids": disk.install_ids,
             "new_esp_serial": disk.esp_serial,
             "new_boot_uuid": disk.boot_uuid,
             "new_root_uuid": disk.root_uuid,
@@ -726,6 +727,7 @@ def run_hw_qa(
         b1_report, host_seen_root = _remote_extract_qa_out_and_boot2(host, backing, b1_out_dir, b2_stage_dir)
         b1_assert = evaluate_boot_report(
             b1_report,
+            require_ids_applied=disk.install_ids,
             expect_root_uuid=disk.root_uuid,
             expect_boot_uuid=disk.boot_uuid,
             expect_esp_serial=disk.esp_serial,
@@ -798,6 +800,7 @@ def run_hw_qa(
                 record_abnormal_return(host)
             b2_assert = evaluate_boot_report(
                 b2_report,
+                require_ids_applied=disk.install_ids,
                 expect_root_uuid=disk.root_uuid,
                 expect_boot_uuid=disk.boot_uuid,
                 expect_esp_serial=disk.esp_serial,

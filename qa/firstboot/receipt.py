@@ -36,6 +36,30 @@ LAB_HOSTS = {
 }
 
 
+# Why a family has no hardware row, when that is known ahead of the run.
+FAMILY_GAP_REASON = {
+    "M4": "unattended test boots stay off on v2-watchdog Macs until the safe one-shot self-returns there",
+    "M5": "unattended test boots stay off on v2-watchdog Macs until the safe one-shot self-returns there",
+    "A18 Pro": "unattended test boots stay off on v2-watchdog Macs until the safe one-shot self-returns there",
+    "M6": "no M6 Mac in either lab",
+}
+VM_NOTE = ("first boot verified in a 16K-page aarch64 VM: install ID change, login screen or setup "
+           "wizard up, network up, no failed units, second boot")
+
+
+def _result_key(result: dict) -> tuple[str, str, str]:
+    profile = result.get("profile", "")
+    repo = result.get("repo") or ""
+    if not repo and profile:
+        from .payload import KNOWN_PROFILES
+
+        repo = KNOWN_PROFILES.get(profile, ("", ""))[0]
+    key = (profile, repo, result.get("release_tag", ""))
+    if not all(key):
+        raise ValueError(f"{result.get('mode')} result for {result.get('host', 'vm')} lacks profile/repo/release_tag")
+    return key
+
+
 def _failure_note(result: dict) -> str:
     for phase in ("boot1", "boot2"):
         failures = result.get("phases", {}).get(phase, {}).get("failures") or []
@@ -51,34 +75,43 @@ def build_receipt(
     gap_issue: str,
     evidence: str,
 ) -> dict:
-    """Return a schema-1 receipt from hw-qa-result.json dicts."""
+    """Return a schema-1 receipt from hw-qa-result.json and vm-qa-result.json dicts.
+
+    A VM run never passes a chip family (it is not a Mac). It is recorded in the
+    known-gap notes, and a failing VM run refuses the receipt for that profile.
+    """
     if not ISSUE_URL_RE.fullmatch(gap_issue or ""):
         raise ValueError(f"--gap-issue must be a GitHub issue or pull URL (got {gap_issue!r})")
     if not evidence.strip():
         raise ValueError("--evidence must name where the QA results live")
     runs: dict[tuple[str, str, str], dict[str, list[dict]]] = {}
+    vm_runs: dict[tuple[str, str, str], list[dict]] = {}
     for result in results:
+        if result.get("mode") == "vm":
+            key = _result_key(result)
+            vm_runs.setdefault(key, []).append(result)
+            runs.setdefault(key, {})
+            continue
         if result.get("mode") != "hw":
             continue
         host = result.get("host", "")
         if host not in LAB_HOSTS:
             raise ValueError(f"unknown lab host {host!r}; add it to LAB_HOSTS")
         _, family = LAB_HOSTS[host]
-        profile = result.get("profile", "")
-        repo = result.get("repo") or ""
-        if not repo and profile:
-            from .payload import KNOWN_PROFILES
-
-            repo = KNOWN_PROFILES.get(profile, ("", ""))[0]
-        key = (profile, repo, result.get("release_tag", ""))
-        if not all(key):
-            raise ValueError(f"result for {host} lacks profile/repo/release_tag")
+        key = _result_key(result)
         runs.setdefault(key, {}).setdefault(family, []).append(result)
 
     profiles: dict[str, dict] = {}
     for (profile, repo, tag), by_family in sorted(runs.items()):
         if profile in profiles:
             raise ValueError(f"{profile}: results for two payloads ({profiles[profile]['tag']}, {tag}); pass one")
+        vm = vm_runs.get((profile, repo, tag), [])
+        failed_vm = [r for r in vm if not r.get("passed")]
+        if failed_vm:
+            # A profile that does not first-boot in the VM blocks the release; it is not a known gap.
+            raise ValueError(f"{profile} {tag}: VM first-boot QA failed ({_failure_note(failed_vm[0])}); "
+                             "fix the image, a failing profile cannot ship as a known gap")
+        vm_note = f"; {VM_NOTE}" if vm else ""
         families: dict[str, dict] = {}
         for family in REQUIRED_CHIP_FAMILIES:
             family_runs = by_family.get(family, [])
@@ -90,7 +123,7 @@ def build_receipt(
                     # The Neo checks are not measured by this harness yet: never claim them.
                     families[family] = _gap(lab, board, evidence, gap_issue,
                                             "MacBook Neo display/backlight/DP/Wi-Fi/input/speaker checks "
-                                            "are not recorded by first-boot QA yet")
+                                            "are not recorded by first-boot QA yet" + vm_note)
                 continue
             if family_runs:
                 board = LAB_HOSTS[family_runs[0]["host"]][0]
@@ -98,10 +131,12 @@ def build_receipt(
             else:
                 board = "none"
                 note = f"no {family} Mac in first-boot QA for this payload"
-            families[family] = _gap(lab, board, evidence, gap_issue, note)
+                if family in FAMILY_GAP_REASON:
+                    note += f" ({FAMILY_GAP_REASON[family]})"
+            families[family] = _gap(lab, board, evidence, gap_issue, note + vm_note)
         profiles[profile] = {"repository": repo, "tag": tag, "families": families}
     if not profiles:
-        raise ValueError("no hardware QA results given")
+        raise ValueError("no QA results given")
     return {"schema": 1, "profiles": profiles}
 
 

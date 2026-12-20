@@ -54,6 +54,9 @@ class PayloadInfo:
     layout_kind: str
     release_tag: str = ""
     repo: str = ""
+    # The payload declares aurora_install_ids: its first boot gives the
+    # installation its own IDs. Without it the installer keeps the image's IDs.
+    has_install_ids: bool = True
 
 
 @dataclass(frozen=True)
@@ -79,6 +82,7 @@ class TestDisk:
     image_root_uuid: str
     orig_root_bytes: int
     root_part_bytes: int
+    install_ids: bool = True
 
 
 def run_cmd(
@@ -253,6 +257,7 @@ def inspect_payload(
     image_esp_serial = ""
     image_boot_uuid = ""
     image_root_uuid = ""
+    has_install_ids = False
 
     if installer_jsons:
         data = json.loads(installer_jsons[0].read_text())
@@ -260,6 +265,7 @@ def inspect_payload(
         profile = entry.get("installation_profile", "")
         layout_kind = entry.get("layout_kind", "")
         ids = entry.get("aurora_install_ids") or {}
+        has_install_ids = bool(ids)
         image_esp_serial = str(ids.get("esp_serial", "")).upper()
         image_boot_uuid = str(ids.get("boot_uuid", "")).lower()
         image_root_uuid = str(ids.get("root_uuid", "")).lower()
@@ -299,6 +305,7 @@ def inspect_payload(
         layout_kind=layout_kind,
         release_tag=release_tag,
         repo=repo,
+        has_install_ids=has_install_ids,
     )
 
 
@@ -637,12 +644,21 @@ def build_test_disk(
     with disk_path.open("wb") as fh:
         fh.truncate(total_mib * MIB)
 
-    esp_serial_raw, esp_serial = new_fat_serial(info.image_esp_serial)
     used_uuids = {info.image_boot_uuid.lower(), info.image_root_uuid.lower()}
-    boot_uuid = new_uuid(used_uuids)
-    used_uuids.add(boot_uuid)
-    root_uuid = new_uuid(used_uuids)
-    used_uuids.add(root_uuid)
+    if info.has_install_ids:
+        esp_serial_raw, esp_serial = new_fat_serial(info.image_esp_serial)
+        boot_uuid = new_uuid(used_uuids)
+        used_uuids.add(boot_uuid)
+        root_uuid = new_uuid(used_uuids)
+        used_uuids.add(root_uuid)
+    else:
+        # As aurora-installer does (NativeOSPartitions): a payload without
+        # aurora_install_ids keeps the image's ESP serial, Boot and Root UUIDs,
+        # because its first boot does not rewrite them.
+        esp_serial = info.image_esp_serial.upper()
+        esp_serial_raw = esp_serial.replace("-", "")
+        boot_uuid = info.image_boot_uuid.lower()
+        root_uuid = info.image_root_uuid.lower()
 
     esp_partuuid = new_uuid(used_uuids)
     used_uuids.add(esp_partuuid)
@@ -694,12 +710,13 @@ def build_test_disk(
             boot_uuid=boot_uuid,
             root_uuid=root_uuid,
         )
-        run_cmd(
-            ["tee", str(mnt / "aurora/install-ids")],
-            input_text=install_ids_text,
-            sudo=True,
-            capture=True,
-        )
+        if info.has_install_ids:
+            run_cmd(
+                ["tee", str(mnt / "aurora/install-ids")],
+                input_text=install_ids_text,
+                sudo=True,
+                capture=True,
+            )
         install_conf = f"format=1\nencrypt={'1' if encrypt else '0'}\n"
         run_cmd(
             ["tee", str(mnt / "omarchy/install.conf")],
@@ -747,6 +764,7 @@ def build_test_disk(
         image_root_uuid=info.image_root_uuid,
         orig_root_bytes=info.orig_root_bytes,
         root_part_bytes=root_mib * MIB,
+        install_ids=info.has_install_ids,
     )
 
 
