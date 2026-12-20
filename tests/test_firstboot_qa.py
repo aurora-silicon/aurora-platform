@@ -123,6 +123,29 @@ class VmCmdlineTests(unittest.TestCase):
         self.assertIn("systemd.default_device_timeout_sec=300", line.split())
 
 
+class ReleaseCompletenessTests(unittest.TestCase):
+    def test_missing_sums_or_parts_mean_incomplete_release(self) -> None:
+        import hashlib
+
+        from qa.firstboot.payload import IncompleteRelease, verify_sha256sums
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "x.zip.part00").write_bytes(b"a")
+            with self.assertRaises(IncompleteRelease):
+                verify_sha256sums(d)
+            h = hashlib.sha256(b"a").hexdigest()
+            (d / "SHA256SUMS").write_text(f"{h}  x.zip.part00\n{h}  x.zip.part01\n")
+            with self.assertRaisesRegex(IncompleteRelease, "part01"):
+                verify_sha256sums(d)
+            (d / "x.zip.part01").write_bytes(b"a")
+            verify_sha256sums(d)
+            for part in d.glob("*.part*"):
+                part.unlink()
+            (d / "x.zip").write_bytes(b"aa")
+            verify_sha256sums(d)
+
+
 class FallbackReportTests(unittest.TestCase):
     def test_grow_is_judged_from_sizes_when_the_flag_is_missing(self) -> None:
         base = {"boot_num": 1, "boot_seconds": 83.0, "page_size": 16384, "graphical_target_active": True,

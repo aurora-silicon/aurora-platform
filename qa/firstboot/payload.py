@@ -132,10 +132,16 @@ def latest_release_tag(repo: str, tag_prefix: str) -> str:
     raise RuntimeError(f"No release matching prefix {tag_prefix!r} in {repo}")
 
 
+class IncompleteRelease(RuntimeError):
+    """The payload release is not fully published yet (assets still uploading)."""
+
+
 def verify_sha256sums(directory: Path) -> None:
+    """Check every downloaded file against SHA256SUMS. A release without SHA256SUMS,
+    or one whose listed zip parts are missing, is still being published."""
     sums_file = directory / "SHA256SUMS"
     if not sums_file.is_file():
-        return
+        raise IncompleteRelease(f"{directory}: no SHA256SUMS (release still being published?)")
     for raw_line in sums_file.read_text().splitlines():
         line = raw_line.strip()
         if not line:
@@ -143,6 +149,9 @@ def verify_sha256sums(directory: Path) -> None:
         expected, name = re.split(r"\s+\*?", line, maxsplit=1)
         target = directory / name
         if not target.is_file():
+            assembled = directory / name.split(".part", 1)[0]
+            if ".zip" in name and not (".part" in name and assembled.is_file()):
+                raise IncompleteRelease(f"{directory}: {name} is listed in SHA256SUMS but was not downloaded")
             continue
         digest = hashlib.sha256()
         with target.open("rb") as fh:
@@ -168,6 +177,11 @@ def download_and_extract_payload(
         return dest_dir
 
     dest_dir.mkdir(parents=True, exist_ok=True)
+    # A cached download without SHA256SUMS came from a release that was still being
+    # published (12-21: a corrupt zip); start over.
+    if not (dest_dir / "SHA256SUMS").is_file():
+        for stale in list(dest_dir.glob("*.zip")) + list(dest_dir.glob("*.zip.part*")):
+            stale.unlink(missing_ok=True)
     # Download metadata and split zip parts if not already present.
     if not list(dest_dir.glob("*.zip.part00")) and not list(dest_dir.glob("*.zip")):
         run_cmd(
