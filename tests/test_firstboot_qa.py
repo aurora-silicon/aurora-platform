@@ -693,13 +693,21 @@ class CatalogSelectionTests(unittest.TestCase):
 
 
 class WorkflowProfilesTests(unittest.TestCase):
-    """The manual dispatch dropdown must offer every profile the harness knows."""
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/firstboot-qa.yml"
+
+    def test_payload_profiles_have_separate_concurrency_groups(self) -> None:
+        # A matrix calls the workflow once per profile with the same github.run_id.
+        block = self.workflow.read_text().split("\nconcurrency:", 1)[1].split("\njobs:", 1)[0]
+        group = next(line for line in block.splitlines() if line.strip().startswith("group:"))
+        self.assertIn("github.run_id", group)
+        self.assertIn("${{ inputs.profile }}", group)
+        self.assertIn("github.event.pull_request.number", group)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", block)
 
     def test_dispatch_options_match_known_profiles(self) -> None:
         from qa.firstboot.payload import KNOWN_PROFILES
 
-        wf = Path(__file__).resolve().parents[1] / ".github/workflows/firstboot-qa.yml"
-        text = wf.read_text()
+        text = self.workflow.read_text()
         block = text.split("workflow_dispatch:", 1)[1].split("options:", 1)[1].split("default:", 1)[0]
         options = [line.strip()[2:] for line in block.splitlines() if line.strip().startswith("- ")]
         self.assertEqual(sorted(options), sorted(KNOWN_PROFILES))

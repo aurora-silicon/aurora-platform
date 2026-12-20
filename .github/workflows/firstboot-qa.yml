@@ -82,7 +82,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: firstboot-qa-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  # Matrix calls share a run ID. Each profile needs its own pending slot.
+  group: firstboot-qa-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}-${{ inputs.profile }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
