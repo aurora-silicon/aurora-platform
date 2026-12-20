@@ -133,6 +133,61 @@ def latest_release_tag(repo: str, tag_prefix: str) -> str:
     raise RuntimeError(f"No release matching prefix {tag_prefix!r} in {repo}")
 
 
+CATALOG_REPO = "aurora-silicon/aurora-distributions"
+CATALOG_CHANNELS = ("testing", "rc", "stable")
+
+
+def catalog_path(profile: str, channel: str) -> str:
+    """Path of a profile's served catalog for channel in aurora-distributions.
+
+    Nightly (testing) is the profile's root catalog.json; Beta (rc) and Stable
+    live under channels/<channel>/.
+    """
+    if channel not in CATALOG_CHANNELS:
+        raise ValueError(f"unknown channel {channel!r}; known: {', '.join(CATALOG_CHANNELS)}")
+    base = f"site/installer/Profiles/{profile}"
+    return f"{base}/catalog.json" if channel == "testing" else f"{base}/channels/{channel}/catalog.json"
+
+
+def tag_from_catalog(catalog: dict, repo: str, profile: str, channel: str) -> str:
+    """Return the single release tag every enabled model of catalog points at."""
+    got = catalog.get("channel")
+    if got != channel:
+        raise RuntimeError(f"{profile} catalog says channel {got!r}, expected {channel!r}")
+    _, prefix = KNOWN_PROFILES[profile]
+    marker = f"https://github.com/{repo}/releases/download/"
+    tags = set()
+    for model in catalog.get("models", []):
+        if model.get("status") != "enabled":
+            continue
+        url = (model.get("payloadArtifact") or {}).get("sourceURL", "")
+        if not url.startswith(marker):
+            raise RuntimeError(f"{profile} {channel} payload {url!r} is not a {repo} release")
+        tags.add(url[len(marker):].split("/", 1)[0])
+    if not tags:
+        raise RuntimeError(f"{profile} {channel} catalog has no enabled model")
+    if len(tags) != 1:
+        raise RuntimeError(f"{profile} {channel} catalog mixes payload tags: {', '.join(sorted(tags))}")
+    tag = tags.pop()
+    if not tag.startswith(prefix):
+        raise RuntimeError(f"{profile} {channel} catalog tag {tag!r} lacks prefix {prefix!r}")
+    return tag
+
+
+def catalog_release_tag(profile: str, channel: str = "testing", ref: str = "main") -> str:
+    """Release tag the served channel catalog installs for profile (what ships)."""
+    repo, _ = KNOWN_PROFILES[profile]
+    proc = run_cmd(
+        [
+            "gh", "api", "-H", "Accept: application/vnd.github.raw+json",
+            f"repos/{CATALOG_REPO}/contents/{catalog_path(profile, channel)}?ref={ref}",
+        ],
+        capture=True,
+        timeout=60,
+    )
+    return tag_from_catalog(json.loads(proc.stdout), repo, profile, channel)
+
+
 class IncompleteRelease(RuntimeError):
     """The payload release is not fully published yet (assets still uploading)."""
 

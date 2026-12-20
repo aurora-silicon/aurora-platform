@@ -13,6 +13,7 @@ from .payload import (
     KNOWN_PROFILES,
     download_and_extract_payload,
     inspect_payload,
+    catalog_release_tag,
     latest_release_tag,
 )
 from .vm_runner import run_vm_qa
@@ -32,7 +33,12 @@ def _resolve_payload(args: argparse.Namespace, work_dir: Path):
             raise SystemExit(f"Unknown profile {args.profile!r}; known: {', '.join(sorted(KNOWN_PROFILES))}")
         default_repo, prefix = KNOWN_PROFILES[args.profile]
         repo = repo or default_repo
-        tag = tag or latest_release_tag(repo, prefix)
+        if not tag:
+            if args.channel == "latest":
+                tag = latest_release_tag(repo, prefix)
+            else:
+                tag = catalog_release_tag(args.profile, args.channel)
+            print(f"selected {tag} ({args.channel})", file=sys.stderr)
     if not repo or not tag:
         raise SystemExit("Provide either --payload-dir or --profile (or --repo + --tag)")
     cache_dir = Path(args.cache_dir) / tag if args.cache_dir else work_dir / "payload"
@@ -96,7 +102,14 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--payload-dir", help="Already-extracted payload directory")
         p.add_argument("--profile", help=f"Distro profile ({', '.join(sorted(KNOWN_PROFILES))})")
         p.add_argument("--repo", help="GitHub repo (default from --profile)")
-        p.add_argument("--tag", help="GitHub release tag (default: newest matching profile)")
+        p.add_argument("--tag", help="GitHub release tag (default: the one --channel serves)")
+        p.add_argument(
+            "--channel",
+            default="testing",
+            choices=["testing", "rc", "stable", "latest"],
+            help="Without --tag, test what this installer channel serves (testing = Nightly; "
+            "default), or 'latest' for the newest matching release",
+        )
         p.add_argument("--cache-dir", help="Directory to cache downloaded payloads")
         p.add_argument("--work-dir", required=True, help="Output/work directory")
         p.add_argument("--inject-initrd-root", help="Overlay an aurora-initrd-root script for PR testing")

@@ -14,12 +14,14 @@ from qa.firstboot.assertions import evaluate_boot_report, is_ppm_nonblank
 from qa.firstboot.cli import format_matrix_markdown
 from qa.firstboot.overlay import COLLECTOR_SH, build_newc_cpio, build_qa_overlay_cpio
 from qa.firstboot.payload import (
+    catalog_path,
     extract_uki,
     new_fat_serial,
     parse_bls_entry,
     parse_grub_cfg,
     parse_limine_conf,
     render_install_ids,
+    tag_from_catalog,
 )
 
 
@@ -644,3 +646,47 @@ class InstallIdsAndAssertionsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CatalogSelectionTests(unittest.TestCase):
+    """Without --tag the VM leg tests what the channel catalog serves."""
+
+    REPO = "aurora-silicon/debian-aurora"
+    URL = "https://github.com/aurora-silicon/debian-aurora/releases/download/{}/x.zip"
+
+    def _catalog(self, *tags: str, channel: str = "testing", status: str = "enabled") -> dict:
+        return {
+            "channel": channel,
+            "models": [
+                {"status": status, "payloadArtifact": {"sourceURL": self.URL.format(t)}} for t in tags
+            ],
+        }
+
+    def test_paths(self) -> None:
+        self.assertEqual(catalog_path("debian-kde", "testing"), "site/installer/Profiles/debian-kde/catalog.json")
+        self.assertEqual(
+            catalog_path("debian-kde", "rc"), "site/installer/Profiles/debian-kde/channels/rc/catalog.json"
+        )
+        with self.assertRaises(ValueError):
+            catalog_path("debian-kde", "edge")
+
+    def test_single_tag(self) -> None:
+        tag = "payload-debian-minimal-50602329423"
+        cat = self._catalog(tag, tag)
+        self.assertEqual(tag_from_catalog(cat, self.REPO, "debian-minimal", "testing"), tag)
+
+    def test_refusals(self) -> None:
+        a, b = "payload-debian-minimal-1", "payload-debian-minimal-2"
+        cases = [
+            self._catalog(a, b),  # mixed tags
+            self._catalog(a, channel="rc"),  # wrong channel
+            self._catalog(a, status="disabled"),  # nothing enabled
+            self._catalog("payload-debian-kde-1"),  # another profile's payload
+        ]
+        for cat in cases:
+            with self.assertRaises(RuntimeError):
+                tag_from_catalog(cat, self.REPO, "debian-minimal", "testing")
+        other = {"channel": "testing", "models": [
+            {"status": "enabled", "payloadArtifact": {"sourceURL": "https://example.org/a/b.zip"}}]}
+        with self.assertRaises(RuntimeError):
+            tag_from_catalog(other, self.REPO, "debian-minimal", "testing")
