@@ -171,13 +171,29 @@ aurora_splash_message() {
   printf '%s' "$text" > "$AURORA_SPLASH_MESSAGE" 2>/dev/null || true
 }
 
+# Retire the message aurora_splash_message showed, if any.
+aurora_splash_clear() {
+  local previous=''
+  previous=$(cat "$AURORA_SPLASH_MESSAGE" 2>/dev/null || true)
+  rm -f -- "$AURORA_SPLASH_MESSAGE" 2>/dev/null || true
+  [[ -n $previous ]] || return 0
+  omarchy_mac_encrypt_splash || return 0
+  plymouth hide-message --text="$previous" 2>/dev/null || true
+}
+
+# Every first-boot step that can take a while says so, under the spinner, so
+# nobody mistakes it for a hang and turns the Mac off in the middle of it.
+AURORA_KEEP_ON='Don'"'"'t turn off your Mac.'
+AURORA_SETUP_MESSAGE="Finishing first-time setup... This can take a few minutes. $AURORA_KEEP_ON"
+
 omarchy_mac_encrypt_progress() {
   local percent=$1 text=${2:-}
   { printf '%s\n' "$percent" >"$PROGRESS_FILE"; } 2>/dev/null || true
   [[ -z $text ]] || AURORA_PROGRESS_LABEL=${text%...}
   omarchy_mac_encrypt_splash || return 0
   plymouth system-update --progress="$percent" 2>/dev/null || true
-  [[ -z ${AURORA_PROGRESS_LABEL:-} ]] || aurora_splash_message "$AURORA_PROGRESS_LABEL... $percent%"
+  [[ -z ${AURORA_PROGRESS_LABEL:-} ]] ||
+    aurora_splash_message "$AURORA_PROGRESS_LABEL... $percent%. $AURORA_KEEP_ON"
 }
 
 # cryptsetup --progress-json prints a JSON line about once a second. Never stop
@@ -642,45 +658,91 @@ aurora_ids_new_boot_uuid() {
   omarchy_mac_encrypt_say "Boot $device: UUID $AURORA_IMAGE_BOOT_UUID -> $AURORA_IDS_BOOT_UUID"
 }
 
+# Root gets this installation's UUID as a metadata UUID change (btrfstune -M):
+# the fsid in the superblock becomes this installation's, and the superblock
+# keeps the image's fsid as its metadata UUID, which the tree blocks still
+# carry. That is two superblock commits, not a rewrite of every tree block,
+# so it takes well under a second whatever the size of the image. An
+# installation made from the same image elsewhere on the disk keeps the
+# image's fsid; the kernel tells the two apart by fsid, and blkid,
+# /dev/disk/by-uuid and root=UUID= name only the fsid.
+#
+# Images built before this used btrfstune -U, which rewrites the fsid in
+# every tree block. Power lost during that rewrite leaves
+# BTRFS_SUPER_FLAG_CHANGING_FSID (1 << 35) set and the filesystem unmountable
+# until it is finished. A power cut during -M leaves
+# BTRFS_SUPER_FLAG_CHANGING_FSID_V2 (1 << 36) with the image's fsid, which
+# current kernels refuse to mount. Both are finished here on the next boot.
+AURORA_BTRFS_CHANGING_FSID=$(( 1 << 35 ))
+AURORA_BTRFS_CHANGING_FSID_V2=$(( 1 << 36 ))
+
+# A superblock field of Root as btrfs inspect-internal dump-super prints it.
+aurora_ids_root_super() {
+  local value
+  value=$(btrfs inspect-internal dump-super "$1" 2>/dev/null | awk -v field="$2" '$1 == field { print $2; exit }')
+  [[ -n $value ]] || aurora_ids_fail "could not read the superblock $2 of Root ($1)"
+  printf '%s\n' "$value"
+}
+
+aurora_ids_root_flags() {
+  local flags
+  flags=$(aurora_ids_root_super "$1" flags) || exit 1
+  [[ $flags =~ ^0x[0-9a-fA-F]+$ ]] || aurora_ids_fail "could not read the superblock flags of Root ($1)"
+  printf '%s\n' "$(( flags ))"
+}
+
+aurora_ids_root_done() {
+  local device=$1 flags
+  flags=$(aurora_ids_root_flags "$device") || exit 1
+  (( !(flags & (AURORA_BTRFS_CHANGING_FSID | AURORA_BTRFS_CHANGING_FSID_V2)) )) &&
+    [[ $(blkid -c /dev/null -s UUID -o value "$device") == "$AURORA_IDS_ROOT_UUID" ]]
+}
+
 aurora_ids_new_root_uuid() {
-  local device=$1 uuid fstype
+  local device=$1 uuid fstype flags
   fstype=$(omarchy_mac_encrypt_fstype "$device")
   # Encryption runs only after the IDs are applied.
   [[ $fstype != crypto_LUKS ]] || return 0
   [[ $fstype == btrfs ]] || aurora_ids_fail "Root ($device) is ${fstype:-unformatted}, not Btrfs"
   uuid=$(blkid -c /dev/null -s UUID -o value "$device") || uuid=""
-  if aurora_ids_root_changing "$device"; then
-    # btrfstune writes the new fsid to the superblock first, flags the change
-    # and only then rewrites the tree blocks, so an interrupted run leaves the
-    # new UUID showing on a half-changed filesystem. -u (no UUID given)
-    # finishes the change it finds; -U with that UUID would be refused,
-    # because this very device already shows it.
+  flags=$(aurora_ids_root_flags "$device") || exit 1
+  if (( flags & AURORA_BTRFS_CHANGING_FSID )); then
+    # An earlier initramfs's -U was interrupted. btrfstune wrote the new fsid
+    # to the superblock first, so it already shows; -u finishes the rewrite
+    # it finds (-U with that UUID would be refused: this very device shows
+    # it). Every tree block is rewritten, which can take a while.
     [[ $uuid == "$AURORA_IDS_ROOT_UUID" ]] ||
       aurora_ids_fail "Root ($device) has an unfinished change to UUID ${uuid:-none}, not this installation's"
+    aurora_splash_message "$AURORA_SETUP_MESSAGE"
+    omarchy_mac_encrypt_say "Root $device: finishing the interrupted change to UUID $AURORA_IDS_ROOT_UUID"
     btrfstune -f -u "$device" || aurora_ids_fail "btrfstune could not finish giving Root its new UUID"
-    ! aurora_ids_root_changing "$device" && [[ $(blkid -c /dev/null -s UUID -o value "$device") == "$AURORA_IDS_ROOT_UUID" ]] ||
-      aurora_ids_fail "Root ($device) did not finish its UUID change"
+    aurora_ids_root_done "$device" || aurora_ids_fail "Root ($device) did not finish its UUID change"
     omarchy_mac_encrypt_say "Root $device: finished the interrupted change to UUID $AURORA_IDS_ROOT_UUID"
     return 0
   fi
-  if [[ $uuid == "$AURORA_IDS_ROOT_UUID" ]]; then
+  if (( flags & AURORA_BTRFS_CHANGING_FSID_V2 )); then
+    # -M commits the in-progress flag first, then the new fsid with the flag
+    # cleared, so an interrupted change still shows the image's fsid.
+    # btrfstune resumes such a change only to the fsid the superblock shows:
+    # -m (no UUID given) does that, which just clears the flag. Then -M
+    # below makes the change again.
+    [[ $uuid == "$AURORA_IMAGE_ROOT_UUID" ]] ||
+      aurora_ids_fail "Root ($device) has an unfinished metadata UUID change on UUID ${uuid:-none}, not the image's"
+    btrfstune -m "$device" || aurora_ids_fail "btrfstune could not clear the unfinished change of Root's UUID"
+    flags=$(aurora_ids_root_flags "$device") || exit 1
+    (( !(flags & AURORA_BTRFS_CHANGING_FSID_V2) )) &&
+      [[ $(blkid -c /dev/null -s UUID -o value "$device") == "$AURORA_IMAGE_ROOT_UUID" ]] ||
+      aurora_ids_fail "Root ($device) still has an unfinished change of its UUID"
+  elif [[ $uuid == "$AURORA_IDS_ROOT_UUID" ]]; then
     return 0
+  else
+    [[ $uuid == "$AURORA_IMAGE_ROOT_UUID" ]] ||
+      aurora_ids_fail "Root ($device) has UUID ${uuid:-none}, neither the image's nor this installation's"
   fi
-  [[ $uuid == "$AURORA_IMAGE_ROOT_UUID" ]] ||
-    aurora_ids_fail "Root ($device) has UUID ${uuid:-none}, neither the image's nor this installation's"
-  # -U rewrites the fsid in every metadata block, so the metadata UUID is new
-  # too. An interrupted run is finished above on the next boot.
-  btrfstune -f -U "$AURORA_IDS_ROOT_UUID" "$device" ||
+  btrfstune -M "$AURORA_IDS_ROOT_UUID" "$device" ||
     aurora_ids_fail "btrfstune could not give Root its new UUID"
+  aurora_ids_root_done "$device" || aurora_ids_fail "Root ($device) did not keep its new UUID"
   omarchy_mac_encrypt_say "Root $device: UUID $AURORA_IMAGE_ROOT_UUID -> $AURORA_IDS_ROOT_UUID"
-}
-
-# True while the superblock carries BTRFS_SUPER_FLAG_CHANGING_FSID (1 << 35).
-aurora_ids_root_changing() {
-  local flags
-  flags=$(btrfs inspect-internal dump-super "$1" 2>/dev/null | awk '$1 == "flags" { print $2; exit }')
-  [[ $flags =~ ^0x[0-9a-fA-F]+$ ]] || aurora_ids_fail "could not read the superblock flags of Root ($1)"
-  (( flags & (1 << 35) ))
 }
 
 # Replace the image's IDs with this installation's. The new copy is made
@@ -904,6 +966,7 @@ aurora_install_ids() {
   # through the long Btrfs conversion and publish the marker-based handoff
   # before changing ext4. A retry still checks ext4 even with applied IDs.
   aurora_ids_check_boot_uuid "$boot_device" >/dev/null
+  aurora_splash_message "$AURORA_SETUP_MESSAGE"
   aurora_ids_rewrite "$boot_device" "$root_device"
   aurora_ids_new_boot_uuid "$boot_device"
   udevadm trigger --action=change "$boot_device" "$root_device" 2>/dev/null || true
@@ -911,6 +974,7 @@ aurora_install_ids() {
   BOOT_UUID=$AURORA_IDS_BOOT_UUID
   AURORA_ROOT_UUID=$AURORA_IDS_ROOT_UUID
   aurora_ids_alias_root "$root_device"
+  aurora_splash_clear
 }
 
 # The root this installation's partition UUID names, never another copy that

@@ -165,15 +165,16 @@ printf '%s\\n' '{{"device_bytes":"370","device_size":"1000"}}' 'cryptsetup notic
             result = subprocess.run(['bash', '-c', script], env=environment, capture_output=True, text=True, check=True)
             self.assertEqual(result.stdout, 'cryptsetup notice\n')
             calls = [line for line in log.read_text().splitlines() if line != '--ping']
+            KEEP_ON = "Don't turn off your Mac."
             self.assertEqual(calls, [
                 'system-update --progress=0',
-                'display-message --text=Encrypting your drive... 0%',
+                'display-message --text=Encrypting your drive... 0%. ' + KEEP_ON,
                 'system-update --progress=37',
-                'hide-message --text=Encrypting your drive... 0%',
-                'display-message --text=Encrypting your drive... 37%',
+                'hide-message --text=Encrypting your drive... 0%. ' + KEEP_ON,
+                'display-message --text=Encrypting your drive... 37%. ' + KEEP_ON,
                 'system-update --progress=100',
-                'hide-message --text=Encrypting your drive... 37%',
-                'display-message --text=Encrypting your drive... 100%',
+                'hide-message --text=Encrypting your drive... 37%. ' + KEEP_ON,
+                'display-message --text=Encrypting your drive... 100%. ' + KEEP_ON,
             ])
             self.assertEqual((temporary / 'progress').read_text(), '100\n')
 
