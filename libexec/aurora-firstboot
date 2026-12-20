@@ -55,28 +55,90 @@ wheel_owner() {
 # on every boot; rebuild it, which on Limine images also rebuilds the unified
 # kernel images and their command lines from fstab, so nothing names the
 # image's IDs any more. A failure leaves the marker for the next boot.
+# It takes the lock the keymap and Secure Enclave rebuilds take, so only one
+# initrd builder runs at a time. When every initrd was rebuilt after the IDs
+# changed (by one of those, which read the same configuration), it is done.
 refresh_install_ids() {
-  local marker=$state/ids-changed
+  local marker=$state/ids-changed lock_dir=${AURORA_RUN_DIR:-/run} status=0
   [[ -e $marker ]] || return 0
-  if [[ -e ${AURORA_NIXOS_MARKER:-/etc/NIXOS} ]]; then
-    :
+  exec 7> "$lock_dir/aurora-initrd-keymap.lock" && flock 7 ||
+    { exec 7>&- 2>/dev/null; warn 'could not take the initrd rebuild lock'; return 1; }
+  if [[ ! -e $marker ]]; then
+    status=3
+  elif initrds_newer_than "$marker"; then
+    ids_rebuilt
+    status=3
+  elif [[ -e ${AURORA_NIXOS_MARKER:-/etc/NIXOS} ]]; then
+    ids_rebuilt
   elif command -v dracut >/dev/null 2>&1; then
-    dracut --regenerate-all --force || { warn 'could not rebuild the initrd with this installation'"'"'s IDs'; return 1; }
+    dracut --regenerate-all --force && ids_rebuilt || status=1
   elif command -v mkinitcpio >/dev/null 2>&1; then
-    mkinitcpio -P || { warn 'could not rebuild the initrd with this installation'"'"'s IDs'; return 1; }
+    mkinitcpio -P && ids_rebuilt || status=1
   else
-    warn 'no initrd builder to rebuild the initrd with this installation'"'"'s IDs'
-    return 1
+    status=2
   fi
-  rm -f -- "$marker"
-  sync "$state" 2>/dev/null || sync
-  log 'rebuilt the initrd with this installation'"'"'s IDs'
+  exec 7>&-
+  case $status in
+    0) log 'rebuilt the initrd with this installation'"'"'s IDs' ;;
+    1) warn 'could not rebuild the initrd with this installation'"'"'s IDs' ;;
+    2) warn 'no initrd builder to rebuild the initrd with this installation'"'"'s IDs' ;;
+    3) log 'another initrd rebuild already carried this installation'"'"'s IDs' ;;
+  esac
+  (( status == 0 || status == 3 ))
 }
+
+# Whether there is an initrd and every one was written after $1.
+initrds_newer_than() {
+  local image found=0
+  for image in "$boot_dir"/initramfs-*.img "$boot_dir"/initrd.img-* "$boot_dir"/initrd-*; do
+    [[ -f $image && $image != *rescue* && $image != *kdump* && $image != *fallback* ]] || continue
+    [[ $image -nt $1 ]] || return 1
+    found=1
+  done
+  (( found ))
+}
+
+ids_rebuilt() {
+  [[ -e $state/ids-changed ]] || return 0
+  rm -f -- "$state/ids-changed"
+  sync "$state" 2>/dev/null || sync
+}
+
+# Nothing before the greeter needs the rebuild: the current initrd maps the
+# image's IDs to this installation's on every boot. With a generic initrd it
+# takes tens of seconds, which kept the greeter from starting on the first
+# boot with nothing on the splash. Queue it after graphical.target at low
+# priority; without systemd it runs here, as before.
+self=${AURORA_FIRSTBOOT_SELF:-/usr/lib/aurora/aurora-firstboot}
+defer_install_ids() {
+  local unit=aurora-initrd-ids.service
+  [[ -e $state/ids-changed ]] || return 0
+  if [[ -d ${AURORA_SYSTEMD_DIR:-/run/systemd/system} && -x $self ]] && command -v systemd-run >/dev/null 2>&1; then
+    if [[ $(systemctl show -P LoadState "$unit" 2>/dev/null) == loaded ]]; then
+      return 0
+    fi
+    if systemd-run --no-block --quiet --collect --unit="$unit" \
+      --description="Rebuild the Aurora initrd with this installation's IDs" \
+      --property=After=graphical.target --property=RequiresMountsFor=/boot \
+      --nice=10 --property=IOSchedulingClass=idle \
+      "$self" --refresh-install-ids; then
+      log 'the initrd rebuild with this installation'"'"'s IDs runs after the greeter starts'
+      return 0
+    fi
+    warn 'could not queue the initrd rebuild; running it now'
+  fi
+  refresh_install_ids
+}
+
+if [[ ${1:-} == --refresh-install-ids ]]; then
+  refresh_install_ids
+  exit $?
+fi
 
 # The owner wizard can finish while an initrd rebuild is still pending.
 # Retry on a normal service start, even after setup removed its pending file.
 if [[ $# == 0 && ${AURORA_FIRSTBOOT_SKIP_IDS:-0} != 1 ]]; then
-  refresh_install_ids || true
+  defer_install_ids || true
 fi
 # END per-install IDs
 
