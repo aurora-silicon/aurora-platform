@@ -710,11 +710,34 @@ aurora_ids_rewrite_file() {
   omarchy_mac_encrypt_say "replaced the image's IDs in ${file#/run/aurora-root/ids/}"
 }
 
-aurora_ids_rewrite() {
+# GRUB environment block on the handed-over ESP. Until every stub has been
+# replaced, even the image stub can select the unique, already synced marker.
+aurora_ids_publish_grub_env() {
+  local file=$1 block padding
+  printf -v block '# GRUB Environment Block\naurora_install_boot=%s\n' "$AURORA_IDS_BOOT_UUID"
+  printf -v padding '%*s' "$((1024 - ${#block}))" ''
+  block+=${padding// /#}
+  if [[ -e $file || -L $file ]]; then
+    [[ -f $file && ! -L $file && $(stat -c %s "$file") == 1024 && $(<"$file") == "$block" ]] ||
+      aurora_ids_fail 'invalid or stale GRUB environment block'
+    return 0
+  fi
+  rm -f -- "$file.tmp" || aurora_ids_fail 'could not clear the temporary GRUB environment block'
+  printf '%s' "$block" > "$file.tmp" || aurora_ids_fail 'could not write the GRUB environment block'
+  sync -- "$file.tmp" 2>/dev/null || sync
+  mv -f -- "$file.tmp" "$file" || aurora_ids_fail 'could not publish the GRUB environment block'
+  sync -f "${file%/*}" 2>/dev/null || sync
+}
+
+aurora_ids_rewrite() (
   local boot_device=$1 root_device=$2 base=/run/aurora-root/ids file marker
   mkdir -p "$base/esp" "$base/boot" "$base/root"
   mount -t vfat "$ESP_DEVICE" "$base/esp" || aurora_ids_fail 'could not mount the EFI partition'
+  # In particular, release Boot after an interrupted btrfstune so a retry
+  # can run e2fsck. Scope the cleanup to these private initramfs mounts.
+  trap 'for mnt in root boot esp; do umount "$base/$mnt" 2>/dev/null || true; done' EXIT
   mount -t ext4 "$boot_device" "$base/boot" || aurora_ids_fail 'could not mount Boot'
+  local grub_env=$base/esp/aurora/grub-$AURORA_IMAGE_BOOT_UUID.env
   marker=$base/boot/$AURORA_IDS_APPLIED
   local expected observed
   printf -v expected 'boot_uuid=%s\nroot_uuid=%s\n' "$AURORA_IDS_BOOT_UUID" "$AURORA_IDS_ROOT_UUID"
@@ -722,28 +745,13 @@ aurora_ids_rewrite() {
   if [[ ! -e $marker ]]; then
     [[ $(omarchy_mac_encrypt_fstype "$root_device") == btrfs ]] ||
       aurora_ids_fail 'Root is already encrypted, but its boot configuration was never given this installation’s IDs'
-    mount -t btrfs -o subvol=root "$root_device" "$base/root" || aurora_ids_fail 'could not mount Root'
-    # Copies left by a power cut during an earlier rewrite are not
-    # configuration; remove them before looking for the image's IDs.
-    find "$base/esp" "$base/boot" "$base/root/etc" -maxdepth 4 -type f -name '*.aurora-ids' -delete 2>/dev/null || true
-    # Collect the paths before rewriting. A process substitution would hide
-    # find errors and let us mark a partial scan complete.
     local dir list=$base/config-files stubs=$base/esp-files
     find "$base/esp" -maxdepth 4 -type f \( -iname '*.conf' -o -iname '*.cfg' \) -print0 > "$stubs" ||
       aurora_ids_fail 'could not scan the EFI partition'
-    find "$base/boot" -maxdepth 4 -type f \( -name '*.conf' -o -name '*.cfg' \) -print0 > "$list" ||
-      aurora_ids_fail 'could not scan Boot'
-    find "$base/root/etc" -maxdepth 1 -type f \( -name fstab -o -name crypttab \) -print0 >> "$list" ||
-      aurora_ids_fail 'could not scan /etc'
-    for dir in aurora kernel default nixos; do
-      [[ -d $base/root/etc/$dir ]] || continue
-      find "$base/root/etc/$dir" -maxdepth 1 -type f -print0 >> "$list" ||
-        aurora_ids_fail "could not scan /etc/$dir"
-    done
     # Both ESP stubs must work until the last one has been replaced. Keep
     # both names durable across the transition, including a partial retry.
     local -a missing=()
-    local old new
+    local old new has_grub=0
     for dir in grub grub2; do
       old=$base/boot/$dir/aurora-boot-$AURORA_IMAGE_BOOT_UUID
       new=$base/boot/$dir/aurora-boot-$AURORA_IDS_BOOT_UUID
@@ -754,7 +762,9 @@ aurora_ids_rewrite() {
       if [[ -f $old && ! -e $new ]]; then
         cp -a -- "$old" "$new" || aurora_ids_fail 'could not stage the GRUB Boot marker'
       fi
-      if [[ ! -f $new ]]; then
+      if [[ -f $new ]]; then
+        has_grub=1
+      else
         missing+=(-e "/$dir/aurora-boot-$AURORA_IMAGE_BOOT_UUID" -e "/$dir/aurora-boot-$AURORA_IDS_BOOT_UUID")
       fi
     done
@@ -770,11 +780,36 @@ aurora_ids_rewrite() {
       done < "$stubs"
     fi
     sync -f "$base/boot" 2>/dev/null || sync
+    if (( has_grub )); then
+      aurora_ids_publish_grub_env "$grub_env"
+    fi
+  fi
+  aurora_ids_new_root_uuid "$root_device"
+  if [[ ! -e $marker ]]; then
+    mount -t btrfs -o subvol=root "$root_device" "$base/root" || aurora_ids_fail 'could not mount Root'
+    # Copies left by a power cut during an earlier rewrite are not
+    # configuration; remove them before looking for the image's IDs.
+    find "$base/esp" "$base/boot" "$base/root/etc" -maxdepth 4 -type f -name '*.aurora-ids' -delete 2>/dev/null || true
+    # Collect the paths before rewriting. A process substitution would hide
+    # find errors and let us mark a partial scan complete.
+    find "$base/boot" -maxdepth 4 -type f \( -name '*.conf' -o -name '*.cfg' \) -print0 > "$list" ||
+      aurora_ids_fail 'could not scan Boot'
+    find "$base/root/etc" -maxdepth 1 -type f \( -name fstab -o -name crypttab \) -print0 >> "$list" ||
+      aurora_ids_fail 'could not scan /etc'
+    for dir in aurora kernel default nixos; do
+      [[ -d $base/root/etc/$dir ]] || continue
+      find "$base/root/etc/$dir" -maxdepth 1 -type f -print0 >> "$list" ||
+        aurora_ids_fail "could not scan /etc/$dir"
+    done
     while IFS= read -r -d '' file; do
       aurora_ids_rewrite_file "$file"
     done < "$stubs"
     rm -- "$stubs"
     sync -f "$base/esp" 2>/dev/null || sync
+    if (( has_grub )); then
+      rm -- "$grub_env" || aurora_ids_fail 'could not retire the GRUB environment block'
+      sync -f "$base/esp" 2>/dev/null || sync
+    fi
     for dir in grub grub2; do
       old=$base/boot/$dir/aurora-boot-$AURORA_IMAGE_BOOT_UUID
       [[ -f $old ]] || continue
@@ -807,7 +842,8 @@ aurora_ids_rewrite() {
     aurora_ids_fail 'invalid or stale installation ID completion marker'
   umount "$base/boot" || aurora_ids_fail 'could not unmount Boot'
   umount "$base/esp" || aurora_ids_fail 'could not unmount the EFI partition'
-}
+  trap - EXIT
+)
 
 # root= on a command line written before this installation had its own IDs
 # names the image's Root UUID. Let it find this installation's root (and,
@@ -868,7 +904,6 @@ aurora_install_ids() {
   # through the long Btrfs conversion and publish the marker-based handoff
   # before changing ext4. A retry still checks ext4 even with applied IDs.
   aurora_ids_check_boot_uuid "$boot_device" >/dev/null
-  aurora_ids_new_root_uuid "$root_device"
   aurora_ids_rewrite "$boot_device" "$root_device"
   aurora_ids_new_boot_uuid "$boot_device"
   udevadm trigger --action=change "$boot_device" "$root_device" 2>/dev/null || true

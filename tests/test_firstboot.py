@@ -34,7 +34,8 @@ class GrubTests(unittest.TestCase):
     def test_fedora_stub_locates_boot_before_any_search(self):
         stub = self.grub.fedora_stub(BOOT, '/grub2')
         self.assert_no_unhinted_search(stub)
-        locate = stub.index('test -f "($aurora_disk,gpt$aurora_number)/grub2/aurora-boot-' + BOOT)
+        self.assertIn('set aurora_marker=/grub2/aurora-boot-' + BOOT, stub)
+        locate = stub.index('test -f "($aurora_disk,gpt$aurora_number)$aurora_marker"')
         self.assertLess(locate, stub.index('set root="$aurora_boot"'))
         self.assertIn('export aurora_boot', stub)
         self.assertNotIn('--fs-uuid', stub)
@@ -54,7 +55,7 @@ class GrubTests(unittest.TestCase):
                 ('33', 'hd0,gpt33'), ('128', 'hd0,gpt128'),
             ):
                 script = """
-                    aurora_disk=hd0
+                    aurora_disk=hd0 aurora_esp=hd0,gpt1
                     set() { export "$1"; }
                     test() {
                         for slot in $SLOTS; do

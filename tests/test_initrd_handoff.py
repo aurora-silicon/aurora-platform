@@ -8,6 +8,7 @@ tests/loop-conversion repeats these cases on real loop devices.
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -494,10 +495,13 @@ class PerInstallIDTests(unittest.TestCase):
                 self.assertEqual(result.stdout.split(), events.split())
 
     def test_failed_config_scan_or_read_never_marks_the_rewrite_complete(self):
-        for failure in ('find', 'grep', 'directory', 'symlink', 'missing', 'resumed', 'partial', 'none'):
+        for failure in ('find', 'grep', 'directory', 'symlink', 'missing', 'resumed', 'partial', 'stale', 'none'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp)
                 (base / 'root/etc').mkdir(parents=True)
+                (base / 'esp/aurora').mkdir(parents=True)
+                if failure == 'stale':
+                    (base / f'esp/aurora/grub-{self.IMAGE_BOOT}.env').write_text('wrong installation')
                 fstab = base / 'root/etc/fstab'
                 fstab.write_text(f'UUID={self.IMAGE_BOOT} /boot ext4 defaults 0 2\n')
                 stubs = []
@@ -529,10 +533,11 @@ class PerInstallIDTests(unittest.TestCase):
                     umount() {{ :; }}
                     sync() {{ :; }}
                     omarchy_mac_encrypt_fstype() {{ echo btrfs; }}
+                    aurora_ids_new_root_uuid() {{ :; }}
                     omarchy_mac_encrypt_fail() {{ echo "$*" >&2; exit 1; }}
                     mv() {{
                         command mv "$@"
-                        if [[ $FAILURE == partial && ${{!#}} == "$FIXTURE"/esp/* ]]; then exit 73; fi
+                        if [[ $FAILURE == partial && ${{!#}} == "$FIXTURE"/esp/*/grub.cfg ]]; then exit 73; fi
                     }}
                     find() {{
                         if [[ $FAILURE == find && $1 == "$FIXTURE/root/etc" ]]; then return 1; fi
@@ -557,8 +562,8 @@ class PerInstallIDTests(unittest.TestCase):
                 if failure == 'partial':
                     self.assertEqual(result.returncode, 73, result.stderr)
                     self.assertEqual(sum(ROOT_PARTUUID in stub.read_text() for stub in stubs), 1)
-                if failure == 'missing':
-                    self.assertIn('missing GRUB Boot marker', result.stderr)
+                if failure in ('missing', 'stale'):
+                    self.assertIn('missing GRUB Boot marker' if failure == 'missing' else 'stale GRUB', result.stderr)
                     self.assertTrue(all(self.IMAGE_BOOT in stub.read_text() for stub in stubs))
                     self.assertIn(self.IMAGE_BOOT, fstab.read_text())
                     continue
@@ -566,6 +571,114 @@ class PerInstallIDTests(unittest.TestCase):
                     target = stub.read_text().split()[-1].lstrip('/')
                     self.assertTrue((base / 'boot' / target).is_file(), target)
                 self.assertIn(ROOT_PARTUUID if success else self.IMAGE_BOOT, fstab.read_text())
+
+    def test_grub_reaches_own_initramfs_through_interrupted_conversion(self):
+        grub = runpy.run_path(str(ROOT / 'images/harden-grub.py'))
+        env_name = f'aurora/grub-{self.IMAGE_BOOT}.env'
+        for directory, generate in (('grub', grub['arch_stub']), ('grub2', grub['fedora_stub'])):
+            with self.subTest(directory=directory), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                (base / 'root/etc').mkdir(parents=True)
+                (base / 'esp/aurora').mkdir(parents=True)
+                (base / 'esp/aurora/install-ids').write_text(self.ids(boot=ROOT_PARTUUID, root=ROOT_UUID))
+                boot = base / 'boot' / directory
+                boot.mkdir(parents=True)
+                (boot / f'aurora-boot-{self.IMAGE_BOOT}').touch()
+                (base / 'boot/initrd.img').touch()
+                (base / 'uuid').write_text(self.IMAGE_BOOT)
+                main = boot / 'grub.cfg'
+                main.write_text(grub['harden_main'](
+                    f'search --fs-uuid --set=root {self.IMAGE_BOOT}\ninitrd /initrd.img\n',
+                    '1FE0-7AA4', self.IMAGE_BOOT))
+                stubs = [base / 'esp/EFI' / vendor / 'grub.cfg' for vendor in ('BOOT', 'vendor')]
+                for stub in stubs:
+                    stub.parent.mkdir(parents=True)
+                    stub.write_text(generate(self.IMAGE_BOOT, '/' + directory))
+
+                # Each retry sees the preceding writes. The second copy in an
+                # earlier GPT slot still has the original marker and UUID.
+                for stop in ('root', 'first-stub', 'retired', 'ext4', 'done'):
+                    result = subprocess.run(['bash', '-c', f"""
+                        set -euo pipefail
+                        source "{ROOT}/vendor/omarchy-mac-encrypt"
+                        {ADAPTER.replace('/run/aurora-root/ids', '$FIXTURE')}
+                        mount() {{ :; }}
+                        umount() {{ :; }}
+                        sync() {{ :; }}
+                        udevadm() {{ :; }}
+                        aurora_ids_partition() {{ echo "$2"; }}
+                        blkid() {{ cat "$FIXTURE/uuid"; }}
+                        e2fsck() {{ :; }}
+                        tune2fs() {{
+                            if [[ $1 == -l ]]; then echo 'Filesystem features: metadata_csum_seed'; return; fi
+                            if [[ $STOP == ext4 ]]; then exit 73; fi
+                            echo "$2" > "$FIXTURE/uuid"
+                        }}
+                        aurora_ids_new_root_uuid() {{ if [[ $STOP == root ]]; then exit 73; fi; }}
+                        aurora_ids_alias_root() {{ :; }}
+                        omarchy_mac_encrypt_fstype() {{ echo btrfs; }}
+                        omarchy_mac_encrypt_fail() {{ echo "$*" >&2; exit 1; }}
+                        mv() {{
+                            command mv "$@"
+                            if [[ $STOP == first-stub && ${{!#}} == */grub.cfg ]]; then exit 73; fi
+                        }}
+                        rm() {{
+                            command rm "$@"
+                            if [[ $STOP == retired && ${{!#}} == */aurora-boot-$AURORA_IMAGE_BOOT_UUID ]]; then exit 73; fi
+                        }}
+                        AURORA_IDS_ESP_DIR=$FIXTURE/esp ESP_DEVICE=esp ESP_UUID=4F4D-5801
+                        BOOT_UUID={self.IMAGE_BOOT} AURORA_ROOT_UUID={self.IMAGE_ROOT}
+                        aurora_install_ids
+                    """], env=dict(os.environ, FIXTURE=tmp, STOP=stop), text=True, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 0 if stop == 'done' else 73, (stop, result.stderr))
+                    self.assertEqual((base / 'uuid').read_text().strip(),
+                                     ROOT_PARTUUID if stop == 'done' else self.IMAGE_BOOT)
+                    env = base / 'esp' / env_name
+                    self.assertEqual(env.exists(), stop in ('root', 'first-stub'))
+                    if env.exists():
+                        block = f'# GRUB Environment Block\naurora_install_boot={ROOT_PARTUUID}\n'
+                        self.assertEqual(env.read_bytes(), block.ljust(1024, '#').encode())
+                    expected = {'root': 0, 'first-stub': 1}.get(stop, 2)
+                    self.assertEqual(sum(ROOT_PARTUUID in stub.read_text() for stub in stubs), expected)
+                    for stub in stubs:
+                        self.check_grub_handoff(base, stub.read_text(), main.read_text())
+                    if stop == 'root':
+                        # Even if only the peer still has the image marker,
+                        # a damaged handoff cannot make it the recovery disk.
+                        original = env.read_bytes()
+                        env.write_text('aurora_install_boot=bad-id\n')
+                        old_marker = boot / f'aurora-boot-{self.IMAGE_BOOT}'
+                        old_marker.unlink()
+                        self.check_grub_handoff(base, stubs[0].read_text(), main.read_text(), reachable=False)
+                        old_marker.touch()
+                        env.write_bytes(original)
+
+    def check_grub_handoff(self, base, stub, main, reachable=True):
+        # Execute the generated discovery and main root assignment with GRUB
+        # filesystem commands backed by the fixture. Never search by UUID.
+        self.assertNotIn('--fs-uuid', stub + main)
+        script = r"""
+            aurora_disk=hd0 aurora_esp=hd0,gpt1
+            set() { export "$1"; }
+            test() {
+                case $2 in
+                    "(hd0,gpt1)"*) [[ -f esp/${2#*)} ]] ;;
+                    "(hd0,gpt4)"*) [[ $2 == */aurora-boot-"$IMAGE" ]] ;;
+                    "(hd0,gpt128)"*) [[ -f boot/${2#*)} ]] ;;
+                    *) return 1 ;;
+                esac
+            }
+            load_env() {
+                [[ $1 == "--file=(hd0,gpt1)"* && $2 == aurora_install_boot ]]
+                aurora_install_boot=$(sed -n 's/^aurora_install_boot=//p' "esp/${1#*)}")
+            }
+            regexp() { [[ $2 =~ $1 ]]; }
+            initrd() { [[ $root == hd0,gpt128 && -f boot/$1 ]]; }
+        """ + stub[stub.index('set aurora_boot='):stub.index('  set prefix=')] + 'else exit 1; fi\n'
+        script += '[[ $root == hd0,gpt128 ]] || exit 2\nroot=\n' + main[main.index('set root='):]
+        result = subprocess.run(['bash', '-ec', script], cwd=base, env=dict(os.environ, IMAGE=self.IMAGE_BOOT),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0 if reachable else 1, result.stdout + result.stderr)
 
     def test_an_initramfs_that_knows_this_installations_ids_changes_nothing(self):
         result = self.fixture(self.ids(boot='4f4d5801-424f-4f54-8000-000000000001', root=ROOT_UUID)).run()

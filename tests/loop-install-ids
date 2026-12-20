@@ -154,6 +154,15 @@ fi
 [[ $(blkid -c /dev/null -s UUID -o value "${boot[B]}") == "$image_boot" ]]
 [[ $(blkid -c /dev/null -s UUID -o value "${root[B]}") == "$image_root" ]]
 refute cryptsetup isLuks "${root[B]}"
+# Before touching Root, the old stub must already have a unique marker
+# to select even though both copies still carry the image Boot UUID.
+mount -o ro "${esp[B]}" "$scratch/mnt"
+grep -Fxq "aurora_install_boot=${new_boot[B]}" "$scratch/mnt/aurora/grub-$image_boot.env"
+grep -Fq "/aurora/grub-$image_boot.env" "$scratch/mnt/EFI/BOOT/grub.cfg"
+umount "$scratch/mnt"
+mount -o ro "${boot[B]}" "$scratch/mnt"
+[[ -f $scratch/mnt/grub/aurora-boot-${new_boot[B]} && -f $scratch/mnt/grub/aurora-boot-$image_boot ]]
+umount "$scratch/mnt"
 rm -f "$scratch/failure"
 cat > "$scratch/wrappers/btrfstune" <<'EOF'
 #!/bin/bash
@@ -188,6 +197,7 @@ if PATH="$scratch/wrappers:$PATH" first_boot B; then
 fi
 [[ $(blkid -c /dev/null -s UUID -o value "${boot[B]}") == "$image_boot" ]]
 mount -o ro "${esp[B]}" "$scratch/mnt"
+[[ ! -e $scratch/mnt/aurora/grub-$image_boot.env ]]
 grep -q "/grub/aurora-boot-${new_boot[B]}" "$scratch/mnt/EFI/BOOT/grub.cfg"
 refute grep -q -- '--fs-uuid' "$scratch/mnt/EFI/BOOT/grub.cfg"
 umount "$scratch/mnt"
