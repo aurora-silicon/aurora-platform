@@ -123,6 +123,16 @@ class VmCmdlineTests(unittest.TestCase):
         self.assertIn("systemd.default_device_timeout_sec=300", line.split())
 
 
+class MatrixPowercutTests(unittest.TestCase):
+    def test_not_applicable_powercut_is_not_counted(self) -> None:
+        res = {"mode": "vm", "profile": "nixos-kde", "release_tag": "payload-nixos-kde-1", "passed": True,
+               "phases": {"boot1": {"passed": True}, "boot2": {"passed": True},
+                          "powercut_changing_fsid_v2": {"passed": True, "not_applicable": "no install IDs"},
+                          "powercut_mid_firstboot": {"passed": False}}}
+        md = format_matrix_markdown([res])
+        self.assertIn("FAIL (0/1), 1 n/a", md)
+
+
 class ReceiptTests(unittest.TestCase):
     def test_receipt_passes_only_measured_families(self) -> None:
         from qa.firstboot.receipt import REQUIRED_CHIP_FAMILIES, build_receipt

@@ -28,6 +28,10 @@ from .payload import (
     run_cmd,
 )
 
+class _SkipPhase(Exception):
+    """A phase that does not apply to this payload."""
+
+
 CHOSEN_ESP_PROPERTIES = (
     "aurora,efi-system-partition",
     "asahi,efi-system-partition",
@@ -500,9 +504,25 @@ def run_vm_qa(
     # Phase 3: Power-cut recovery tests!
     if run_powercut:
         # 3a: Interrupted btrfstune -M (CHANGING_FSID_V2 left on Root superblock) -> recover on next boot.
+        # Only a payload whose first boot gives the install its own IDs changes the
+        # Root FSID; one without aurora_install_ids keeps the image's (as the
+        # installer does), so an interrupted FSID change cannot happen there.
         pc1_disk_path = work_dir / "powercut-fsid-disk.raw"
-        pc1_disk = build_test_disk(info, pc1_disk_path, grow_mib=2048, encrypt=encrypt, root_files=root_files)
+        if not info.has_install_ids:
+            summary["phases"]["powercut_changing_fsid_v2"] = {
+                "passed": True,
+                "not_applicable": "payload has no aurora_install_ids: its first boot never changes the Root FSID",
+                "failures": [],
+                "warnings": [],
+            }
+        pc1_disk = (
+            build_test_disk(info, pc1_disk_path, grow_mib=2048, encrypt=encrypt, root_files=root_files)
+            if info.has_install_ids
+            else None
+        )
         try:
+            if pc1_disk is None:
+                raise _SkipPhase
             inject_btrfs_changing_fsid_v2(pc1_disk_path)
             pc1 = _boot_vm_once(
                 disk_path=pc1_disk_path,
@@ -535,6 +555,8 @@ def run_vm_qa(
                 "failures": pc1_assert.failures,
                 "warnings": pc1_assert.warnings,
             }
+        except _SkipPhase:
+            pass
         finally:
             if not keep_disks:
                 pc1_disk_path.unlink(missing_ok=True)

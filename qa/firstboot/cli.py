@@ -64,10 +64,13 @@ def format_matrix_markdown(results: list[dict]) -> str:
 
         b1 = fmt_phase("boot1")
         b2 = fmt_phase("boot2")
-        pc_keys = [k for k in phases if k.startswith("powercut_")]
+        pc_keys = [k for k in phases if k.startswith("powercut_") and not phases[k].get("not_applicable")]
+        pc_na = [k for k in phases if k.startswith("powercut_") and phases[k].get("not_applicable")]
         if pc_keys:
-            pc_ok = all(phases[k].get("passed") for k in pc_keys)
-            pc = f"{'PASS' if pc_ok else 'FAIL'} ({len(pc_keys)}/{len(pc_keys)})"
+            pc_passed = sum(1 for k in pc_keys if phases[k].get("passed"))
+            pc = f"{'PASS' if pc_passed == len(pc_keys) else 'FAIL'} ({pc_passed}/{len(pc_keys)})"
+            if pc_na:
+                pc += f", {len(pc_na)} n/a"
         else:
             pc = "—"
         notes: list[str] = []
