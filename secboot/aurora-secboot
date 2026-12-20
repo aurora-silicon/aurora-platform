@@ -2004,8 +2004,13 @@ def cmd_stage1_build(sysobj, cfg, args):
         if os.path.exists(marker) and open(marker, 'rb').read().startswith(b'armed'):
             raise Refusal('an aura-try Stage 2 trial is armed; let it finish (reboot) before enforcing.')
         nxt = stage2 + '.next'
-        if os.path.exists(nxt) and stage2_verdict(sysobj, args, nxt, pub)[0] != 'verified':
-            raise Refusal(f'{nxt} is not signed with key {kid}; run "aurora-secboot stage2 sign".')
+        if os.path.exists(nxt):
+            # Hold a staged .next to the same key and floor as Stage 2, as the README states.
+            nv, _, nsv = stage2_verdict(sysobj, args, nxt, pub)
+            if nv != 'verified':
+                raise Refusal(f'{nxt} is not signed with key {kid}; run "aurora-secboot stage2 sign".')
+            if nsv is None or nsv < floor:
+                raise Refusal(f'{nxt} carries security version {nsv}, below the floor {floor}.')
         top, entries = boot_record(sysobj)
         s1 = stage1_check(entries)
         if not s1 or s1.get('policy') not in ('audit', 'enforce'):
