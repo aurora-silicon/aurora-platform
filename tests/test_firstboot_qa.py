@@ -12,7 +12,7 @@ import unittest
 
 from qa.firstboot.assertions import evaluate_boot_report, is_ppm_nonblank
 from qa.firstboot.cli import format_matrix_markdown
-from qa.firstboot.overlay import COLLECTOR_SH, build_newc_cpio, build_qa_overlay_cpio
+from qa.firstboot.overlay import COLLECTOR_SH, STAGE_UNIT, build_newc_cpio, build_qa_overlay_cpio
 from qa.firstboot.payload import (
     catalog_path,
     extract_uki,
@@ -578,6 +578,10 @@ echo "$tick"
 
 
 class OverlayCpioTests(unittest.TestCase):
+    def test_stage_finishes_before_initrd_cleanup_stops_it(self) -> None:
+        before = next(line for line in STAGE_UNIT.splitlines() if line.startswith("Before="))
+        self.assertIn("initrd-cleanup.service", before.removeprefix("Before=").split())
+
     def test_newc_cpio_unpacks_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
