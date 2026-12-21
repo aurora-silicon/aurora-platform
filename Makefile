@@ -45,6 +45,7 @@ install-common:
 	install -Dm644 systemd/aurora-display-manager.conf $(DESTDIR)$(LIBDIR)/systemd/system/display-manager.service.d/aurora-firstboot.conf
 	install -Dm644 systemd/aurora-greetd-gpu.conf $(DESTDIR)$(LIBDIR)/systemd/system/greetd.service.d/aurora-gpu-ready.conf
 	install -Dm644 systemd/aurora-plasmalogin-plymouth.conf $(DESTDIR)$(LIBDIR)/systemd/system/plasmalogin.service.d/aurora-gpu-ready.conf
+	install -Dm644 systemd/aurora-plasmalogin-notch.conf $(DESTDIR)$(LIBDIR)/systemd/system/plasmalogin.service.d/aurora-notch.conf
 	install -Dm644 systemd/aurora-getty.conf $(DESTDIR)$(LIBDIR)/systemd/system/getty@.service.d/aurora-firstboot.conf
 	install -Dm644 systemd/aurora-getty.conf $(DESTDIR)$(LIBDIR)/systemd/system/kmsconvt@.service.d/aurora-firstboot.conf
 	install -Dm644 systemd/aurora-getty.conf $(DESTDIR)$(LIBDIR)/systemd/system/kmscon.service.d/aurora-firstboot.conf

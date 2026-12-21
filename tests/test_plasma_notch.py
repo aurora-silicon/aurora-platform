@@ -1,0 +1,41 @@
+"""Plasma Login starts on the notch-free picture, on Macs that have a notch."""
+import re
+import shlex
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class PlasmaNotch(unittest.TestCase):
+    def run_hook(self, sysfs):
+        text = (ROOT / 'systemd/aurora-plasmalogin-notch.conf').read_text()
+        command = re.search(r'^ExecStartPre=-\+(.*)$', text, re.M).group(1)
+        self.assertNotIn('$$', command)
+        command = command.replace('/sys/class/drm', str(sysfs))
+        return subprocess.run(shlex.split(command), capture_output=True, text=True)
+
+    def test_hides_only_the_built_in_notch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sysfs = Path(directory)
+            for connector in ('card1-eDP-1', 'card1-HDMI-A-1'):
+                (sysfs / connector).mkdir()
+                (sysfs / connector / 'notch').write_text('shown\n')
+            result = self.run_hook(sysfs)
+            self.assertEqual((result.returncode, result.stderr), (0, ''))
+            self.assertEqual((sysfs / 'card1-eDP-1/notch').read_text(), 'hidden\n')
+            self.assertEqual((sysfs / 'card1-HDMI-A-1/notch').read_text(), 'shown\n')
+
+    def test_nothing_happens_without_a_notch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sysfs = Path(directory)
+            (sysfs / 'card1-eDP-1').mkdir()
+            result = self.run_hook(sysfs)
+            self.assertEqual((result.returncode, result.stderr), (0, ''))
+            self.assertEqual(list((sysfs / 'card1-eDP-1').iterdir()), [])
+
+
+if __name__ == '__main__':
+    unittest.main()
