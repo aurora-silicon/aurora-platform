@@ -1086,6 +1086,8 @@ def cmd_uki_verify(sysobj, cfg, args):
     bad = 0
     for p in paths:
         v = verdict(p, cert) if os.path.exists(p) else 'missing'
+        if v == 'verified' and not is_uki(p):
+            v = 'not-uki'
         print(f'{p}: {v}')
         bad += v != 'verified'
     return 1 if bad else 0
@@ -1113,14 +1115,12 @@ def install_loader(sysobj, cfg, uki=None, *, exclude=None):
         have = ukis(sysobj, cfg)
         have.pop(exclude, None)
         wanted = {k for k in (sysobj.running_kernel(), newest(have)) if k}
-        verified = {k: p for k, p in have.items() if verdict(p, cert) == 'verified'}
+        verified = {k: p for k, p in have.items() if is_uki(p) and verdict(p, cert) == 'verified'}
         if not wanted & set(verified):
             raise Refusal('there is no verified UKI for the running or the newest kernel; '
                           'run "aurora-secboot uki build <version>" first.')
         kver = newest(verified)
         src = verified[kver]
-        if cfg['UKI_STORE'] == 'root' and not is_uki(src):
-            raise Refusal(f'{src} is not a UKI.')
     # A Stage 2 already signed with Secure Boot keys boots only what those keys verify.
     for p, ders in seeded_stage2s(sysobj, cfg):
         if seed_verdict(src, ders) != 'verified':
@@ -2032,28 +2032,24 @@ def cmd_stage1_build(sysobj, cfg, args):
         if s1.get('verdict') != 'verified' or s1.get('key_id') != kid:
             raise Refusal(f'this boot\'s Stage 1 recorded Stage 2 as {s1.get("verdict")} (key id {s1.get("key_id")}), '
                           f'not verified with key {kid}: sign Stage 2, reboot and check again before enforcing.')
-        # Under an enforcing Stage 1, a U-Boot with a Secure Boot seed region (aurora-silicon/u-boot#78) boots
-        # only EFI/BOOT/BOOTAA64.EFI, and only when UEFI Secure Boot verifies it with the keys in that region.
-        # Without keys, or with a boot loader they do not verify, every boot would reset.
-        seeds = set()
+        # Check each actual boot path. Older signed images without a seed region
+        # cannot enforce the handoff to the UKI, even if their own trailer verifies.
+        loader = os.path.join(esp, BOOT_LOADER)
         for p in [stage2] + ([nxt] if os.path.exists(nxt) else []):
             with open(p, 'rb') as f:
-                seeds.add(uboot_seed_state(f.read()))
-        if seeds - {'owner keys', 'none'}:
-            what = 'an unreadable Secure Boot seed' if 'unreadable' in seeds else 'no Secure Boot keys'
-            raise Refusal(f'the U-Boot in {stage2} carries {what}, so under an enforcing Stage 1 it would refuse every '
-                          'boot: run "aurora-secboot keys create", then "aurora-secboot stage2 sign".')
-        if 'owner keys' in seeds:
-            loader = os.path.join(esp, BOOT_LOADER)
-            for p, ders in seeded_stage2s(sysobj, cfg) or [(stage2, [])]:
-                if not os.path.exists(loader) or not is_uki(loader) or seed_verdict(loader, ders) != 'verified':
-                    raise Refusal(f'{loader} is not a UKI that the Secure Boot keys in {p}\'s U-Boot verify, and under '
-                                  'an enforcing Stage 1 U-Boot boots only that file, under UEFI Secure Boot: run '
-                                  '"aurora-secboot uki build <version>", "aurora-secboot enable" and "aurora-secboot '
-                                  'stage2 sign", reboot and check it first.')
-        else:
-            notes.append(f'the U-Boot in {stage2} has no Secure Boot seed region, so it does not enforce: the checked '
-                         'chain ends at U-Boot.')
+                data = f.read()
+            seed = uboot_seed_state(data)
+            if seed == 'none':
+                raise Refusal(f'{p} has no unique U-Boot Secure Boot seed region. Update U-Boot and sign Stage 2 '
+                              'before enforcing.')
+            if seed != 'owner keys':
+                what = 'an unreadable Secure Boot seed' if seed == 'unreadable' else 'no Secure Boot keys'
+                raise Refusal(f'The U-Boot in {p} carries {what}. Run "aurora-secboot keys create", then '
+                              '"aurora-secboot stage2 sign".')
+            if not os.path.exists(loader) or not is_uki(loader) or seed_verdict(loader, seed_db_certs(data)) != 'verified':
+                raise Refusal(f'{loader} is not a UKI that the Secure Boot keys in {p} verify. Run '
+                              '"aurora-secboot uki build <version>", "aurora-secboot enable" and "aurora-secboot '
+                              'stage2 sign", reboot and check it first.')
     elif signing is None:
         notes.append(f'Stage 2 signing is off ({why}); the audit Stage 1 will record Stage 2 as unsigned.')
 
