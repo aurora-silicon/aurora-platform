@@ -112,6 +112,10 @@ def build_receipt(
             raise ValueError(f"{profile} {tag}: VM first-boot QA failed ({_failure_note(failed_vm[0])}); "
                              "fix the image, a failing profile cannot ship as a known gap")
         vm_note = f"; {VM_NOTE}" if vm else ""
+        vm_warnings = [w for r in vm for ph in (r.get("phases") or {}).values() for w in (ph.get("warnings") or [])]
+        if any("spinner animation not captured" in w for w in vm_warnings):
+            vm_note += ("; the boot splash spinner was not captured animating in the VM (TCG-only; "
+                        "hardware check pending)")
         families: dict[str, dict] = {}
         for family in REQUIRED_CHIP_FAMILIES:
             family_runs = by_family.get(family, [])

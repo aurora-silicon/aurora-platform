@@ -610,7 +610,7 @@ Path(sys.argv[1]).write_text(json.dumps(report, indent=2) + "\n")
 PY
 else
   cat > "$OUT_DIR/qa-report.json" <<EOF
-{"boot_num":$BOOT_NUM,"watchdog_triggered":$([ "$WATCHDOG_MODE" = "1" ] && echo true || echo false),"boot_seconds":$BOOT_SECS,"kernel_release":"$KERNEL_REL","page_size":$PAGE_SIZE,"root_uuid":"$ROOT_UUID","boot_uuid":"$BOOT_UUID","esp_serial":"$ESP_SERIAL","root_size_bytes":$ROOT_BYTES,"orig_root_bytes":$ORIG_ROOT_BYTES,"graphical_target_active":$([ "$G_STATE" = "active" ] && echo true || echo false),"display_manager_active":$([ "$DM_STATE" = "active" ] && echo true || echo false),"failed_units_raw":"$FAILED_UNITS","plymouth_seen":$([ "$PLYMOUTH_SEEN" = "1" ] && echo true || echo false)}
+{"boot_num":$BOOT_NUM,"watchdog_triggered":$([ "$WATCHDOG_MODE" = "1" ] && echo true || echo false),"boot_seconds":$BOOT_SECS,"kernel_release":"$KERNEL_REL","page_size":$PAGE_SIZE,"root_uuid":"$ROOT_UUID","boot_uuid":"$BOOT_UUID","esp_serial":"$ESP_SERIAL","root_size_bytes":$ROOT_BYTES,"orig_root_bytes":$ORIG_ROOT_BYTES,"graphical_target_active":$([ "$G_STATE" = "active" ] && echo true || echo false),"display_manager_active":$([ "$DM_STATE" = "active" ] && echo true || echo false),"failed_units_raw":"$FAILED_UNITS","plymouth_seen":$([ "$PLYMOUTH_SEEN" = "1" ] && echo true || echo false),"network_up":$([ -n "$NET_ROUTE" ] && [ -n "$NET_ADDRS" ] && echo true || echo false),"net_manager":"$NET_MANAGER","net_interfaces_raw":"$NET_IFACES","net_global_addrs_raw":"$NET_ADDRS"}
 EOF
 fi
 
