@@ -199,6 +199,42 @@ class TestVmFirstboot(unittest.TestCase):
         self.assertIn('printk.devkmsg=on', out)
         self.assertIn('ignore_loglevel', out)
         self.assertIn('loglevel=6', out)
+        self.assertIn('sysrq_always_enabled=1', out)
+
+        out_extra = VM.sanitize_cmdline_for_vm(
+            'root=UUID=1234 rw', '1234', extra_cmdline='systemd.default_device_timeout_sec=300'
+        )
+        self.assertIn('systemd.default_device_timeout_sec=300', out_extra)
+
+    def test_should_request_powerdown_waits_for_firstboot_and_deferred_initrd(self):
+        # Must wait for aurora-firstboot even when display_manager is already up
+        self.assertFalse(VM.should_request_powerdown({'display_manager': 10.0, 'firstboot_start': 5.0}))
+        self.assertTrue(VM.should_request_powerdown({
+            'display_manager': 10.0, 'firstboot_start': 5.0, 'firstboot_done': 9.0,
+        }))
+        # Must wait for deferred aurora-initrd-ids rebuild (#129) before powerdown
+        self.assertFalse(VM.should_request_powerdown({
+            'display_manager': 10.0,
+            'firstboot_start': 5.0,
+            'firstboot_done': 9.0,
+            'initrd_deferred': 8.5,
+        }))
+        self.assertTrue(VM.should_request_powerdown({
+            'display_manager': 10.0,
+            'firstboot_start': 5.0,
+            'firstboot_done': 9.0,
+            'initrd_deferred': 8.5,
+            'initrd_rebuilt': 42.0,
+        }))
+        # Must wait for post-firstboot owners setup if started
+        self.assertFalse(VM.should_request_powerdown({
+            'display_manager': 10.0, 'firstboot_start': 5.0, 'firstboot_done': 9.0,
+            'owners_start': 10.5,
+        }))
+        self.assertTrue(VM.should_request_powerdown({
+            'display_manager': 10.0, 'firstboot_start': 5.0, 'firstboot_done': 9.0,
+            'owners_start': 10.5, 'owners_done': 18.0,
+        }))
 
     def test_set_btrfs_super_flags_updates_crc32c(self):
         with tempfile.TemporaryDirectory() as td:
@@ -218,6 +254,33 @@ class TestVmFirstboot(unittest.TestCase):
             expected_crc = VM.crc32c(after[32:])
             stored_crc = struct.unpack_from('<I', after, 0)[0]
             self.assertEqual(stored_crc, expected_crc)
+
+    def test_validate_debugfs_path(self):
+        self.assertEqual(
+            VM._validate_debugfs_path('/loader/entries/foo+1_2:3-4.conf'),
+            '/loader/entries/foo+1_2:3-4.conf',
+        )
+        for bad in (
+            'relative/path',
+            '/boot/foo bar',
+            '/boot/foo;rm -rf /',
+            '/boot/../etc/passwd',
+            '/boot/foo"bar',
+            '/boot/foo\nquit',
+        ):
+            with self.assertRaises(ValueError):
+                VM._validate_debugfs_path(bad)
+
+    def test_download_release_repo_allowlist(self):
+        with tempfile.TemporaryDirectory() as td:
+            for bad in (
+                'not-a-spec',
+                'evil-org/debian-aurora@tag1',
+                'aurora-silicon/debian-aurora@bad tag',
+                'aurora-silicon/foo/bar@tag1',
+            ):
+                with self.assertRaises(ValueError):
+                    VM.download_release(bad, td)
 
 
 if __name__ == '__main__':
