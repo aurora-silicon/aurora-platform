@@ -168,7 +168,7 @@ def extract_uki_sections(uki_path, out_dir):
     return kernel, initrd, cmdline
 
 
-_SAFE_DEBUGFS_PATH_RE = re.compile(r'^/[A-Za-z0-9._/+:@-]+$')
+_SAFE_DEBUGFS_PATH_RE = re.compile(r'^/[A-Za-z0-9._/+:@~-]+$')
 _ALLOWED_RELEASE_REPO_RE = re.compile(r'^aurora-silicon/[A-Za-z0-9._-]+$')
 
 
@@ -794,7 +794,8 @@ def boot_vm(
     cut_re = re.compile(cut_on_pattern) if cut_on_pattern else None
     unlock_re = re.compile(r'Unlock Aurora root:|Please enter passphrase', re.IGNORECASE)
     emergency_re = re.compile(
-        r'emergency\.target|aurora-root: This installation|aurora-root: inconsistent|'
+        r'emergency\.target|dracut-emergency\.service|Entering emergency mode|'
+        r'aurora-root: This installation|aurora-root: inconsistent|'
         r'aurora-initrd-root\.service: Failed|aurora-firstboot\.service: Failed|'
         r'You are in emergency mode'
     )

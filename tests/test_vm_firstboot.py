@@ -268,8 +268,8 @@ class TestVmFirstboot(unittest.TestCase):
 
     def test_validate_debugfs_path(self):
         self.assertEqual(
-            VM._validate_debugfs_path('/loader/entries/foo+1_2:3-4.conf'),
-            '/loader/entries/foo+1_2:3-4.conf',
+            VM._validate_debugfs_path('/loader/entries/foo+1_2:3~4-5.conf'),
+            '/loader/entries/foo+1_2:3~4-5.conf',
         )
         for bad in (
             'relative/path',
