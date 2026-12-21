@@ -1770,15 +1770,28 @@ def trailer_strands(sysobj, data):
 def check_stage2_update(sysobj, cfg, signed, why=None):
     """Keep an enforcing install bootable. The installer preference alone is not a live policy."""
     _, entries = boot_record(sysobj)
-    s1 = stage1_check(entries)
-    if not s1 or s1['policy'] != 'enforce':
+    checks = [e for e in entries if e['stage'] == 'stage1' and e['component'] == 'next-stage']
+    enforce = any(e['policy'] == 'enforce' for e in checks)
+    if not enforce:
         return
+    if len(checks) > 1:
+        raise Refusal('ambiguous Stage 1 next-stage measurements.')
+    s1 = checks[0]
     if signed is None:
         raise Refusal(f'Stage 1 enforces signatures: refusing an unsigned Stage 2 update ({why}).')
     kid = trailer_key_id(signed)
     if not kid or s1['verdict'] != 'verified' or kid != s1['key_id']:
         raise Refusal(f'Stage 1 did not verify this boot with Stage 2 key id {kid}. '
                       'Restore the enrolled signing key before updating.')
+    # A freshly composed input has no previous trailer. Use the version
+    # Stage 1 verified this boot, a conservative bound on its private floor.
+    live = s1['security_version']
+    if live is None:
+        raise Refusal('cannot confirm the verified Stage 2 security version.')
+    candidate = struct.unpack_from('<I', read_trailer(signed)[1], 28)[0]
+    if candidate < live:
+        raise Refusal(f'Stage 2 security version {candidate} is below the verified version {live}. '
+                      f'Set STAGE2_SECVER to at least {live} before updating.')
     if uboot_seed_state(signed) != 'owner keys':
         raise Refusal('Stage 1 enforces signatures: the new U-Boot needs Secure Boot keys.')
     loader = os.path.join(sysobj.esp(cfg), BOOT_LOADER)
