@@ -1915,6 +1915,40 @@ class Stage1Tests(TempCase):
         r = fx.run('stage1', 'build', '--audit', '--min-secver', '2')
         self.assertIn('below the Stage 1 floor', r.stderr)
 
+    def test_enforce_holds_staged_next_to_secver_floor(self):
+        fx = self.ready(extra='STAGE2_SECVER=3\n')
+        (fx.root / 'usr/share/aurora').mkdir(parents=True)
+        (fx.root / 'usr/share/aurora/stage2-sign-hook').touch()
+        self.assertEqual(fx.run('keys', 'create').returncode, 0)
+        self.assertEqual(fx.run('uki', 'build', KVER).returncode, 0)
+        self.assertEqual(fx.run('enable').returncode, 0)
+        self.record(fx)
+        nxt = fx.esp / 'm1n1/boot.bin.next'
+        nxt.write_bytes(stage2_image())
+        # Active Stage 2 at secver 3, staged .next at secver 2 -> refused under --min-secver 3.
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 0)
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=2\n')
+        self.assertEqual(fx.run('stage2', 'sign', '--path', str(nxt)).returncode, 0)
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=3\n')
+        r = fx.run('stage1', 'build', '--enforce', '--min-secver', '3', '--volume', 'Fedora')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('carries security version 2, below the floor 3', r.stderr)
+        # Active Stage 2 at secver 4, staged .next at secver 3 -> accepted at floor 3.
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=4\n')
+        self.assertEqual(fx.run('stage2', 'sign', '--path', str(fx.esp / 'm1n1/boot.bin')).returncode, 0)
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=3\n')
+        self.assertEqual(fx.run('stage2', 'sign', '--path', str(nxt)).returncode, 0)
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=4\n')
+        r = fx.run('stage1', 'build', '--enforce', '--min-secver', '3', '--volume', 'Fedora')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # Corrupted signature on .next -> refused.
+        data = bytearray(nxt.read_bytes())
+        data[0] ^= 0xff
+        nxt.write_bytes(bytes(data))
+        r = fx.run('stage1', 'build', '--enforce', '--min-secver', '3', '--volume', 'Fedora')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('is not signed with key', r.stderr)
+
     def test_rollback_option_copies_next_to_the_object(self):
         fx = self.ready()
         mine = fx.root / 'old.macho'
@@ -2123,6 +2157,41 @@ class Stage1Tests(TempCase):
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertIn('unsigned', r.stderr)
                 self.assertEqual(dst.read_bytes(), b'last good image')
+
+    def test_fresh_signed_update_preserves_verified_security_version(self):
+        fx = self.ready()
+        self.record(fx, policy='enforce')
+        m = fx.root / 'proc/device-tree/chosen/aurora,boot-security/measurement@0'
+        version = m / 'security-version'
+        self.assertEqual(fx.run('keys', 'create').returncode, 0)
+        self.assertEqual(fx.run('uki', 'build', KVER).returncode, 0)
+        self.assertEqual(fx.run('enable').returncode, 0)
+        boot = fx.esp / 'm1n1/boot.bin'
+        before = boot.read_bytes()
+        src, dst = fx.root / 'in.bin', fx.root / 'out.bin'
+        src.write_bytes(stage2_image())
+        dst.write_bytes(b'last good image')
+        hook = ('stage2', 'hook', '/in.bin', '/out.bin')
+        for raw in (None, b'\x02', struct.pack('>I', 257)):
+            with self.subTest(raw=raw):
+                version.unlink(missing_ok=True)
+                if raw is not None:
+                    version.write_bytes(raw)
+                for command in (hook, ('stage2', 'sign')):
+                    r = fx.run(*command)
+                    self.assertEqual(r.returncode, 1)
+                    self.assertIn('security version', r.stderr)
+                    self.assertEqual(dst.read_bytes(), b'last good image')
+                    self.assertEqual(boot.read_bytes(), before)
+        for candidate in (257, 258):
+            fx.write_conf('owner', f'ESP=/boot/efi\nSTAGE2_SECVER={candidate}\n')
+            r = fx.run(*hook)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            rec = sb.read_trailer(dst.read_bytes())[1]
+            self.assertEqual(struct.unpack_from('<I', rec, 28)[0], candidate)
+        self.assertEqual(boot.read_bytes(), before)
+        shutil.copytree(m, m.with_name('measurement@1'))
+        self.assertIn('ambiguous Stage 1', fx.run(*hook).stderr)
 
     def test_enforcing_stage1_requires_a_bootable_stage2_update(self):
         fx = self.ready()

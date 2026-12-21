@@ -166,6 +166,11 @@ the signing key ID verified at boot and a U-Boot seed that verifies the installe
 Check the mounted ESP and restore the enrolled keys if an update fails these checks. An installer
 preference of `ENFORCE=on` alone leaves the audit and key setup steps available.
 
+For an enforcing Stage 1, keep `STAGE2_SECVER`
+at least as high as the Stage 2 security version verified at boot, even when signing a fresh
+package composition. The boot record reports the version that ran. Stage 1 may enforce a lower
+minimum. This check leaves existing fallback images and the enrolled minimum unchanged.
+
 `status` also prints what this boot's Stage 1 recorded about Stage 2 and the verdict of the Stage 2 on the ESP.
 
 Command line tokens the secure path removes (names compare with `-` and `_` alike):
