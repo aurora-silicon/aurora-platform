@@ -450,6 +450,7 @@ def run_vm_qa(
             require_grow=True,
             require_16k=True,
             require_graphical=not info.profile.endswith("-minimal"),
+            require_topbar="gnome" in info.profile,
             require_plymouth_animation=plymouth_animation and not info.profile.endswith("-minimal"),
             plymouth_unique_frames=b1["unique_nonblank_frames"],
             require_network=True,
@@ -507,6 +508,7 @@ def run_vm_qa(
             require_grow=False,
             require_16k=True,
             require_graphical=not info.profile.endswith("-minimal"),
+            require_topbar="gnome" in info.profile,
             require_plymouth_animation=False,
             require_network=True,
         )
@@ -569,6 +571,7 @@ def run_vm_qa(
                 require_grow=True,
                 require_16k=True,
                 require_graphical=not info.profile.endswith("-minimal"),
+                require_topbar="gnome" in info.profile,
                 require_plymouth_animation=False,
             )
             summary["phases"]["powercut_changing_fsid_v2"] = {
@@ -626,6 +629,7 @@ def run_vm_qa(
                 require_grow=True,
                 require_16k=True,
                 require_graphical=not info.profile.endswith("-minimal"),
+                require_topbar="gnome" in info.profile,
                 require_plymouth_animation=False,
             )
             summary["phases"]["powercut_mid_firstboot"] = {
