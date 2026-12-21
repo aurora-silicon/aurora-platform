@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import time
 
-from .assertions import evaluate_boot_report
+from .assertions import count_plymouth_redraws, evaluate_boot_report
 from .overlay import build_qa_overlay_cpio, concat_initrd
 from .payload import (
     BootArtifacts,
@@ -62,6 +62,7 @@ QA_OWNED_CMDLINE_PREFIXES = (
     "rd.emergency=",
     "rd.break",
     "rdbreak",
+    "ftrace",
 )
 COOLDOWN_SECONDS = 15 * 60
 MAX_ABNORMAL_PER_HOUR = 2
@@ -416,6 +417,9 @@ def _build_hw_cmdline(
         # rd.shell=0 default of 'poweroff -f', which leaves the Mac off.
         *QA_INITRD_FAILURE_ACTION,
         "systemd.gpt_auto=0",
+        # Record plymouthd's DIRTYFB calls (information only).
+        "ftrace=function",
+        "ftrace_filter=drm_mode_dirtyfb_ioctl",
     ]
     if not allow_host_esp_writers:
         extra.extend(f"systemd.mask={unit}" for unit in HOST_ESP_WRITERS)
@@ -507,9 +511,9 @@ printf 'marker=%s\\nslot_unchanged=%s\\n' "$marker" "$([ "$slot_sha" = {shlex.qu
     return out
 
 
-def _abnormal(state: dict, report: dict | None, wall: float, budget: int) -> str | None:
+def _abnormal(state: dict, report: dict | None, wall: float, budget: int, boot_num: int | None = None) -> str | None:
     """Why a QA boot did not come back through a clean reboot (BOOT-SAFETY step 4), or None."""
-    if report is None:
+    if report is None or (boot_num is not None and str(report.get("boot_num", boot_num)) != str(boot_num)):
         return "no qa-report (hang reset by the trial watchdog or panic)"
     if wall > budget + 120:
         return f"wall time {wall:.0f}s over budget {budget}s"
@@ -541,11 +545,17 @@ B2={shlex.quote(remote_boot2)}
 rm -rf "${{OUT:?}}" "${{B2:?}}"
 mkdir -p "$OUT" "$B2" /run/aurora-qa-inspect-out /run/aurora-qa-inspect-boot /run/aurora-qa-inspect-esp
 loop=$(losetup --find --show --partscan --sector-size 4096 "$DISK")
-trap 'umount /run/aurora-qa-inspect-out /run/aurora-qa-inspect-boot /run/aurora-qa-inspect-esp 2>/dev/null || true; losetup -d "$loop" 2>/dev/null || true' EXIT
+trap 'umount /run/aurora-qa-inspect-out /run/aurora-qa-inspect-root /run/aurora-qa-inspect-boot /run/aurora-qa-inspect-esp 2>/dev/null || true; losetup -d "$loop" 2>/dev/null || true' EXIT
 udevadm settle --timeout=15 || true
 if mount -o ro "${{loop}}p4" /run/aurora-qa-inspect-out 2>/dev/null; then
   cp -a /run/aurora-qa-inspect-out/. "$OUT/" || true
   umount /run/aurora-qa-inspect-out
+fi
+# Keep the guest's own journal: a boot that hung wrote no report.
+mkdir -p /run/aurora-qa-inspect-root
+if mount -o ro,subvol=root "${{loop}}p3" /run/aurora-qa-inspect-root 2>/dev/null; then
+  cp -a /run/aurora-qa-inspect-root/var/log/journal "$OUT/guest-journal" 2>/dev/null || true
+  umount /run/aurora-qa-inspect-root || true
 fi
 mount -o ro "${{loop}}p2" /run/aurora-qa-inspect-boot
 mount -o ro "${{loop}}p1" /run/aurora-qa-inspect-esp
@@ -726,6 +736,7 @@ def run_hw_qa(
         b1_out_dir = work_dir / "boot1-out"
         b2_stage_dir = work_dir / "boot2-from-mac"
         b1_report, host_seen_root = _remote_extract_qa_out_and_boot2(host, backing, b1_out_dir, b2_stage_dir)
+        b1_redraws = count_plymouth_redraws(b1_out_dir / "ftrace.txt")
         b1_assert = evaluate_boot_report(
             b1_report,
             require_ids_applied=disk.install_ids,
@@ -744,12 +755,13 @@ def run_hw_qa(
             "host_seen_root_uuid": host_seen_root,
             "prod_return": prod_after_b1,
             "report": b1_report,
+            "plymouth_redraws": b1_redraws,
             "passed": b1_assert.passed,
             "failures": b1_assert.failures,
             "warnings": b1_assert.warnings,
         }
 
-        b1_abnormal = _abnormal(prod_after_b1, b1_report, b1_wall, budget)
+        b1_abnormal = _abnormal(prod_after_b1, b1_report, b1_wall, budget, 1)
         summary["phases"]["boot1"]["abnormal"] = b1_abnormal
         if b1_abnormal:
             # BOOT-SAFETY step 4: no boot 2 and no retry; cool down before the next trial.
@@ -796,9 +808,10 @@ def run_hw_qa(
             b2_report, _ = _remote_extract_qa_out_and_boot2(
                 host, backing, b2_out_dir, work_dir / "boot2-post-ignore"
             )
-            b2_abnormal = _abnormal(prod_after_b2, b2_report, b2_wall, budget)
+            b2_abnormal = _abnormal(prod_after_b2, b2_report, b2_wall, budget, 2)
             if b2_abnormal:
                 record_abnormal_return(host)
+            b2_redraws = count_plymouth_redraws(b2_out_dir / "ftrace.txt")
             b2_assert = evaluate_boot_report(
                 b2_report,
                 require_ids_applied=disk.install_ids,
@@ -817,6 +830,7 @@ def run_hw_qa(
                 "boot2_cmdline": b2_artifacts.cmdline,
                 "prod_return": prod_after_b2,
                 "report": b2_report,
+                "plymouth_redraws": b2_redraws,
                 "abnormal": b2_abnormal,
                 "passed": b2_assert.passed and not b2_abnormal,
                 "failures": list(b2_assert.failures) + ([f"abnormal return: {b2_abnormal}"] if b2_abnormal else []),
