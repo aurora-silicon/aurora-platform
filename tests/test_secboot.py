@@ -1915,6 +1915,40 @@ class Stage1Tests(TempCase):
         r = fx.run('stage1', 'build', '--audit', '--min-secver', '2')
         self.assertIn('below the Stage 1 floor', r.stderr)
 
+    def test_enforce_holds_staged_next_to_secver_floor(self):
+        fx = self.ready(extra='STAGE2_SECVER=3\n')
+        (fx.root / 'usr/share/aurora').mkdir(parents=True)
+        (fx.root / 'usr/share/aurora/stage2-sign-hook').touch()
+        self.assertEqual(fx.run('keys', 'create').returncode, 0)
+        self.assertEqual(fx.run('uki', 'build', KVER).returncode, 0)
+        self.assertEqual(fx.run('enable').returncode, 0)
+        self.record(fx)
+        nxt = fx.esp / 'm1n1/boot.bin.next'
+        nxt.write_bytes(stage2_image())
+        # Active Stage 2 at secver 3, staged .next at secver 2 -> refused under --min-secver 3.
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 0)
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=2\n')
+        self.assertEqual(fx.run('stage2', 'sign', '--path', str(nxt)).returncode, 0)
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=3\n')
+        r = fx.run('stage1', 'build', '--enforce', '--min-secver', '3', '--volume', 'Fedora')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('carries security version 2, below the floor 3', r.stderr)
+        # Active Stage 2 at secver 4, staged .next at secver 3 -> accepted at floor 3.
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=4\n')
+        self.assertEqual(fx.run('stage2', 'sign', '--path', str(fx.esp / 'm1n1/boot.bin')).returncode, 0)
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=3\n')
+        self.assertEqual(fx.run('stage2', 'sign', '--path', str(nxt)).returncode, 0)
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=4\n')
+        r = fx.run('stage1', 'build', '--enforce', '--min-secver', '3', '--volume', 'Fedora')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # Corrupted signature on .next -> refused.
+        data = bytearray(nxt.read_bytes())
+        data[0] ^= 0xff
+        nxt.write_bytes(bytes(data))
+        r = fx.run('stage1', 'build', '--enforce', '--min-secver', '3', '--volume', 'Fedora')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('is not signed with key', r.stderr)
+
     def test_rollback_option_copies_next_to_the_object(self):
         fx = self.ready()
         mine = fx.root / 'old.macho'
