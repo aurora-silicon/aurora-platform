@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -780,7 +781,7 @@ def run_hw_qa(
 
     try:
         # Transfer sparse disposable disk image to Mac's isolated backing dir.
-        _scp_to(local_disk, host, f"{backing['dir']}/disk.img", timeout=1500)
+        _scp_to(local_disk, host, f"{backing['dir']}/disk.img", timeout=int(os.environ.get("AURORA_QA_COPY_TIMEOUT", "4000")))
         local_disk.unlink(missing_ok=True)
 
         # Boot 1: Fresh first-boot one-shot!
@@ -822,6 +823,7 @@ def run_hw_qa(
             require_grow=True,
             require_16k=True,
             require_graphical=not info.profile.endswith("-minimal"),
+            require_topbar="gnome" in info.profile,
             require_plymouth_animation=_shows_spinner(info.profile),
             spinner=b1_spinner,
             display_connected=_display_connected(pre, b1_out_dir),
@@ -903,6 +905,7 @@ def run_hw_qa(
                 require_grow=False,
                 require_16k=True,
                 require_graphical=not info.profile.endswith("-minimal"),
+                require_topbar="gnome" in info.profile,
                 require_plymouth_animation=_shows_spinner(info.profile),
                 spinner=b2_spinner,
                 display_connected=_display_connected(pre, b2_out_dir),

@@ -103,6 +103,47 @@ def count_plymouth_redraws(trace: Path) -> int | None:
                if line.lstrip().startswith("plymouthd-") and "drm_mode_dirtyfb_ioctl" in line)
 
 
+TOPBAR_UUID = "aurora-topbar@aurorasilicon.org"
+
+
+def _strv_has(raw: str, item: str) -> bool:
+    """True if a gsettings strv print (['a', 'b'] or @as []) lists item."""
+    return f"'{item}'" in raw or f'"{item}"' in raw
+
+
+def _topbar_failures(report: dict, boot_num: int) -> list[str]:
+    """GNOME images ship aurora-topbar on in every shell a new install shows and for new users."""
+    tb = report.get("topbar")
+    if not isinstance(tb, dict):
+        return [f"boot {boot_num}: top bar state not recorded (guest has no python3)"]
+    out: list[str] = []
+    if not tb.get("installed"):
+        out.append(f"boot {boot_num}: top bar extension {TOPBAR_UUID} is not installed")
+    shells = [str(x) for x in tb.get("shells") or []]
+    if not shells:
+        out.append(f"boot {boot_num}: top bar not checked: no gnome-shell running")
+    for item in shells:
+        mode, user, state = (item.split(":") + ["", "", ""])[:3]
+        if state != "1":
+            where = {"gdm": "the GDM greeter", "initial-setup": "GNOME Initial Setup"}.get(mode, f"{user}'s session")
+            out.append(f"boot {boot_num}: top bar not ACTIVE in {where} (user {user}, state={state or 'none'})")
+    first = str(tb.get("first_screen_mode") or "first screen")
+    if shells:
+        on = str(tb.get("first_screen_enabled_extensions") or "")
+        if not _strv_has(on, TOPBAR_UUID):
+            out.append(f"boot {boot_num}: top bar not in {first}'s enabled-extensions ({on or 'unreadable'})")
+        if str(tb.get("first_screen_disable_user_extensions") or "").strip() != "false":
+            out.append(f"boot {boot_num}: {first} disable-user-extensions="
+                       f"{tb.get('first_screen_disable_user_extensions') or 'unreadable'}")
+        u_on = str(tb.get("new_user_enabled_extensions") or "")
+        if not _strv_has(u_on, TOPBAR_UUID):
+            out.append(f"boot {boot_num}: top bar not in a new user's enabled-extensions ({u_on or 'unreadable'})")
+        if str(tb.get("new_user_disable_user_extensions") or "").strip() != "false":
+            out.append(f"boot {boot_num}: new user disable-user-extensions="
+                       f"{tb.get('new_user_disable_user_extensions') or 'unreadable'}")
+    return out
+
+
 def evaluate_boot_report(
     report: dict | None,
     *,
@@ -122,6 +163,7 @@ def evaluate_boot_report(
     allow_failed_units: set[str] | None = None,
     require_network: bool = False,
     require_ids_applied: bool = True,
+    require_topbar: bool = False,
 ) -> AssertionResult:
     """Evaluate a single boot's qa-report.json against hard QA invariants."""
     failures: list[str] = []
@@ -160,6 +202,9 @@ def evaluate_boot_report(
                 failures.append(
                     f"boot {boot_num}: display-manager.service not active (unit={report.get('display_manager_unit')})"
                 )
+
+    if require_topbar:
+        failures.extend(_topbar_failures(report, boot_num))
 
     # The shell collector used without Python writes comma-separated names.
     units = report.get("failed_units") or (report.get("failed_units_raw") or "").split(",")

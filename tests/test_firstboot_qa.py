@@ -241,6 +241,62 @@ class SpinnerPixelTests(unittest.TestCase):
         self.assertEqual(source.count("spinner=b"), 2)
 
 
+class TopbarTests(unittest.TestCase):
+    """GNOME rows: aurora-topbar on in every first-boot shell and for new users."""
+
+    REPORT = HardwareReportTests.REPORT
+    ON = {
+        "installed": True, "shells": ["gdm:gdm-greeter:1"], "first_screen_mode": "gdm",
+        "first_screen_enabled_extensions": "['aurora-topbar@aurorasilicon.org']",
+        "first_screen_disable_user_extensions": "false",
+        "new_user_enabled_extensions": "['aurora-topbar@aurorasilicon.org']",
+        "new_user_disable_user_extensions": "false",
+    }
+
+    def _boot(self, topbar, required: bool = True):
+        report = dict(self.REPORT)
+        if topbar is not None:
+            report["topbar"] = topbar
+        return evaluate_boot_report(report, expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E",
+                                    boot_num=1, budget_seconds=100, require_topbar=required)
+
+    def test_on_everywhere_passes(self) -> None:
+        self.assertTrue(self._boot(dict(self.ON)).passed)
+        self.assertTrue(self._boot(dict(self.ON, shells=["gdm:gdm:1", "user:user:1"])).passed)
+
+    def test_each_missing_piece_fails_the_row(self) -> None:
+        cases = {
+            "installed": False,
+            "shells": ["gdm:gdm-greeter:2"],
+            "first_screen_enabled_extensions": "@as []",
+            "first_screen_disable_user_extensions": "true",
+            "new_user_enabled_extensions": "['other@example.org']",
+            "new_user_disable_user_extensions": "",
+        }
+        for key, value in cases.items():
+            with self.subTest(key=key):
+                res = self._boot(dict(self.ON, **{key: value}))
+                self.assertFalse(res.passed)
+                self.assertEqual(len(res.failures), 1, res.failures)
+
+    def test_initial_setup_shell_without_the_extension_fails(self) -> None:
+        # DISPLAY-GEOMETRY 12-22: metadata without "initial-setup" never loads there.
+        res = self._boot(dict(self.ON, shells=["initial-setup:gnome-initial-setup:none"],
+                              first_screen_mode="initial-setup"))
+        self.assertEqual(len(res.failures), 1, res.failures)
+        self.assertIn("GNOME Initial Setup", res.failures[0])
+
+    def test_no_shell_or_no_record_fails_only_when_required(self) -> None:
+        self.assertIn("no gnome-shell", self._boot(dict(self.ON, shells=[])).failures[0])
+        self.assertFalse(self._boot(None).passed)
+        self.assertTrue(self._boot(None, required=False).passed)
+
+    def test_collector_checks_every_shell_and_a_new_user(self) -> None:
+        for needle in ("org.gnome.Shell.Extensions.GetExtensionInfo", "--mode=", "GNOME_SHELL_SESSION_MODE",
+                       "enabled-extensions", "disable-user-extensions", '"topbar": {'):
+            self.assertIn(needle, COLLECTOR_SH)
+
+
 class DefaultBootEntryTests(unittest.TestCase):
     def test_follows_grub_not_the_alphabet(self) -> None:
         from qa.firstboot.payload import default_bls_entry

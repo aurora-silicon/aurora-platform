@@ -501,6 +501,95 @@ SG_LOG=$(journalctl -b -u speakerguardd-v2.service -u speakerguardd-v2-provision
 DRM_ENABLED=$(grep -l '^enabled$' /sys/class/drm/card*-*/enabled 2>/dev/null | paste -sd, - || true)
 DM_PROCS=$(ps -eo comm= 2>/dev/null | grep -E '^(sddm|plasmalogin|plasma-login|gdm|gdm3|gdm-wayland|greetd|kwin_wayland|gnome-shell|Hyprland|plasma-setup|gnome-initial-setup)$' | sort -u | paste -sd, - || true)
 
+# GNOME images ship aurora-topbar on in every shell a new install shows (GDM
+# greeter, GNOME Initial Setup, the user session) and for new users. Record
+# what each running gnome-shell reports and what dconf gives a new user; the
+# host fails GNOME rows on these fields.
+TOPBAR_UUID="aurora-topbar@aurorasilicon.org"
+TOPBAR_DIR=""
+TOPBAR_SHELLS=""
+TOPBAR_FIRST_ENABLED=""
+TOPBAR_FIRST_DISABLE_USER=""
+TOPBAR_USER_ENABLED=""
+TOPBAR_USER_DISABLE_USER=""
+for d in /usr/share/gnome-shell/extensions /run/current-system/sw/share/gnome-shell/extensions; do
+  [ -r "$d/$TOPBAR_UUID/metadata.json" ] && { TOPBAR_DIR="$d/$TOPBAR_UUID"; break; }
+done
+topbar_env() {
+  tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | sed -n "s/^$2=//p" | head -n 1
+}
+# gdm (greeter), initial-setup (GNOME Initial Setup) or user.
+topbar_mode() {
+  m=$(tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | sed -n 's/^--mode=//p' | head -n 1)
+  [ -n "$m" ] || m=$(topbar_env "$1" GNOME_SHELL_SESSION_MODE)
+  if [ -z "$m" ]; then
+    case "$(topbar_env "$1" XDG_SESSION_CLASS)" in greeter) m=gdm ;; *) m=user ;; esac
+  fi
+  echo "$m"
+}
+# Run a command as the owner of shell $1, with that shell's session environment.
+topbar_as_shell() {
+  pid=$1; shift
+  uid=$(stat -c %u "/proc/$pid" 2>/dev/null) || return 1
+  gid=$(stat -c %g "/proc/$pid" 2>/dev/null) || return 1
+  # One NAME=value per line; values with spaces would split, and these have none.
+  vars=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null |
+    grep -E '^(DBUS_SESSION_BUS_ADDRESS|XDG_[A-Z_]+|DCONF_PROFILE|GSETTINGS_[A-Z_]+|HOME|PATH|GIO_[A-Z_]+)=[^ ]*$' || true)
+  set -f
+  # shellcheck disable=SC2086
+  setpriv --reuid="$uid" --regid="$gid" --clear-groups env -i $vars "$@" 2>>"$OUT_DIR/topbar.err"
+  rc=$?
+  set +f
+  return $rc
+}
+topbar_state() {
+  # GNOME Shell's ExtensionState: 1 = ACTIVE (GNOME 45+).
+  topbar_as_shell "$1" gdbus call --session --timeout 5 --dest org.gnome.Shell \
+    --object-path /org/gnome/Shell --method org.gnome.Shell.Extensions.GetExtensionInfo "$TOPBAR_UUID" \
+    | sed -n "s/.*'state': <\([0-9.]*\)>.*/\1/p" | head -n 1 | cut -d. -f1
+}
+first=""
+if [ -n "$(pgrep -x gnome-shell 2>/dev/null)" ]; then
+  # A shell enables extensions a moment after it maps; give them 20 s.
+  n=0
+  while :; do
+    TOPBAR_SHELLS=""; all=1; first=""
+    for p in $(pgrep -x gnome-shell 2>/dev/null); do
+      st=$(topbar_state "$p" || true)
+      [ "$st" = 1 ] || all=0
+      mode=$(topbar_mode "$p")
+      [ -n "$first" ] || [ "$mode" = user ] || first=$p
+      TOPBAR_SHELLS="$TOPBAR_SHELLS${TOPBAR_SHELLS:+,}$mode:$(stat -c %U "/proc/$p" 2>/dev/null):${st:-none}"
+    done
+    [ "$all" = 1 ] && break
+    n=$((n + 1)); [ "$n" -ge 20 ] && break
+    sleep 1
+  done
+  [ -n "$first" ] || first=$(pgrep -x gnome-shell 2>/dev/null | head -n 1)
+  if [ -n "$first" ]; then
+    TOPBAR_FIRST_ENABLED=$(topbar_as_shell "$first" gsettings get org.gnome.shell enabled-extensions | tr -d '\n' || true)
+    TOPBAR_FIRST_DISABLE_USER=$(topbar_as_shell "$first" gsettings get org.gnome.shell disable-user-extensions | tr -d '\n' || true)
+  fi
+  # A new user: no dconf user database yet, so the defaults and system dbs decide.
+  t=$(mktemp -d /run/aurora-qa/topbar-user.XXXXXX) || t=""
+  if [ -n "$t" ] && command -v gsettings >/dev/null 2>&1; then
+    u=$(id -u nobody 2>/dev/null || echo 65534)
+    chown "$u" "$t" 2>/dev/null || true
+    # Only the schema search path comes from the shell (NixOS keeps schemas off /usr).
+    h=$( [ -n "$first" ] && topbar_env "$first" HOME )
+    dirs=$( [ -n "$first" ] && topbar_env "$first" XDG_DATA_DIRS | tr ':' '\n' | grep -v "^${h:-/nonexistent}" | paste -sd: - )
+    topbar_new_user() {
+      setpriv --reuid="$u" --regid="$u" --clear-groups env -i HOME="$t" XDG_CONFIG_HOME="$t" \
+        XDG_RUNTIME_DIR="$t" PATH="$PATH" ${dirs:+XDG_DATA_DIRS="$dirs"} \
+        gsettings get org.gnome.shell "$1" 2>>"$OUT_DIR/topbar.err" | tr -d '\n'
+    }
+    TOPBAR_USER_ENABLED=$(topbar_new_user enabled-extensions || true)
+    TOPBAR_USER_DISABLE_USER=$(topbar_new_user disable-user-extensions || true)
+  fi
+  [ -n "$t" ] && rm -rf "$t"
+fi
+TOPBAR_FIRST_MODE=$([ -n "$first" ] && topbar_mode "$first")
+
 IDS_APPLIED=""
 if [ -r /boot/aurora/install-ids.applied ]; then
   IDS_APPLIED=$(tr '\n' ';' < /boot/aurora/install-ids.applied | sed 's/;$//')
@@ -540,6 +629,8 @@ export ROOT_SRC BOOT_SRC ESP_SRC ROOT_UUID BOOT_UUID ESP_SERIAL ROOT_BYTES ORIG_
 export EXPECT_ROOT EXPECT_BOOT EXPECT_ESP
 export FB_RESULT FB_SUB GROWFS_RESULT DM_UNIT DM_STATE G_STATE FAILED_UNITS DRM_ENABLED DM_PROCS
 export OOBE_MODE OOBE_READY
+export TOPBAR_DIR TOPBAR_SHELLS TOPBAR_FIRST_MODE TOPBAR_FIRST_ENABLED TOPBAR_FIRST_DISABLE_USER
+export TOPBAR_USER_ENABLED TOPBAR_USER_DISABLE_USER
 export SG_STATE SG_RESULT SG_SUB SG_LOG
 export NET_ROUTE NET_ADDRS NET_MANAGER NET_NM_STATE NET_IFACES
 export IDS_APPLIED IDS_CHANGED_EXISTS PLYMOUTH_SEEN PLY_SAMPLES
@@ -598,6 +689,15 @@ report = {
     "display_manager_unit": e.get("DM_UNIT", ""),
     "display_manager_active": e.get("DM_STATE") == "active",
     "display_manager_procs": [x for x in e.get("DM_PROCS", "").split(",") if x],
+    "topbar": {
+        "installed": bool(e.get("TOPBAR_DIR")),
+        "shells": [x for x in e.get("TOPBAR_SHELLS", "").split(",") if x],
+        "first_screen_mode": e.get("TOPBAR_FIRST_MODE", ""),
+        "first_screen_enabled_extensions": e.get("TOPBAR_FIRST_ENABLED", ""),
+        "first_screen_disable_user_extensions": e.get("TOPBAR_FIRST_DISABLE_USER", ""),
+        "new_user_enabled_extensions": e.get("TOPBAR_USER_ENABLED", ""),
+        "new_user_disable_user_extensions": e.get("TOPBAR_USER_DISABLE_USER", ""),
+    },
     "drm_connectors_enabled": [x for x in e.get("DRM_ENABLED", "").split(",") if x],
     "plymouth_seen": e.get("PLYMOUTH_SEEN") == "1",
     "plymouth_initrd_ping": e.get("INITRD_PLYMOUTH_PING") == "yes",
