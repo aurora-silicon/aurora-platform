@@ -679,7 +679,9 @@ Description=Stage Aurora First-Boot QA telemetry collector across switch-root
 DefaultDependencies=no
 ConditionKernelCommandLine=aurora.qa=1
 After=aurora-initrd-root.service
-Before=initrd-switch-root.target
+# initrd-cleanup.service isolates to the switch-root target and stops this unit
+# mid-run; without a collector a healthy boot is graded as a hang.
+Before=initrd-cleanup.service initrd-switch-root.target
 
 [Service]
 Type=oneshot
