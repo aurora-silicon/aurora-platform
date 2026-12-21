@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class PlasmaNotch(unittest.TestCase):
     def run_hook(self, sysfs):
         text = (ROOT / 'systemd/aurora-plasmalogin-notch.conf').read_text()
+        self.assertEqual(re.findall(r'^\[.*\]$', text, re.M), ['[Service]'])
         command = re.search(r'^ExecStartPre=-\+(.*)$', text, re.M).group(1)
         self.assertNotIn('$$', command)
         command = command.replace('/sys/class/drm', str(sysfs))
