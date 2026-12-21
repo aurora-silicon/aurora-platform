@@ -856,5 +856,19 @@ class ReencryptResumeTests(unittest.TestCase):
         self.assertFalse(any(c.startswith("reencrypt ") for c in calls_empty))
 
 
-if __name__ == '__main__':
-    unittest.main()
+    def test_pending_check_handles_large_metadata_under_pipefail(self):
+        # Exceed the 64 KiB Linux pipe buffer so a pipe into grep -q under
+        # set -o pipefail would hit SIGPIPE (exit 141) on an early match.
+        large_meta = (
+            '{"config":{"requirements":{"mandatory":["online-reencrypt-v2"]}},'
+            '"segments":{"0":{"type":"crypt","flags":["in-reencryption"]}},'
+            f'"pad":"{"x" * 131072}"}}'
+        )
+        res, calls = self.run_resume(
+            large_meta,
+            after_repair_meta=self.COMPLETED_META,
+            first_resume_err="Device requires reencryption recovery. Run repair first.",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sum(1 for c in calls if c.startswith("reencrypt ")), 1, calls)
+        self.assertEqual(sum(1 for c in calls if c.startswith("repair ")), 1, calls)

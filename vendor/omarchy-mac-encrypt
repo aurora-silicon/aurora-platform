@@ -520,7 +520,7 @@ omarchy_mac_encrypt_reencrypt_pending() {
         omarchy_mac_encrypt_fail "could not inspect LUKS2 metadata on $ROOT_DEV"
     [[ -n $meta ]] ||
         omarchy_mac_encrypt_fail "empty LUKS2 metadata on $ROOT_DEV"
-    if printf '%s\n' "$meta" | grep -Eq '"online-reencrypt|"type":[[:space:]]*"reencrypt"|"type":[[:space:]]*"linear"|"in-reencryption"'; then
+    if grep -Eq '"online-reencrypt|"type":[[:space:]]*"reencrypt"|"type":[[:space:]]*"linear"|"in-reencryption"' <<<"$meta"; then
         return 0
     fi
     return 1
