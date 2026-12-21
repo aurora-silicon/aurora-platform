@@ -656,6 +656,19 @@ def qmp_send_text(qmp_path, text, char_delay=0.08):
         time.sleep(char_delay)
 
 
+_ANSI_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+_FIRSTBOOT_MODE_RE = re.compile(r'first-boot mode:\s*([A-Za-z0-9_-]+)')
+
+
+def strip_ansi(text):
+    return _ANSI_RE.sub('', text)
+
+
+def parse_firstboot_mode(line):
+    m = _FIRSTBOOT_MODE_RE.search(strip_ansi(line))
+    return m.group(1) if m else None
+
+
 def should_request_powerdown(markers):
     """Return True once the guest reached its target and finished firstboot + deferred initrd rebuild."""
     fb_ok = ('firstboot_done' in markers or 'firstboot_start' not in markers)
@@ -779,7 +792,6 @@ def boot_vm(
         ('power_down_done', re.compile(r'reboot: Power down|reboot: Restarting system|System halted')),
     ]
     cut_re = re.compile(cut_on_pattern) if cut_on_pattern else None
-    mode_re = re.compile(r'first-boot mode:\s*(\S+)')
     unlock_re = re.compile(r'Unlock Aurora root:|Please enter passphrase', re.IGNORECASE)
     emergency_re = re.compile(
         r'emergency\.target|aurora-root: This installation|aurora-root: inconsistent|'
@@ -879,7 +891,7 @@ def boot_vm(
                     buf += chunk
                     while b'\n' in buf:
                         line, buf = buf.split(b'\n', 1)
-                        txt = line.decode('utf-8', 'replace').rstrip('\r')
+                        txt = strip_ansi(line.decode('utf-8', 'replace')).rstrip('\r')
                         dt = round(time.monotonic() - t0, 2)
 
                         for name, pat in patterns:
@@ -887,9 +899,9 @@ def boot_vm(
                                 markers[name] = dt
                                 print(f'  [{dt:6.1f}s] {name}: {txt[:130]}', flush=True)
 
-                        m_mode = mode_re.search(txt)
-                        if m_mode and firstboot_mode is None:
-                            firstboot_mode = m_mode.group(1)
+                        mode_val = parse_firstboot_mode(txt)
+                        if mode_val and firstboot_mode is None:
+                            firstboot_mode = mode_val
                             markers['firstboot_mode'] = firstboot_mode
                             print(f'  [{dt:6.1f}s] firstboot_mode={firstboot_mode}', flush=True)
                             if drive_wizard and cut_re is None and firstboot_mode in ('text', 'desktop', 'preprovisioned-disk'):

@@ -236,6 +236,17 @@ class TestVmFirstboot(unittest.TestCase):
             'owners_start': 10.5, 'owners_done': 18.0,
         }))
 
+    def test_parse_firstboot_mode_strips_ansi(self):
+        self.assertEqual(
+            VM.parse_firstboot_mode('\x1b[0;32maurora-firstboot[1360]: first-boot mode: text\x1b[0m\r'),
+            'text',
+        )
+        self.assertEqual(
+            VM.parse_firstboot_mode('[  101.46] aurora-firstboot[1360]: \x1b[0;1;39mfirst-boot mode: preprovisioned-disk\x1b[0m'),
+            'preprovisioned-disk',
+        )
+        self.assertIsNone(VM.parse_firstboot_mode('unrelated log line'))
+
     def test_set_btrfs_super_flags_updates_crc32c(self):
         with tempfile.TemporaryDirectory() as td:
             img = Path(td) / 'disk.raw'
