@@ -116,9 +116,14 @@ class MockUPower(Base):
 
     def test_sigterm_cancels_through_main(self):
         # "systemctl stop" sends SIGTERM to "aurora-charge-full-now run".
-        driver = ('import importlib.machinery, sys; '
-                  'm = importlib.machinery.SourceFileLoader("cf", sys.argv[1]).load_module(); '
-                  'm.MARKER = sys.argv[2]; sys.exit(m.main(["aurora-charge-full-now", "run"]))')
+        driver = ('import importlib.machinery, importlib.util, sys\n'
+                  'loader = importlib.machinery.SourceFileLoader("cf", sys.argv[1])\n'
+                  'spec = importlib.util.spec_from_loader(loader.name, loader)\n'
+                  'm = importlib.util.module_from_spec(spec)\n'
+                  'sys.modules[loader.name] = m\n'
+                  'loader.exec_module(m)\n'
+                  'm.MARKER = sys.argv[2]\n'
+                  'sys.exit(m.main(["aurora-charge-full-now", "run"]))')
         child = subprocess.Popen([sys.executable, '-c', driver, str(ROOT / 'power/aurora-charge-full-now'),
                                   self.marker], stderr=subprocess.PIPE, text=True)
         deadline = time.monotonic() + 30
