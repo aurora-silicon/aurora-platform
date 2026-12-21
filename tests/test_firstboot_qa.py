@@ -80,10 +80,14 @@ class BootSafetyTests(unittest.TestCase):
         from qa.firstboot.hw_runner import BootSafetyRefusal, check_soc_eligible
 
         self.assertEqual(check_soc_eligible("apple,j473 apple,t8112 apple,arm-platform"), "t8112")
-        for compat in ("apple,j713 apple,t8132", "apple,j616s apple,t6041", "apple,j700 apple,t8140"):
+        self.assertEqual(check_soc_eligible("apple,j713 apple,t8132"), "t8132")
+        for compat in ("apple,k114s apple,t6050", "apple,j700 apple,t8140"):
             with self.assertRaises(BootSafetyRefusal):
                 check_soc_eligible(compat)
             check_soc_eligible(compat, allow_v2_watchdog=True)
+        with self.assertRaisesRegex(BootSafetyRefusal, "cable"):
+            check_soc_eligible("apple,j616s apple,t6040", allow_v2_watchdog=True)
+        check_soc_eligible("apple,j616s apple,t6040", allow_v2_watchdog=True, cable_reboot_ready=True)
         with self.assertRaises(BootSafetyRefusal):
             check_soc_eligible("apple,j815 apple,t8142", allow_v2_watchdog=True)
         with self.assertRaises(BootSafetyRefusal):
@@ -803,7 +807,7 @@ class InstallIdsAndAssertionsTests(unittest.TestCase):
 class RootFileLabelTests(unittest.TestCase):
     """--root-file keeps the image's SELinux label, or enforcing systemd refuses the file."""
 
-    def _copy(self, labels: dict[str, str]) -> list[list[str]]:
+    def _copy(self, labels: dict[str, str], dest: str = "/usr/libexec/tool") -> list[list[str]]:
         from unittest import mock
 
         from qa.firstboot import payload
@@ -828,7 +832,7 @@ class RootFileLabelTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, out, "")
 
             with mock.patch.object(payload, "run_cmd", fake):
-                payload._copy_root_files("/dev/x3", mnt, [("/usr/libexec/tool", src)])
+                payload._copy_root_files("/dev/x3", mnt, [(dest, src)])
         return calls
 
     def test_replaced_file_keeps_its_label_after_the_copy(self) -> None:
@@ -840,6 +844,15 @@ class RootFileLabelTests(unittest.TestCase):
     def test_new_file_takes_its_directory_label(self) -> None:
         calls = self._copy({"root/usr/libexec": "0sDIR"})
         self.assertIn("0sDIR", next(c for c in calls if c[0] == "setfattr"))
+
+    def test_missing_folders_are_created_with_their_parents_label(self) -> None:
+        calls = self._copy({"root/usr/lib": "0sLIB"}, "/usr/lib/x.service.d/10-probe.conf")
+        made = [c for c in calls if c[:2] == ["install", "-d"]]
+        self.assertEqual([Path(c[-1]).name for c in made], ["x.service.d"])
+        labelled = [c for c in calls if c[0] == "setfattr"]
+        self.assertTrue(labelled and "0sLIB" in labelled[0] and labelled[0][-1].endswith("x.service.d"))
+        deep = self._copy({}, "/usr/lib/a/b/file")
+        self.assertEqual([Path(c[-1]).name for c in deep if c[:2] == ["install", "-d"]], ["a", "b"])
 
     def test_image_without_labels_is_left_alone(self) -> None:
         self.assertNotIn("setfattr", [c[0] for c in self._copy({})])

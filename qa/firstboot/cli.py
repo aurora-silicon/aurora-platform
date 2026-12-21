@@ -157,7 +157,12 @@ def main(argv: list[str] | None = None) -> int:
     p_hw.add_argument(
         "--allow-v2-watchdog",
         action="store_true",
-        help="Allow v2-watchdog SoCs (M4/M5/A18 Pro) once the safe one-shot is re-proven on J713",
+        help="Allow SoCs where the safe one-shot is not fully proven (M4 Pro/Max, M5, A18 Pro)",
+    )
+    p_hw.add_argument(
+        "--cable-reboot-ready",
+        action="store_true",
+        help="M4 Pro/Max: a neighbour Mac can reboot this one over USB-C if its startup hangs (aura#991)",
     )
     p_hw.add_argument(
         "--allow-host-esp-writers",
@@ -247,6 +252,7 @@ def main(argv: list[str] | None = None) -> int:
                 inject_initrd_root=inject,
                 initrd_files=initrd_files,
                 allow_v2_watchdog=args.allow_v2_watchdog,
+                cable_reboot_ready=args.cable_reboot_ready,
                 root_files=root_files,
                 allow_host_esp_writers=args.allow_host_esp_writers,
             )
