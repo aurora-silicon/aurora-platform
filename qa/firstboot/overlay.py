@@ -609,6 +609,8 @@ journalctl -b --no-pager > "$OUT_DIR/journal.log" 2>/dev/null || true
 dmesg > "$OUT_DIR/dmesg.log" 2>/dev/null || true
 systemctl list-units --all --no-pager > "$OUT_DIR/units.txt" 2>/dev/null || true
 findmnt --all > "$OUT_DIR/findmnt.txt" 2>/dev/null || true
+cp /proc/cpuinfo "$OUT_DIR/cpuinfo.txt" 2>/dev/null || true
+[ -r /proc/asound/cards ] && cp /proc/asound/cards "$OUT_DIR/asound-cards.txt" || true
 blkid > "$OUT_DIR/blkid.txt" 2>/dev/null || true
 systemd-analyze time > "$OUT_DIR/systemd-analyze.txt" 2>/dev/null || true
 systemd-analyze blame --no-pager | head -n 40 >> "$OUT_DIR/systemd-analyze.txt" 2>/dev/null || true
