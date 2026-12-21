@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""Real-Mac BLS one-shot first-boot QA runner (zero writes to installed OS)."""
+"""Real-Mac one-shot first-boot QA runner (zero writes to installed OS)."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 import shlex
-import shutil
 import subprocess
 import time
 
@@ -26,7 +25,7 @@ from .payload import (
 # 1. only the Mac's default stub, never an NVRAM one-shot to another stub;
 # 2. arm aura-try on the Mac's own ESP with a copy of the committed Stage 2, so
 #    Stage 1's trial watchdog resets a hung QA boot back to the saved default;
-# 3. grub2-reboot with PID 1 off the watchdog and the kernel feeding it only
+# 3. a GRUB one-shot (next_entry) with PID 1 off the watchdog and the kernel feeding it only
 #    until watchdog.open_timeout, so a userspace hang also resets. A dracut
 #    initrd that fails must reboot, not power off: with rd.shell=0 and no
 #    rd.emergency=, dracut runs 'poweroff -f', and macsmc-reboot then turns the
@@ -67,6 +66,41 @@ QA_OWNED_CMDLINE_PREFIXES = (
     "ftrace",
 )
 COOLDOWN_SECONDS = 15 * 60
+# GRUB on the Mac's installed system. Fedora: grub2-* tools and BLS entries.
+# Debian and Ubuntu: grub-* tools; the one-shot entry goes in custom.cfg, which
+# grub.cfg sources and update-grub never writes. There the default is often a
+# menu position (GRUB_DEFAULT=0), so saved_entry can be empty.
+GRUB_HOST = r"""qa_boot=${QA_BOOT:-/boot}
+if command -v grub2-editenv >/dev/null 2>&1; then
+  qa_editenv() { grub2-editenv "$@"; }
+  qa_reboot_once() { grub2-reboot "$1"; }
+  qa_custom=""
+else
+  qa_editenv() { grub-editenv "$@"; }
+  qa_reboot_once() { grub-reboot "$1"; }
+  qa_custom=$qa_boot/grub/custom.cfg
+fi
+qa_env() { qa_editenv list 2>/dev/null | sed -n "s/^$1=//p"; }
+qa_saved() {
+  local v; v=$(qa_env saved_entry)
+  [ -n "$v" ] || [ -z "$qa_custom" ] || v=$(sed -n 's/^ *set default="\([^"$]*\)".*/grub.cfg default \1/p' "$qa_boot/grub/grub.cfg" 2>/dev/null | head -n 1)
+  printf '%s\n' "$v"
+}
+qa_remove_entries() {
+  rm -f "$qa_boot"/loader/entries/zzz-firstboot-qa-"$1"*.conf
+  if [ -n "$qa_custom" ] && head -n 1 "$qa_custom" 2>/dev/null | grep -q "^# zzz-firstboot-qa-$1"; then rm -f "$qa_custom"; fi
+}
+"""
+# The one-shot must clear itself: GRUB can write its environment block only on
+# a plain file system, and next_entry that stays set would boot the test image
+# again and again.
+GRUB_HOST_CHECK = r"""if [ -n "$qa_custom" ]; then
+  cfg=$qa_boot/grub/grub.cfg
+  grep -q 'save_env.* next_entry' "$cfg" && grep -q 'source .*/custom\.cfg' "$cfg" || { echo "ERR: grub.cfg has no self-clearing next_entry or does not read custom.cfg"; exit 7; }
+  [ ! -e "$qa_custom" ] || { echo "ERR: $qa_custom exists"; exit 7; }
+  case $(findmnt -no FSTYPE -T "$qa_boot/grub") in ext2|ext3|ext4|vfat) ;; *) echo "ERR: GRUB cannot clear next_entry on this /boot file system"; exit 7;; esac
+fi
+"""
 MAX_ABNORMAL_PER_HOUR = 2
 
 
@@ -157,75 +191,60 @@ def _ssh(host: str, remote_cmd: str, *, timeout: int = 60, check: bool = True, s
     )
 
 
-def _scp_to(local: Path, host: str, remote: str, *, timeout: int = 600) -> None:
-    remote_path = Path(remote)
-    # For large sparse disk images (>100 MiB), stream with sparse tar + zstd -1 so zero holes
-    # never cross the wire (5x faster over Wi-Fi/LAN than rsync -aS).
-    if local.stat().st_size > 100 * 1024 * 1024 and shutil.which("zstd"):
-        remote_dir = shlex.quote(str(remote_path.parent))
-        remote_name = shlex.quote(remote_path.name)
-        local_name = shlex.quote(local.name)
-        mv_step = (
-            f" && sudo -n mv -f {remote_dir}/{local_name} {remote_dir}/{remote_name}"
-            if local.name != remote_path.name
-            else ""
-        )
-        remote_cmd = (
-            f"sudo -n mkdir -p {remote_dir} && "
-            f"zstd -d -q | sudo -n tar -C {remote_dir} -xS{mv_step}"
-        )
-        cmd = (
-            f"tar -C {shlex.quote(str(local.parent))} -cS {local_name} "
-            f"| zstd -3 -T4 -q "
-            f"| ssh -o ConnectTimeout=10 -o BatchMode=yes {shlex.quote(host)} "
-            f"{shlex.quote(remote_cmd)}"
-        )
-        proc = subprocess.run(["bash", "-o", "pipefail", "-c", cmd], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-        if proc.returncode == 0:
-            return
-    rsync_cmd = [
-        "rsync",
-        "-aSz",
-        "--partial",
-        "--rsync-path=sudo -n rsync",
-        "-e",
-        "ssh -o ConnectTimeout=10 -o BatchMode=yes",
-        str(local),
-        f"{host}:{remote}",
-    ]
-    proc = subprocess.run(rsync_cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+def _copy_stream(sender: str, receiver: str, what: str, timeout: int) -> None:
+    proc = subprocess.run(
+        ["bash", "-o", "pipefail", "-c", f"{sender} | {receiver}"],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+    )
     if proc.returncode != 0:
-        raise RuntimeError(f"transfer to {host}:{remote} failed ({proc.returncode}): {proc.stderr.strip()}")
+        raise RuntimeError(f"{what} failed ({proc.returncode}): {proc.stderr.strip()}")
 
 
-def _scp_from(host: str, remote: str, local: Path, *, timeout: int = 120) -> None:
-    local.parent.mkdir(parents=True, exist_ok=True)
-    run_cmd(
-        [
-            "rsync",
-            "-a",
-            "--rsync-path=sudo -n rsync",
-            "-e",
-            "ssh -o ConnectTimeout=10 -o BatchMode=yes",
-            f"{host}:{remote}",
-            str(local),
-        ],
-        timeout=timeout,
+def _ssh_pipe(host: str, remote_cmd: str) -> str:
+    return f"ssh -o ConnectTimeout=10 -o BatchMode=yes {shlex.quote(host)} {shlex.quote(remote_cmd)}"
+
+
+def _scp_to(local: Path, host: str, remote: str, *, timeout: int = 600) -> None:
+    """Copy one file to the Mac. Sparse tar + zstd: holes never cross the wire, and
+    every distro has both tools (Ubuntu installs no rsync)."""
+    remote_path = Path(remote)
+    remote_dir = shlex.quote(str(remote_path.parent))
+    local_name = shlex.quote(local.name)
+    remote_cmd = f"sudo -n mkdir -p {remote_dir} && zstd -d -q | sudo -n tar -C {remote_dir} -xS"
+    if local.name != remote_path.name:
+        remote_cmd += f" && sudo -n mv -f {remote_dir}/{local_name} {remote_dir}/{shlex.quote(remote_path.name)}"
+    _copy_stream(
+        f"tar -C {shlex.quote(str(local.parent))} -cS {local_name} | zstd -3 -T4 -q",
+        _ssh_pipe(host, f"bash -o pipefail -c {shlex.quote(remote_cmd)}"),
+        f"transfer to {host}:{remote}", timeout,
+    )
+
+
+def _scp_from(host: str, remote_dir: str, local_dir: Path, *, timeout: int = 120) -> None:
+    """Copy the contents of a directory on the Mac into local_dir."""
+    local_dir.mkdir(parents=True, exist_ok=True)
+    remote_cmd = f"sudo -n tar -C {shlex.quote(remote_dir)} -cS . | zstd -3 -q"
+    _copy_stream(
+        _ssh_pipe(host, f"bash -o pipefail -c {shlex.quote(remote_cmd)}"),
+        f"zstd -d -q | tar -C {shlex.quote(str(local_dir))} -xS --no-same-owner",
+        f"transfer from {host}:{remote_dir}", timeout,
     )
 
 
 def _preflight_mac(host: str) -> dict:
-    script = r"""set -euo pipefail
-pgrep -x rpm dnf dnf5 kernel-install dracut >/dev/null 2>&1 && { echo "ERR: package install running"; exit 2; } || true
+    script = GRUB_HOST + r"""set -euo pipefail
+for tool in rpm dnf dnf5 dpkg apt-get update-grub kernel-install dracut; do
+  pgrep -x "$tool" >/dev/null 2>&1 && { echo "ERR: package install running"; exit 2; } || true
+done
 boot_avail=$(df -m --output=avail /boot | tail -n 1 | tr -dc '0-9')
 efi_avail=$(df -m --output=avail /boot/efi | tail -n 1 | tr -dc '0-9')
 [ "${boot_avail:-0}" -ge 300 ] || { echo "ERR: /boot has ${boot_avail}M < 300M"; exit 3; }
 [ "${efi_avail:-0}" -ge 100 ] || { echo "ERR: /boot/efi has ${efi_avail}M < 100M"; exit 4; }
-saved=$(grub2-editenv list 2>/dev/null | sed -n 's/^saved_entry=//p' || true)
-next=$(grub2-editenv list 2>/dev/null | sed -n 's/^next_entry=//p' || true)
+saved=$(qa_saved || true)
+next=$(qa_env next_entry || true)
 [ -n "$saved" ] || { echo "ERR: saved_entry empty"; exit 5; }
 [ -z "$next" ] || { echo "ERR: next_entry already set ($next)"; exit 6; }
-# BOOT-SAFETY step 1: the Mac's default stub only, no leftover trial marker.
+""" + GRUB_HOST_CHECK + r"""# BOOT-SAFETY step 1: the Mac's default stub only, no leftover trial marker.
 [ ! -e /boot/efi/aura-try ] || { echo "ERR: /boot/efi/aura-try exists"; exit 8; }
 [ ! -e /boot/efi/m1n1/edgetry.bin ] || { echo "ERR: /boot/efi/m1n1/edgetry.bin exists"; exit 8; }
 if command -v aurora-bless >/dev/null 2>&1; then
@@ -275,10 +294,11 @@ def _sweep_leftovers(host: str) -> dict:
     (its cleanup could not reach the Mac): QA BLS entries, staged kernels, backing
     disks, and a spent aura-try marker that names the QA trial image. A marker
     that is still armed, or names another image, is left for preflight to refuse."""
-    script = f"""set -uo pipefail
-grub2-editenv list 2>/dev/null | grep -q '^next_entry=zzz-firstboot-qa-' && grub2-editenv - unset next_entry
+    script = GRUB_HOST + f"""set -uo pipefail
+qa_env next_entry | grep -q '^zzz-firstboot-qa-' && qa_editenv - unset next_entry
 removed=$(ls -d /boot/loader/entries/zzz-firstboot-qa-*.conf /boot/firstboot-qa-* /var/lib/aurora-qa/* 2>/dev/null | wc -l)
-rm -rf /boot/loader/entries/zzz-firstboot-qa-*.conf /boot/firstboot-qa-* /var/lib/aurora-qa/* 2>/dev/null
+qa_remove_entries ""
+rm -rf /boot/firstboot-qa-* /var/lib/aurora-qa/* 2>/dev/null
 marker=$(head -n 1 /boot/efi/aura-try 2>/dev/null || echo absent)
 target=$(sed -n 2p /boot/efi/aura-try 2>/dev/null || true)
 if [ "$marker" = spent ] && [ "$target" = {shlex.quote(TRIAL_IMAGE)} ]; then
@@ -356,10 +376,9 @@ def _wait_return_to_production(host: str, prev_boot_id: str, expect_uname: str, 
     while time.monotonic() < deadline:
         proc = _ssh(
             host,
-            "printf 'boot_id=%s\\nuname=%s\\nsaved=%s\\nnext=%s\\nselinux=%s\\nfailed=%s\\n' "
+            GRUB_HOST + "printf 'boot_id=%s\\nuname=%s\\nsaved=%s\\nnext=%s\\nselinux=%s\\nfailed=%s\\n' "
             '"$(cat /proc/sys/kernel/random/boot_id)" "$(uname -r)" '
-            '"$(grub2-editenv list 2>/dev/null | sed -n s/^saved_entry=//p)" '
-            '"$(grub2-editenv list 2>/dev/null | sed -n s/^next_entry=//p)" '
+            '"$(qa_saved)" "$(qa_env next_entry)" '
             '"$(getenforce 2>/dev/null || echo none)" '
             '"$(systemctl --failed --no-legend --plain 2>/dev/null | wc -l)"',
             timeout=15,
@@ -435,6 +454,47 @@ def _build_hw_cmdline(
     return " ".join(tokens + extra)
 
 
+def _entry_script(run_id: str, boot_num: int, cmdline: str) -> str:
+    """Shell that writes the one-shot GRUB entry the way the Mac's installed system reads it."""
+    entry_id = f"zzz-firstboot-qa-{run_id}-b{boot_num}"
+    title = f"Aurora First-Boot QA ({run_id} boot {boot_num})"
+    if "'" in cmdline or "\n" in cmdline:
+        raise ValueError(f"kernel command line cannot be quoted for GRUB: {cmdline!r}")
+    bls_text = (
+        f"title {title}\n"
+        f"version firstboot-qa-{run_id}-b{boot_num}\n"
+        f"linux /firstboot-qa-{run_id}/vmlinuz\n"
+        f"initrd /firstboot-qa-{run_id}/initrd.img\n"
+        f"options {cmdline}\n"
+        f"grub_arg --unrestricted\n"
+    )
+    # /boot may be its own file system or a directory of /: ask GRUB for the path.
+    quoted = " ".join(f"'{token}'" for token in cmdline.split())
+    menu_text = (
+        f"# {entry_id}\n"
+        f"menuentry '{title}' --id '{entry_id}' --unrestricted {{\n"
+        f"  search --no-floppy --fs-uuid --set=root @UUID@\n"
+        f"  linux @PREFIX@/firstboot-qa-{run_id}/vmlinuz {quoted}\n"
+        f"  initrd @PREFIX@/firstboot-qa-{run_id}/initrd.img\n"
+        f"}}\n"
+    )
+    return GRUB_HOST + f"""set -euo pipefail
+if [ -z "$qa_custom" ]; then
+cat > "$qa_boot"/loader/entries/{entry_id}.conf <<'EOF'
+{bls_text}EOF
+else
+  qa_remove_entries {shlex.quote(run_id)}
+  [ ! -e "$qa_custom" ] || {{ echo "ERR: $qa_custom exists"; exit 13; }}
+  uuid=$(findmnt -no UUID -T "$qa_boot/firstboot-qa-{run_id}")
+  prefix=$(grub-mkrelpath "$qa_boot"); prefix=${{prefix%/}}
+  [ -n "$uuid" ] || {{ echo "ERR: no file system UUID for $qa_boot"; exit 13; }}
+sed -e "s#@UUID@#$uuid#" -e "s#@PREFIX@#$prefix#" > "$qa_custom" <<'EOF'
+{menu_text}EOF
+  grub-script-check "$qa_custom" || {{ rm -f "$qa_custom"; echo "ERR: GRUB cannot read the one-shot entry"; exit 13; }}
+fi
+"""
+
+
 def _stage_and_oneshot_boot(
     *,
     host: str,
@@ -449,26 +509,15 @@ def _stage_and_oneshot_boot(
     stage2_slot: str,
     stage2_sha: str,
 ) -> tuple[dict, float]:
-    """Stage kernel+initrd+BLS one-shot entry, reboot Mac, and await production return."""
+    """Stage kernel+initrd+one-shot GRUB entry, reboot Mac, and await production return."""
     boot_dir_remote = f"/boot/firstboot-qa-{run_id}"
     entry_id = f"zzz-firstboot-qa-{run_id}-b{boot_num}"
-    entry_path = f"/boot/loader/entries/{entry_id}.conf"
 
     _ssh(host, f"mkdir -p {shlex.quote(boot_dir_remote)}", timeout=20)
     _scp_to(kernel_local, host, f"{boot_dir_remote}/vmlinuz", timeout=180)
     _scp_to(initrd_local, host, f"{boot_dir_remote}/initrd.img", timeout=300)
 
-    bls_text = (
-        f"title Aurora First-Boot QA ({run_id} boot {boot_num})\n"
-        f"version firstboot-qa-{run_id}-b{boot_num}\n"
-        f"linux /firstboot-qa-{run_id}/vmlinuz\n"
-        f"initrd /firstboot-qa-{run_id}/initrd.img\n"
-        f"options {cmdline}\n"
-        f"grub_arg --unrestricted\n"
-    )
-    arm_script = f"""set -euo pipefail
-cat > {shlex.quote(entry_path)} <<'EOF'
-{bls_text}EOF
+    arm_script = _entry_script(run_id, boot_num, cmdline) + f"""
 # BOOT-SAFETY step 2: arm Stage 1's trial watchdog on this Mac's own ESP with
 # an exact copy of the committed Stage 2.
 SLOT=/boot/efi/{shlex.quote(stage2_slot)}
@@ -479,8 +528,8 @@ sync
 [ "$(sha256sum "$TRY" | cut -d' ' -f1)" = {shlex.quote(stage2_sha)} ] || {{ rm -f "$TRY"; echo "ERR: trial copy mismatch"; exit 12; }}
 printf 'armed\\n%s\\n' {shlex.quote(TRIAL_IMAGE)} > /boot/efi/aura-try
 sync
-grub2-reboot {shlex.quote(entry_id)}
-next=$(grub2-editenv list | sed -n 's/^next_entry=//p')
+qa_reboot_once {shlex.quote(entry_id)}
+next=$(qa_env next_entry)
 [ "$next" = {shlex.quote(entry_id)} ] || {{ echo "ERR: next_entry mismatch ($next)"; exit 11; }}
 sync
 """
@@ -608,11 +657,11 @@ chmod -R a+rX "$OUT" "$B2" || true
 
 
 def _cleanup_mac(host: str, run_id: str, backing: dict) -> dict:
-    """Remove all QA staging files, BLS entries, and verify saved default restored."""
+    """Remove all QA staging files and GRUB entries, and verify saved default restored."""
     boot_dir = f"/boot/firstboot-qa-{run_id}"
     backing_dir = backing.get("dir", "")
     scratch_mount = backing.get("scratch_mount", "")
-    script = f"""set -euo pipefail
+    script = GRUB_HOST + f"""set -euo pipefail
 BOOT_DIR={shlex.quote(boot_dir)}
 BACKING_DIR={shlex.quote(backing_dir)}
 SCRATCH_MNT={shlex.quote(scratch_mount)}
@@ -621,7 +670,7 @@ if [ -n "$SCRATCH_MNT" ] && ! mountpoint -q "$SCRATCH_MNT"; then
   mount /dev/mmcblk0p1 "$SCRATCH_MNT" 2>/dev/null || true
 fi
 rm -rf "${{BOOT_DIR:?}}"
-rm -f /boot/loader/entries/zzz-firstboot-qa-"${{RUN_ID:?}}"*.conf
+qa_remove_entries "${{RUN_ID:?}}"
 rm -f /boot/efi/aura-try /boot/efi/{TRIAL_IMAGE}
 if [ -n "$BACKING_DIR" ]; then
   rm -rf "${{BACKING_DIR:?}}"
@@ -629,12 +678,12 @@ fi
 if [ -n "$SCRATCH_MNT" ] && mountpoint -q "$SCRATCH_MNT"; then
   umount "$SCRATCH_MNT" 2>/dev/null || true
 fi
-grub2-editenv - unset next_entry 2>/dev/null || true
+qa_editenv - unset next_entry 2>/dev/null || true
 sync
 printf 'uname=%s\\nsaved=%s\\nnext=%s\\nselinux=%s\\nfailed=%s\\nboot_avail_mb=%s\\n' \
   "$(uname -r)" \
-  "$(grub2-editenv list 2>/dev/null | sed -n s/^saved_entry=//p)" \
-  "$(grub2-editenv list 2>/dev/null | sed -n s/^next_entry=//p)" \
+  "$(qa_saved)" \
+  "$(qa_env next_entry)" \
   "$(getenforce 2>/dev/null || echo none)" \
   "$(systemctl --failed --no-legend --plain 2>/dev/null | wc -l)" \
   "$(df -m --output=avail /boot | tail -n 1 | tr -dc '0-9')"
