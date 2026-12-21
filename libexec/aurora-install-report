@@ -212,11 +212,11 @@ def error_report(fields, step):
     return {'type': 'error', 'report_id': str(uuid.uuid4()), **common(fields), 'step': step}
 
 
-def preview(fields):
+def preview(fields, indent=2):
     report = first_boot(fields, 'desktop')
     report.update(report_id='random, new for each report', result='desktop, console or failed',
                   setup_failures='names of setup steps that failed, from a fixed list')
-    return json.dumps(report, indent=2)
+    return json.dumps(report, indent=indent)
 
 
 # ---- Sending ----
@@ -296,7 +296,7 @@ def offer(fields, uid):
     if HANDOFF.exists():
         return
     HANDOFF.mkdir(mode=0o700)
-    (HANDOFF / 'report').write_text(preview(fields))
+    (HANDOFF / 'report').write_text(preview(fields, None))  # One paragraph: the dialog must fit a small screen.
     (HANDOFF / 'report').chmod(0o444)
     os.chown(HANDOFF, uid, -1)
 
@@ -315,8 +315,8 @@ def answered():
 QUESTION = 'Share anonymous statistics about this installation?'
 EXPLAIN = (
     'Aurora Silicon would like to know whether Linux started properly on this Mac. If you share, '
-    'the report below is sent once. It has no names, serial numbers, messages or logs, and your IP '
-    'address isn’t stored.')
+    'the report below is sent once, and one short report for each setup step that failed. They have no '
+    'names, serial numbers, messages or logs, and your IP address isn’t stored.')
 
 
 def ask():
@@ -326,7 +326,7 @@ def ask():
     text = f'{EXPLAIN}\n\n{report}\n\n{DETAILS}'
     # Closing the dialog is a no, and Don't Share is the default button.
     if shutil.which('zenity'):
-        command = ['zenity', '--question', '--no-markup', '--default-cancel', '--width=560', f'--title={QUESTION}',
+        command = ['zenity', '--question', '--no-markup', '--default-cancel', '--width=640', f'--title={QUESTION}',
                    f'--text={text}', '--ok-label=Share', '--cancel-label=Don’t Share']
     elif shutil.which('kdialog'):
         command = ['kdialog', '--title', QUESTION, '--yes-label', 'Share', '--no-label', 'Don’t Share',
