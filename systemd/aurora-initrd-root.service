@@ -10,6 +10,11 @@ After=systemd-vconsole-setup.service
 # A root sealed by the Secure Enclave needs its driver in key-store-only mode
 # (aurora-sep-luks initrd integration, where installed).
 After=aurora-sep-initrd.service
+# On dracut initrds, dracut-initqueue.service otherwise starts in parallel after
+# systemd-udev-trigger.service and drops to dracut-emergency.service after
+# rd.retry (~230 s) if LUKS2 conversion/resume or the passphrase prompt outlasts
+# it. Ordering-only: ignored when dracut-initqueue.service is absent.
+Before=dracut-initqueue.service
 Before=cryptsetup-pre.target sysroot.mount initrd-root-device.target
 Before=shutdown.target
 Conflicts=shutdown.target
