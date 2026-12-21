@@ -102,7 +102,7 @@ class NvidiaEgpuTests(unittest.TestCase):
         (root / 'usr/share/glvnd/egl_vendor.d/10_nvidia.json').write_text('{}')
 
         if with_igpu:
-            igpu_drv = root / 'sys/bus/platform/drivers/apple'
+            igpu_drv = root / 'sys/bus/platform/drivers/apple-drm'
             igpu_drv.mkdir(parents=True, exist_ok=True)
             igpu = root / 'sys/class/drm/card0'
             (igpu / 'device').mkdir(parents=True, exist_ok=True)
@@ -233,6 +233,51 @@ class NvidiaEgpuTests(unittest.TestCase):
             self.assertEqual(lines['PROTON_ENABLE_NVAPI'], '1')
             self.assertEqual(lines['DXVK_ENABLE_NVAPI'], '1')
 
+    def test_mixed_apple_display_exposes_mesa_egl_after_nvidia(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._setup_connected_nvidia(root, with_igpu=True)
+            env = {f'AURORA_EGPU_{k}': str(root / v) for k, v in (
+                ('SYSFS', 'sys'), ('USR', 'usr'), ('DEV', 'dev'), ('ETC', 'etc'), ('RUN', 'run'),
+            )}
+            env['PATH'] = os.environ['PATH']
+
+            def generate():
+                output = subprocess.check_output(
+                    [str(ROOT / 'egpu/aurora-egpu-env-generator')], env=env, text=True)
+                return dict(line.split('=', 1) for line in output.splitlines())
+
+            vendor = root / 'usr/share/glvnd/egl_vendor.d'
+            nv = vendor / '10_nvidia.json'
+            mesa = vendor / '50_mesa.json'
+            base = generate()
+            self.assertEqual(base['__EGL_VENDOR_LIBRARY_FILENAMES'], str(nv))
+            mesa.write_text('{}')
+            driver = root / 'sys/class/drm/card0/device/driver'
+            status = root / 'sys/class/drm/card0-eDP-1/status'
+            status.write_text('disconnected\n')  # KWin still lists the card
+            expected = dict(base)
+            for key in ('__EGL_VENDOR_LIBRARY_FILENAMES', 'AURORA_EGPU_EGL_FILENAMES'):
+                expected[key] = f'{nv}:{mesa}'
+            self.assertEqual(generate(), expected)
+            mesa.unlink()
+            self.assertEqual(generate(), base)
+            etc = root / 'etc/glvnd/egl_vendor.d/50_mesa.json'
+            etc.parent.mkdir(parents=True)
+            etc.write_text('{}')
+            self.assertEqual(generate()['__EGL_VENDOR_LIBRARY_FILENAMES'], f'{nv}:{etc}')
+            nv.unlink()
+            self.assertNotIn('__EGL_VENDOR_LIBRARY_FILENAMES', generate())
+            nv.write_text('{}')
+            apple = driver.resolve()
+            driver.unlink()
+            driver.symlink_to(apple.parent / 'asahi')
+            self.assertEqual(generate(), base)
+            driver.unlink()
+            driver.symlink_to(apple)
+            status.unlink()  # render-only device
+            self.assertEqual(generate()['__EGL_VENDOR_LIBRARY_FILENAMES'], str(nv))
+
     def test_profile_script_per_variable_ownership_in_posix_sh(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -276,6 +321,18 @@ class NvidiaEgpuTests(unittest.TestCase):
             self.assertEqual(docked.get('PROTON_ENABLE_NVAPI'), '1')
             self.assertEqual(docked.get('DXVK_ENABLE_NVAPI'), '1')
             self.assertFalse([k for k in docked if k.startswith('_aurora_')])
+
+            # Upgrade an owned NVIDIA-only list, but keep an explicit EGL override.
+            vendor = root / 'usr/share/glvnd/egl_vendor.d'
+            mesa = vendor / '50_mesa.json'
+            mesa.write_text('{}')
+            docked = run_profile(pick_carried(docked))
+            mixed = f'{vendor / "10_nvidia.json"}:{mesa}'
+            self.assertEqual(docked['__EGL_VENDOR_LIBRARY_FILENAMES'], mixed)
+            self.assertEqual(docked['AURORA_EGPU_EGL_FILENAMES'], mixed)
+            custom = run_profile({**pick_carried(docked), '__EGL_VENDOR_LIBRARY_FILENAMES': '/custom.json'})
+            self.assertEqual(custom['__EGL_VENDOR_LIBRARY_FILENAMES'], '/custom.json')
+            self.assertNotIn('AURORA_EGPU_EGL_FILENAMES', custom)
 
             # 2) Undocked clears all 9 Aurora-owned variables and markers
             (root / 'sys/class/drm/card1-HDMI-A-1/status').write_text('disconnected\n')
@@ -400,12 +457,18 @@ elif cmd == 'unset-environment':
             expected_kwin = f'{root / "dev/dri/card1"}:{root / "dev/dri/card0"}'
             expected_wine = str((root / 'usr/lib64/nvidia/wine').resolve())
 
+            vendor = root / 'usr/share/glvnd/egl_vendor.d'
+            (vendor / '50_mesa.json').write_text('{}')
+            mixed = f'{vendor / "10_nvidia.json"}:{vendor / "50_mesa.json"}'
+
             # Attach / dock sync pushes NVIDIA + KWin + NGX env to active user manager
             subprocess.run(
                 [str(ROOT / 'egpu/aurora-nvidia-egpu-up'), '--sync-env'],
                 env=run_env, check=True,
             )
             docked_state = state_file.read_text()
+            self.assertIn('__EGL_VENDOR_LIBRARY_FILENAMES=' + mixed, docked_state.splitlines())
+            self.assertIn('AURORA_EGPU_EGL_FILENAMES=' + mixed, docked_state.splitlines())
             self.assertIn('VK_DRIVER_FILES=' + str(root / 'etc/vulkan/icd.d/nvidia_icd.json'), docked_state)
             self.assertIn('AQ_DRM_DEVICES=' + str(root / 'dev/dri/card1'), docked_state)
             self.assertIn('KWIN_DRM_DEVICES=' + expected_kwin, docked_state)

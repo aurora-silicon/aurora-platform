@@ -59,6 +59,28 @@ class SourceTests(unittest.TestCase):
             self.assertIn('DRIVERS=="apple-dcp"', cec_rules)
             dma_audit = staged / 'usr/bin/aurora-dma-audit'
             self.assertTrue(dma_audit.is_file() and os.access(dma_audit, os.X_OK))
+            qos = staged / 'usr/libexec/aurora/aurora-qos'
+            self.assertTrue(qos.is_file() and os.access(qos, os.X_OK))
+            self.assertTrue((staged / 'usr/libexec/aurora/aurora_qos/daemon.py').is_file())
+            self.assertTrue((staged / 'usr/libexec/aurora/aurora_qos/adapters/hyprland.py').is_file())
+            qos_unit = (staged / 'usr/lib/systemd/system/aurora-qos.service').read_text()
+            self.assertIn('ExecCondition=/usr/libexec/aurora/aurora-qos --check-conflict', qos_unit)
+            self.assertIn('ExecStart=/usr/libexec/aurora/aurora-qos', qos_unit)
+            self.assertIn('ExecStopPost=-/usr/libexec/aurora/aurora-qos --recover', qos_unit)
+            self.assertIn('ProtectSystem=strict', qos_unit)
+            self.assertIn('ProtectHome=read-only', qos_unit)
+            self.assertIn('ProtectKernelTunables=yes', qos_unit)
+            self.assertIn('CapabilityBoundingSet=CAP_SYS_NICE CAP_SETUID CAP_SETGID CAP_DAC_OVERRIDE CAP_SYS_PTRACE', qos_unit)
+            self.assertIn('RestrictAddressFamilies=AF_UNIX AF_NETLINK', qos_unit)
+            self.assertIn('ReadWritePaths=/sys/fs/cgroup /run/aurora-qos', qos_unit)
+            qos_conf = staged / 'etc/aurora/qos.conf'
+            self.assertIn('compositor_rt', qos_conf.read_text())
+            kwin_js = staged / 'usr/share/aurora/qos/kwin-observer.js'
+            self.assertTrue(kwin_js.is_file())
+            self.assertTrue((staged / 'usr/share/doc/aurora-qos/QOS.md').is_file())
+            # Staged entrypoint works cleanly under #!/usr/bin/python3 -I.
+            status_out = subprocess.run([str(qos), '--status'], capture_output=True, text=True, check=True)
+            self.assertIn('"topology"', status_out.stdout)
 
 if __name__ == '__main__':
     unittest.main()

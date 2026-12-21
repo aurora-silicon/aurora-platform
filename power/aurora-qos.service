@@ -1,0 +1,31 @@
+[Unit]
+Description=Adaptive foreground and efficiency-core QoS scheduler (Apple silicon)
+Documentation=https://github.com/aurora-silicon/aurora-platform/blob/main/power/QOS.md
+ConditionPathExists=/sys/firmware/devicetree/base/cpus
+# Start after power-profile providers and any legacy focus-boost unit so
+# ExecCondition sees whether a conflicting daemon is active.
+After=multi-user.target tuned-ppd.service power-profiles-daemon.service omarchy-mac-focus-boost.service
+
+[Service]
+Type=simple
+ExecCondition=/usr/libexec/aurora/aurora-qos --check-conflict
+ExecStart=/usr/libexec/aurora/aurora-qos
+ExecStopPost=-/usr/libexec/aurora/aurora-qos --recover
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=aurora-qos
+RuntimeDirectoryPreserve=restart
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths=/sys/fs/cgroup /run/aurora-qos
+CapabilityBoundingSet=CAP_SYS_NICE CAP_SETUID CAP_SETGID CAP_DAC_OVERRIDE CAP_SYS_PTRACE
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

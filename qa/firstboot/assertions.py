@@ -1,0 +1,244 @@
+# SPDX-License-Identifier: MIT
+"""Hard pass/fail assertions for Aurora first-boot QA reports."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+from pathlib import Path
+
+
+@dataclass
+class AssertionResult:
+    passed: bool
+    failures: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def is_ppm_nonblank(data: bytes) -> tuple[bool, str]:
+    """Return (nonblank, sha256_hex) for a binary P6 PPM screendump."""
+    parts = data.split(b"\n", 3)
+    if len(parts) < 4 or parts[0] != b"P6":
+        return False, ""
+    try:
+        dims = parts[1].split()
+        width, height = int(dims[0]), int(dims[1])
+        maximum = int(parts[2])
+    except (ValueError, IndexError):
+        return False, ""
+    if maximum != 255 or width <= 0 or height <= 0:
+        return False, ""
+    pixels = parts[3]
+    if len(pixels) != width * height * 3:
+        return False, ""
+    # Fast sample-first check before full scan: if all pixels equal the first pixel, blank.
+    first = pixels[:3]
+    if pixels == first * (width * height):
+        return False, hashlib.sha256(pixels).hexdigest()
+    return True, hashlib.sha256(pixels).hexdigest()
+
+
+def evaluate_spinner(samples: Path) -> dict:
+    """Judge the pixel samples spinner-sample.c took while the splash was up.
+
+    The screen sampled last decides: motion on the early boot framebuffer must
+    not hide a still splash on the real display. A changing status text also
+    changes pixels, so most neighbouring samples must differ, not just a few.
+    """
+    screens: dict[str, list[tuple[int, str, bool]]] = {}
+    last = None
+    try:
+        lines = samples.read_text(errors="replace").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        f = line.split()
+        if len(f) != 7 or not f[0].isdigit():
+            continue
+        last = f"{f[1]}/crtc{f[2]}/{f[4]}"
+        screens.setdefault(last, []).append((int(f[0]), f[5], f[6] == "1"))
+    if last is None:
+        return {"animated": False, "reason": "no splash pixels captured", "screen": None}
+    shots = [(t, h) for t, h, blank in screens[last] if not blank]
+    pairs = [(a, b) for a, b in zip(shots, shots[1:]) if b[0] - a[0] <= 1000]
+    changed = sum(1 for a, b in pairs if a[1] != b[1])
+    run = best = still = 0
+    since = shots[0][0] if shots else 0
+    for a, b in pairs:
+        if a[1] != b[1]:
+            run += 1
+            since = b[0]
+        else:
+            run = 0
+            still = max(still, b[0] - since)
+        best = max(best, run)
+    animated = best >= 3 and changed * 2 >= len(pairs)
+    return {
+        "animated": animated,
+        "screen": last,
+        "captures": len(shots),
+        "changed": changed,
+        "longest_still_ms": still,
+        "reason": f"{last}: {changed} of {len(pairs)} neighbouring captures differ, longest still {still} ms",
+    }
+
+
+def count_plymouth_redraws(trace: Path) -> int | None:
+    """Count plymouthd's framebuffer redraws in a boot-time function trace.
+
+    Information only: plymouth stops calling DIRTYFB when the driver does not
+    implement it, so a low count does not mean a still splash. None: no trace.
+    """
+    try:
+        lines = trace.read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    if not any(line.startswith("# tracer: function") for line in lines):
+        return None
+    return sum(1 for line in lines
+               if line.lstrip().startswith("plymouthd-") and "drm_mode_dirtyfb_ioctl" in line)
+
+
+def evaluate_boot_report(
+    report: dict | None,
+    *,
+    expect_root_uuid: str,
+    expect_boot_uuid: str,
+    expect_esp_serial: str,
+    boot_num: int,
+    budget_seconds: float,
+    require_grow: bool = True,
+    require_16k: bool = True,
+    require_graphical: bool = True,
+    require_plymouth_animation: bool = False,
+    plymouth_unique_frames: int = 0,
+    spinner: dict | None = None,
+    display_connected: bool | None = None,
+    allow_failed_units: set[str] | None = None,
+    require_network: bool = False,
+    require_ids_applied: bool = True,
+) -> AssertionResult:
+    """Evaluate a single boot's qa-report.json against hard QA invariants."""
+    failures: list[str] = []
+    warnings: list[str] = []
+    allowed = allow_failed_units or set()
+
+    if report is None:
+        return AssertionResult(False, [f"boot {boot_num}: missing qa-report.json (guest did not complete)"])
+    # The report partition outlives a boot: a boot that hangs leaves the previous boot's report.
+    if "boot_num" in report and str(report["boot_num"]) != str(boot_num):
+        return AssertionResult(False, [f"boot {boot_num}: guest did not complete "
+                                       f"(only boot {report['boot_num']}'s report is there)"])
+
+    if report.get("watchdog_triggered"):
+        failures.append(f"boot {boot_num}: hard watchdog fired before guest reached target")
+
+    boot_secs = float(report.get("boot_seconds") or 0.0)
+    if boot_secs <= 0:
+        failures.append(f"boot {boot_num}: invalid boot_seconds={boot_secs}")
+    elif boot_secs > budget_seconds:
+        failures.append(f"boot {boot_num}: exceeded time budget ({boot_secs:.1f}s > {budget_seconds:.1f}s)")
+
+    if require_16k:
+        ps = int(report.get("page_size") or 0)
+        if ps != 16384:
+            failures.append(f"boot {boot_num}: expected 16384-byte pages, observed {ps}")
+
+    if require_graphical:
+        text_oobe_ready = report.get("oobe_mode") == "text" and bool(report.get("oobe_ready"))
+        if not text_oobe_ready:
+            if not report.get("graphical_target_active"):
+                failures.append(f"boot {boot_num}: graphical.target not active")
+
+            if not report.get("display_manager_active"):
+                failures.append(
+                    f"boot {boot_num}: display-manager.service not active (unit={report.get('display_manager_unit')})"
+                )
+
+    # The shell collector used without Python writes comma-separated names.
+    units = report.get("failed_units") or (report.get("failed_units_raw") or "").split(",")
+    failed_units = [u for u in units if u and u not in allowed]
+    if failed_units:
+        failures.append(f"boot {boot_num}: failed systemd units: {', '.join(failed_units)}")
+
+    # Verify root, boot, and ESP mounted by the NEW per-install IDs.
+    got_root = str(report.get("root_uuid") or "").lower()
+    got_boot = str(report.get("boot_uuid") or "").lower()
+    got_esp = str(report.get("esp_serial") or "").upper()
+    if expect_root_uuid and got_root != expect_root_uuid.lower():
+        failures.append(
+            f"boot {boot_num}: root mounted by UUID={got_root or 'none'}, expected {expect_root_uuid.lower()}"
+        )
+    if expect_boot_uuid and got_boot != expect_boot_uuid.lower():
+        failures.append(
+            f"boot {boot_num}: /boot mounted by UUID={got_boot or 'none'}, expected {expect_boot_uuid.lower()}"
+        )
+    if expect_esp_serial and got_esp != expect_esp_serial.upper():
+        failures.append(
+            f"boot {boot_num}: /boot/efi mounted by serial={got_esp or 'none'}, expected {expect_esp_serial.upper()}"
+        )
+
+    # Check aurora-initrd-root & aurora-firstboot unit outcomes.
+    initrd_res = str(report.get("aurora_initrd_root_result") or "")
+    if initrd_res not in ("success", ""):
+        failures.append(f"boot {boot_num}: aurora-initrd-root.service result={initrd_res!r}")
+
+    fb_res = str(report.get("aurora_firstboot_result") or "")
+    if fb_res not in ("success", ""):
+        failures.append(f"boot {boot_num}: aurora-firstboot.service result={fb_res!r}")
+
+    # Check install-ids completion marker on Boot.
+    ids_applied = str(report.get("ids_applied") or "")
+    if require_ids_applied and expect_root_uuid and expect_root_uuid.lower() not in ids_applied.lower():
+        failures.append(f"boot {boot_num}: /boot/aurora/install-ids.applied missing new root UUID")
+
+    if require_grow and boot_num == 1:
+        grew = report.get("root_grew")
+        if grew is None:
+            # The fallback collector (guest without python3, e.g. NixOS) records the
+            # sizes but not the flag.
+            try:
+                grew = int(report.get("root_size_bytes") or 0) > int(report.get("orig_root_bytes") or 0) > 0
+            except (TypeError, ValueError):
+                grew = False
+        if not grew:
+            failures.append(
+                f"boot 1: root filesystem did not grow (orig={report.get('orig_root_bytes')}, "
+                f"got={report.get('root_size_bytes')})"
+            )
+
+    if boot_num >= 2:
+        # Second boot must be idempotent: no re-run of UUID changes.
+        initrd_log = str(report.get("initrd_root_log_excerpt") or "")
+        if "UUID " in initrd_log and " -> " in initrd_log:
+            failures.append(f"boot {boot_num}: not idempotent (aurora-initrd-root re-changed UUIDs)")
+        if report.get("ids_changed_pending"):
+            warnings.append(f"boot {boot_num}: /var/lib/aurora/firstboot/ids-changed still exists")
+
+    if require_network:
+        if "network_up" not in report:
+            warnings.append(f"boot {boot_num}: network state not recorded (guest has no python3)")
+        elif not report.get("network_up"):
+            failures.append(
+                f"boot {boot_num}: network not up (no default route with a global address; "
+                f"manager={report.get('net_manager')}, interfaces={report.get('net_interfaces')})"
+            )
+
+    if not report.get("plymouth_seen"):
+        warnings.append(f"boot {boot_num}: plymouth not observed via ping/journal")
+
+    if display_connected is False:
+        # The login manager starts on a dark Mac too (linux#7209).
+        failures.append(f"boot {boot_num}: no display connected; this Mac's own system drives one")
+
+    if spinner is not None:
+        # Lab Macs: pixels read back from the screen, on every boot.
+        if require_plymouth_animation and not spinner.get("animated"):
+            failures.append(f"boot {boot_num}: boot splash spinner does not animate ({spinner.get('reason')})")
+    elif require_plymouth_animation and boot_num == 1:
+        if plymouth_unique_frames < 2:
+            failures.append(
+                f"boot 1: plymouth spinner animation not observed (unique non-blank frames={plymouth_unique_frames} < 2)"
+            )
+
+    return AssertionResult(passed=(len(failures) == 0), failures=failures, warnings=warnings)

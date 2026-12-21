@@ -1,0 +1,4 @@
+# Run after 64-aurora-trackpad-clicks has selected host feedback.
+ACTION=="add|bind", SUBSYSTEM=="hid", DRIVER=="magicmouse", TEST=="../of_node/actuator", \
+  TEST=="/var/lib/aurora-trackpad/level", ATTR{[module/hid_magicmouse]parameters/haptic_press}=="Y", \
+  RUN+="/usr/libexec/aurora-trackpad-click --restore"

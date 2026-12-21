@@ -1,0 +1,10 @@
+[Unit]
+Description=Ask whether to share the first-boot report
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+# Stays active for the rest of the session, so it is asked once per session.
+RemainAfterExit=yes
+ExecStart=/usr/lib/aurora/aurora-install-report ask

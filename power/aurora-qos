@@ -1,0 +1,18 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""Entrypoint for aurora-qos (Step 5 of power/DESIGN.md)."""
+
+import os
+import sys
+
+# Python -I (isolated mode) omits the script directory from sys.path; add it
+# explicitly so aurora_qos loads from the sibling directory both in-tree
+# (power/aurora_qos) and when installed (/usr/libexec/aurora/aurora_qos).
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from aurora_qos.daemon import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())
