@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -21,7 +22,9 @@ def load():
     path = str(ROOT / 'libexec/aurora-install-report')
     loader = importlib.machinery.SourceFileLoader('install_report', path)
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader('install_report', loader))
-    loader.exec_module(module)
+    # CI runs a syntax check over libexec/*, so leave no __pycache__ there.
+    with mock.patch.object(sys, 'dont_write_bytecode', True):
+        loader.exec_module(module)
     return module
 
 
