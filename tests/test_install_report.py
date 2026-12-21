@@ -308,7 +308,7 @@ class WiringTests(unittest.TestCase):
     def test_reports_go_only_to_the_statistics_service(self):
         text = (ROOT / 'libexec/aurora-install-report').read_text()
         self.assertEqual(set(re.findall(r"'(https?://[^/']+)", text)),
-                         {'https://stats.aurorasilicon.org', 'https://aurorasilicon.org'})
+                         {'https://telemetry.aurorasilicon.org', 'https://aurorasilicon.org'})
 
 
 os_chown = os.chown

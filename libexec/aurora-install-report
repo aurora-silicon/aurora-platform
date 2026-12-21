@@ -33,7 +33,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-URL = 'https://stats.aurorasilicon.org/api/report'
+URL = 'https://telemetry.aurorasilicon.org/api/report'
 DETAILS = 'https://aurorasilicon.org/stats/#privacy'
 STATE = Path('/var/lib/aurora/firstboot')
 HANDOFF = Path('/run/aurora-install-report')
