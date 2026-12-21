@@ -162,6 +162,58 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(self.step())
         self.assertEqual(self.sent, [queued])
 
+    def test_a_decline_while_sending_stops_everything_not_sent_yet(self):
+        (self.r.STATE / 'setup-failures').write_text('disk\nsign_in\n')
+        self.arm('yes')
+
+        def decline_during_the_first(report):
+            self.sent.append(report)
+            self.r.answer('no')
+            return True
+        self.r.post = decline_during_the_first
+        self.assertFalse(self.step())
+        self.assertEqual([report.get('step') for report in self.sent], ['disk'])
+        self.assertEqual(self.r.load()['consent'], 'no')
+        self.assertTrue(self.step())
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual([path.name for path in self.r.STATE.iterdir()], ['install-report-done'])
+
+    def test_a_decline_while_a_report_is_prepared_or_queued_wins(self):
+        for moment in ('first_boot', 'enqueue'):
+            self.r.queue().unlink(missing_ok=True)
+            self.arm('yes')
+            real = getattr(self.r, moment)
+
+            def declined_meanwhile(*args, real=real):
+                self.r.answer('no')
+                return real(*args)
+            with mock.patch.object(self.r, moment, declined_meanwhile):
+                self.assertFalse(self.step(), moment)
+            self.assertEqual((self.sent, self.r.load()['consent']), ([], 'no'), moment)
+        # A resumed setup keeps the no, and nothing stays queued.
+        (self.r.STATE / 'pending').touch()
+        self.assertFalse(self.step())
+        self.assertFalse(self.r.queue().exists())
+
+    def test_a_dialog_or_a_new_start_never_undoes_a_decline(self):
+        self.arm('unknown')
+        stale = self.r.load()
+        self.r.HANDOFF.mkdir()
+        (self.r.HANDOFF / 'answer').write_text('yes')
+        self.r.answer('no')
+        self.assertTrue(self.r.step(stale, 60))
+        self.assertEqual(self.sent, [])
+        self.arm('yes')
+
+        def declined_meanwhile(**changes):
+            self.r.answer('no')
+            return real(**changes)
+        real = self.r.update
+        with mock.patch.object(self.r, 'update', side_effect=lambda **changes: (
+                declined_meanwhile if 'starts' in changes else real)(**changes)):
+            self.r.run()
+        self.assertEqual(self.sent, [])
+
     def test_gives_up_after_a_few_starts(self):
         self.arm('unknown', starts=5)
         self.r.run()

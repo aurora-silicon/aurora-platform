@@ -18,6 +18,8 @@ once: by the text wizard, or in their first desktop session.
 Reports carry versions and counts only, never names, messages or logs:
 https://github.com/aurora-silicon/telemetry/blob/main/PRIVACY.md
 """
+import contextlib
+import fcntl
 import http.client
 import json
 import os
@@ -84,12 +86,47 @@ def save(fields):
     os.replace(new, armed())
 
 
+@contextlib.contextmanager
+def locked():
+    """The service, the text wizard and `decline` all change the armed state."""
+    handle = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(handle)
+
+
+def update(**changes):
+    """Change only these fields of what is stored now, so an answer given in
+    the meantime is never overwritten. None when nothing is armed any more."""
+    with locked():
+        fields = load()
+        if fields:
+            fields.update(changes)
+            save(fields)
+        return fields
+
+
+def answer_question(consent):
+    """Store the answer to the question, unless `accept` or `decline` came first."""
+    with locked():
+        fields = load()
+        if fields and fields.get('consent') == 'unknown':
+            save({**fields, 'consent': consent})
+
+
 def disarm():
+    with locked():
+        clear()
+    withdraw()
+
+
+def clear():
     for name in ('install-report', 'install-report.new', 'install-report-sending', 'setup-failures'):
         (STATE / name).unlink(missing_ok=True)
     # Setup that is run again must not ask or report a second time.
     (STATE / 'install-report-done').touch(mode=0o600)
-    withdraw()
 
 
 # ---- What a report says ----
@@ -257,7 +294,8 @@ def enqueue(reports):
 
 
 def deliver():
-    """Send what is queued; True when nothing is left."""
+    """Send what is queued; True when nothing is left. The answer is read again
+    before each report, so `decline` stops the ones not sent yet."""
     if not queue().exists():
         return True
     try:
@@ -265,7 +303,7 @@ def deliver():
     except ValueError:
         reports = []
     while reports:
-        if not post(reports[0]):
+        if (load() or {}).get('consent') != 'yes' or not post(reports[0]):
             return False
         reports = reports[1:]
         enqueue(reports)
@@ -357,8 +395,7 @@ def prompt():
     print('Share this report? [y/N] ', end='', flush=True)
     ready = select.select([sys.stdin], [], [], 120)[0]
     answer = sys.stdin.readline().strip().lower() if ready else ''
-    fields['consent'] = 'yes' if answer in ('y', 'yes') else 'no'
-    save(fields)
+    answer_question('yes' if answer in ('y', 'yes') else 'no')
     print()
 
 
@@ -381,6 +418,7 @@ def step(fields, uptime):
     """One look at the system; True when there is nothing left to do."""
     in_setup = (STATE / 'pending').exists()
     if fields['consent'] == 'no':
+        queue().unlink(missing_ok=True)
         if in_setup:
             return False  # Setup may be resumed; it must not ask again.
         disarm()
@@ -394,10 +432,10 @@ def step(fields, uptime):
         choice = answered()
         if not choice:
             return False
-        fields['consent'] = choice
-        save(fields)
+        answer_question(choice)
         withdraw()
-        return step(fields, uptime)
+        fields = load()  # `decline` may have come first.
+        return step(fields, uptime) if fields else True
     if not deliver():
         return False
     if fields.get('last') == 'queued':
@@ -412,12 +450,14 @@ def step(fields, uptime):
     reports = [error_report(fields, name) for name in new]
     if result:
         reports.append(first_boot(fields, result))
-        fields['last'] = 'queued'
     if not reports:
         return False
-    fields['errors'] = ','.join(name for name in [*reported, *new] if name)
+    changes = {'errors': ','.join(name for name in [*reported, *new] if name)}
+    if result:
+        changes['last'] = 'queued'
     # Marked first: a power cut here loses a report rather than counting it twice.
-    save(fields)
+    if not update(**changes):
+        return True
     enqueue(reports)
     delivered = deliver()
     if delivered and result:
@@ -433,8 +473,7 @@ def run():
     starts = int(fields.get('starts') or 0) if (fields.get('starts') or '0').isdigit() else 0
     if starts >= MAX_STARTS:
         return disarm()
-    fields['starts'] = starts + 1
-    save(fields)
+    update(starts=starts + 1)
     withdraw()
     wait = 10
     while True:
@@ -449,10 +488,8 @@ def run():
 
 
 def answer(consent):
-    fields = load()
-    if not fields:
+    if not update(consent=consent):
         sys.exit('No report is waiting.')
-    save({**fields, 'consent': consent})
 
 
 def main(arguments):
