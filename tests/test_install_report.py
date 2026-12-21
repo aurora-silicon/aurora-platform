@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -94,6 +95,15 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(self.sent, [])
         self.assertFalse(self.r.HANDOFF.exists())
         self.assertFalse(self.r.armed().exists())
+
+    def test_the_question_appears_only_once_the_owner_can_read_it(self):
+        # A session's path unit looks once, when the directory appears.
+        seen = []
+        self.r.os = types.SimpleNamespace(**{**vars(os), 'chown': lambda path, *_: seen.append(
+            (Path(path) != self.r.HANDOFF, self.r.HANDOFF.exists(), (Path(path) / 'report').exists()))})
+        self.r.offer({'consent': 'unknown'}, os.getuid())
+        self.assertEqual(seen, [(True, False, True)])
+        self.assertTrue((self.r.HANDOFF / 'report').exists())
 
     def test_without_an_answer_the_owner_is_asked_and_nothing_is_sent_first(self):
         self.arm('unknown')

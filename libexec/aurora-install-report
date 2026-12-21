@@ -333,13 +333,19 @@ def withdraw():
 
 
 def offer(fields, uid):
-    """Put the report where only this person's session can read and answer it."""
+    """Put the report where only this person's session can read and answer it.
+
+    It is moved into place ready to read: the session's path unit looks when
+    the directory appears, and isn't told about a later change of owner."""
     if HANDOFF.exists():
         return
-    HANDOFF.mkdir(mode=0o700)
-    (HANDOFF / 'report').write_text(preview(fields, None))  # One paragraph: the dialog must fit a small screen.
-    (HANDOFF / 'report').chmod(0o444)
-    os.chown(HANDOFF, uid, -1)
+    new = HANDOFF.with_suffix('.new')
+    shutil.rmtree(new, ignore_errors=True)
+    new.mkdir(mode=0o700)
+    (new / 'report').write_text(preview(fields, None))  # One paragraph: the dialog must fit a small screen.
+    (new / 'report').chmod(0o444)
+    os.chown(new, uid, -1)
+    os.rename(new, HANDOFF)
 
 
 def answered():
