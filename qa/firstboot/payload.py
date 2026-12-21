@@ -379,6 +379,16 @@ def inspect_payload(
     )
 
 
+def default_bls_entry(names: list[str], grubenv: str | None = None) -> str:
+    """The boot entry GRUB would start: the saved default, else the newest version."""
+    for line in (grubenv or "").splitlines():
+        saved = line.removeprefix("saved_entry=").strip()
+        if saved != line.strip() and f"{saved}.conf" in names:
+            return f"{saved}.conf"
+    return max(names, key=lambda n: [(1, int(c), "") if c.isdigit() else (0, 0, c)
+                                     for c in re.findall(r"\d+|[a-zA-Z]+", n.removesuffix(".conf"))])
+
+
 def _debugfs_cat(ext4_source: Path, inner_path: str) -> str | None:
     proc = run_cmd(["debugfs", "-R", f"cat {inner_path}", str(ext4_source)], capture=True, check=False)
     if proc.returncode != 0 or not proc.stdout:
@@ -547,7 +557,8 @@ def extract_boot_artifacts(
         if name.endswith(".conf") and "rescue" not in name.lower()
     ]
     if bls_entries:
-        bls_text = _debugfs_cat(boot_source, f"loader/entries/{bls_entries[0]}")
+        grubenv = _debugfs_cat(boot_source, "grub2/grubenv") or _debugfs_cat(boot_source, "grub/grubenv")
+        bls_text = _debugfs_cat(boot_source, f"loader/entries/{default_bls_entry(bls_entries, grubenv)}")
         if bls_text:
             k_rel, i_rel, cmdline = parse_bls_entry(bls_text)
             _debugfs_dump(boot_source, k_rel, kernel_out)
@@ -1036,7 +1047,10 @@ def extract_boot_artifacts_from_mounts(
             if p.name.endswith(".conf") and "rescue" not in p.name.lower()
         ]
         if bls:
-            k_rel, i_rel, cmdline = parse_bls_entry(_read_text_sudo(bls[0]))
+            envs = [boot_mnt / d / "grubenv" for d in ("grub2", "grub")]
+            grubenv = next((_read_text_sudo(e) for e in envs if _path_exists_sudo(e)), None)
+            chosen = default_bls_entry([p.name for p in bls], grubenv)
+            k_rel, i_rel, cmdline = parse_bls_entry(_read_text_sudo(entries_dir / chosen))
             _copy_file_sudo(boot_mnt / k_rel, kernel_out)
             _copy_file_sudo(boot_mnt / i_rel, initrd_out)
             return BootArtifacts(kernel_out, initrd_out, cmdline, "bls")

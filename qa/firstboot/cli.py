@@ -90,7 +90,8 @@ def format_matrix_markdown(results: list[dict]) -> str:
         for pname, pval in phases.items():
             for fail in pval.get("failures") or []:
                 notes.append(f"{pname}: {fail}")
-        lines.append(f"| `{profile}` | `{target}` | `{tag}` | **{verdict}** | {b1} | {b2} | {pc} | {'; '.join(notes[:4])} |")
+        notes = notes[:4] + [f"NOT TESTED {n}" for p in phases.values() for n in p.get("not_tested") or []]
+        lines.append(f"| `{profile}` | `{target}` | `{tag}` | **{verdict}** | {b1} | {b2} | {pc} | {'; '.join(notes)} |")
     return "\n".join(lines) + "\n"
 
 
