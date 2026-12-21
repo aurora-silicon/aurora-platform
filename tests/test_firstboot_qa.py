@@ -697,6 +697,51 @@ class InstallIdsAndAssertionsTests(unittest.TestCase):
         self.assertIn("16K", md)
 
 
+class RootFileLabelTests(unittest.TestCase):
+    """--root-file keeps the image's SELinux label, or enforcing systemd refuses the file."""
+
+    def _copy(self, labels: dict[str, str]) -> list[list[str]]:
+        from unittest import mock
+
+        from qa.firstboot import payload
+
+        calls: list[list[str]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            mnt = Path(tmp) / "mnt"
+            (mnt / "root/usr/lib").mkdir(parents=True)
+            (mnt / "root/usr/lib/os-release").write_text("ID=test\n")
+            (mnt / "root/usr/libexec").mkdir()
+            src = Path(tmp) / "tool"
+            src.write_text("#!/bin/sh\n")
+
+            def fake(cmd, **_kw):
+                calls.append(list(cmd))
+                out = ""
+                if cmd[0] == "blkid":
+                    out = "btrfs\n"
+                elif cmd[0] == "getfattr":
+                    label = labels.get(str(Path(cmd[-1]).relative_to(mnt)))
+                    out = f"# file: x\nsecurity.selinux={label}\n" if label else ""
+                return subprocess.CompletedProcess(cmd, 0, out, "")
+
+            with mock.patch.object(payload, "run_cmd", fake):
+                payload._copy_root_files("/dev/x3", mnt, [("/usr/libexec/tool", src)])
+        return calls
+
+    def test_replaced_file_keeps_its_label_after_the_copy(self) -> None:
+        calls = self._copy({"root/usr/libexec/tool": "0sFILE", "root/usr/libexec": "0sDIR"})
+        names = [c[0] for c in calls]
+        self.assertGreater(names.index("setfattr"), names.index("install"))
+        self.assertIn("0sFILE", next(c for c in calls if c[0] == "setfattr"))
+
+    def test_new_file_takes_its_directory_label(self) -> None:
+        calls = self._copy({"root/usr/libexec": "0sDIR"})
+        self.assertIn("0sDIR", next(c for c in calls if c[0] == "setfattr"))
+
+    def test_image_without_labels_is_left_alone(self) -> None:
+        self.assertNotIn("setfattr", [c[0] for c in self._copy({})])
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -663,6 +663,20 @@ def _os_root_in(top: Path) -> Path:
     return found[0]
 
 
+def _selinux_label(path: Path) -> str:
+    """The path's SELinux label as setfattr takes it (0s... base64), or "" without one."""
+    proc = run_cmd(
+        ["getfattr", "--absolute-names", "-e", "base64", "-n", "security.selinux", str(path)],
+        capture=True,
+        check=False,
+        sudo=True,
+    )
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("security.selinux="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
 def _copy_root_files(part: str, mnt: Path, root_files: list[tuple[str, Path]]) -> None:
     fstype = run_cmd(["blkid", "-s", "TYPE", "-o", "value", part], capture=True, sudo=True).stdout.strip()
     opts = ["-o", "subvolid=5"] if fstype == "btrfs" else []
@@ -677,7 +691,12 @@ def _copy_root_files(part: str, mnt: Path, root_files: list[tuple[str, Path]]) -
             if not target.parent.is_dir():
                 raise ValueError(f"root file destination directory missing in the image: {dest!r}")
             mode = "0755" if os.access(src, os.X_OK) else "0644"
+            # Keep the SELinux label the image gives this path (the replaced file's, or
+            # its directory's): systemd may not run an unlabeled file in enforcing mode.
+            label = _selinux_label(target) or _selinux_label(target.parent)
             run_cmd(["install", "-m", mode, "-o", "root", "-g", "root", str(src), str(target)], sudo=True)
+            if label:
+                run_cmd(["setfattr", "-n", "security.selinux", "-v", label, str(target)], sudo=True)
         run_cmd(["sync"], sudo=True)
     finally:
         run_cmd(["umount", str(mnt)], sudo=True, check=False)
