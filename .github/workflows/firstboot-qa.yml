@@ -184,6 +184,10 @@ jobs:
             --budget "$QA_BUDGET"
             --smp 4
             --memory-mb 4096
+            # TCG on a hosted runner: slow device probing, and too slow to
+            # capture the splash spinner animating. Lab-Mac runs check that.
+            --extra-cmdline systemd.default_device_timeout_sec=300
+            --no-plymouth-animation
           )
           if [[ -n "$QA_REPO" ]]; then
             args+=(--repo "$QA_REPO")
