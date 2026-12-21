@@ -351,6 +351,28 @@ class ReceiptTests(unittest.TestCase):
             build_receipt([res("j473", True)], lab="ryan-lab", gap_issue="no", evidence="e")
 
 
+    def test_a_pass_nobody_saw_is_a_gap_and_a_seen_run_is_preferred(self) -> None:
+        from qa.firstboot.receipt import build_receipt
+
+        def run(host, *skipped):
+            return {"mode": "hw", "host": host, "profile": "debian-kde", "repo": "aurora-silicon/debian-aurora",
+                    "release_tag": "payload-debian-kde-1", "passed": True,
+                    "phases": {"boot1": {"failures": [], "not_tested": list(skipped)}}}
+
+        def m2(*runs):
+            issue = "https://github.com/aurora-silicon/aurora-platform/issues/1"
+            return build_receipt(runs, lab="ryan-lab", gap_issue=issue,
+                                 evidence="e")["profiles"]["debian-kde"]["families"]["M2"]
+
+        unseen = run("j473", evaluate_boot_report(
+            dict(HardwareReportTests.REPORT), screen_attached=False, expect_root_uuid="r", expect_boot_uuid="b",
+            expect_esp_serial="E", boot_num=1, budget_seconds=100).not_tested[0])
+        self.assertEqual(m2(unseen)["status"], "known-gap")
+        self.assertIn("no screen", m2(unseen)["release_note"])
+        seen = m2(unseen, run("j413", "boot 1: boot splash (x)", "boot 2: boot splash (x)"))
+        self.assertEqual((seen["status"], seen["board"]), ("pass", "j413"))
+        self.assertIn("boot splash", seen["evidence"])
+
     def test_receipt_records_vm_runs_as_gaps_and_refuses_vm_failures(self) -> None:
         from qa.firstboot.receipt import REQUIRED_CHIP_FAMILIES, build_receipt
 
