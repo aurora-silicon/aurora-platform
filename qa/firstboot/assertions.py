@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+from pathlib import Path
 
 
 @dataclass
@@ -37,6 +38,22 @@ def is_ppm_nonblank(data: bytes) -> tuple[bool, str]:
     return True, hashlib.sha256(pixels).hexdigest()
 
 
+def count_plymouth_redraws(trace: Path) -> int | None:
+    """Count plymouthd's framebuffer redraws in a boot-time function trace.
+
+    Information only: plymouth stops calling DIRTYFB when the driver does not
+    implement it, so a low count does not mean a still splash. None: no trace.
+    """
+    try:
+        lines = trace.read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    if not any(line.startswith("# tracer: function") for line in lines):
+        return None
+    return sum(1 for line in lines
+               if line.lstrip().startswith("plymouthd-") and "drm_mode_dirtyfb_ioctl" in line)
+
+
 def evaluate_boot_report(
     report: dict | None,
     *,
@@ -61,6 +78,10 @@ def evaluate_boot_report(
 
     if report is None:
         return AssertionResult(False, [f"boot {boot_num}: missing qa-report.json (guest did not complete)"])
+    # The report partition outlives a boot: a boot that hangs leaves the previous boot's report.
+    if "boot_num" in report and str(report["boot_num"]) != str(boot_num):
+        return AssertionResult(False, [f"boot {boot_num}: guest did not complete "
+                                       f"(only boot {report['boot_num']}'s report is there)"])
 
     if report.get("watchdog_triggered"):
         failures.append(f"boot {boot_num}: hard watchdog fired before guest reached target")

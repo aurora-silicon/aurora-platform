@@ -113,6 +113,40 @@ class BootSafetyTests(unittest.TestCase):
         self.assertIn("not spent", _abnormal({"trial": {"marker": "armed"}}, {"ok": 1}, 90.0, 240))
 
 
+class HardwareReportTests(unittest.TestCase):
+    REPORT = {"boot_seconds": 10, "page_size": 16384, "root_uuid": "r", "boot_uuid": "b", "esp_serial": "E",
+              "graphical_target_active": True, "display_manager_active": True, "root_grew": True,
+              "aurora_initrd_root_result": "success", "aurora_firstboot_result": "success",
+              "ids_applied": "root_uuid=r", "plymouth_seen": True}
+
+    def test_trace_counts_only_plymouthd_redraws(self) -> None:
+        from qa.firstboot.assertions import count_plymouth_redraws
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "ftrace.txt"
+            self.assertIsNone(count_plymouth_redraws(trace))
+            trace.write_text("")
+            self.assertIsNone(count_plymouth_redraws(trace))
+            trace.write_text("# tracer: function\n#\n"
+                             "       plymouthd-652     [005] .....     1.067198: drm_mode_dirtyfb_ioctl <-drm_ioctl_kernel\n"
+                             "     kwin_wayland-2109   [005] .....     7.1: drm_mode_dirtyfb_ioctl <-drm_ioctl_kernel\n")
+            self.assertEqual(count_plymouth_redraws(trace), 1)
+
+    def test_previous_boots_report_never_grades_this_boot(self) -> None:
+        from qa.firstboot.hw_runner import _abnormal
+
+        stale = {**self.REPORT, "boot_num": 1}
+        kw = dict(expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E", budget_seconds=100,
+                  require_grow=False)
+        self.assertTrue(evaluate_boot_report(dict(stale), boot_num=1, **kw).passed)
+        res = evaluate_boot_report(dict(stale), boot_num=2, **kw)
+        self.assertFalse(res.passed)
+        self.assertIn("guest did not complete", res.failures[0])
+        state = {"trial": {"marker": "spent"}}
+        self.assertIsNone(_abnormal(state, stale, 60, 240, 1))
+        self.assertIn("no qa-report", _abnormal(state, stale, 60, 240, 2))
+
+
 class VmCmdlineTests(unittest.TestCase):
     def test_vm_device_timeout_is_raised(self) -> None:
         from types import SimpleNamespace

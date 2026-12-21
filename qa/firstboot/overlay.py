@@ -522,6 +522,14 @@ blkid > "$OUT_DIR/blkid.txt" 2>/dev/null || true
 systemd-analyze time > "$OUT_DIR/systemd-analyze.txt" 2>/dev/null || true
 systemd-analyze blame --no-pager | head -n 40 >> "$OUT_DIR/systemd-analyze.txt" 2>/dev/null || true
 [ -r /run/aurora-qa/initrd-root.journal ] && cp /run/aurora-qa/initrd-root.journal "$OUT_DIR/initrd-root.journal" || true
+for s in /sys/class/drm/*/status; do
+  [ -r "$s" ] && echo "$s $(cat "$s")"
+done > "$OUT_DIR/drm-connectors.txt" 2>/dev/null || true
+if grep -q 'ftrace=function' /proc/cmdline 2>/dev/null; then
+  for t in /sys/kernel/tracing/trace /sys/kernel/debug/tracing/trace; do
+    [ -r "$t" ] && { cp "$t" "$OUT_DIR/ftrace.txt" || true; break; }
+  done
+fi
 
 # Serialize structured JSON using python3 if available, else minimal safe JSON.
 export WATCHDOG_MODE BOOT_NUM BOOT_SECS KERNEL_REL PAGE_SIZE SELINUX_MODE
