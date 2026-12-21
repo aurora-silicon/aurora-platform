@@ -907,6 +907,51 @@ aurora_ids_rewrite() (
   trap - EXIT
 )
 
+# Publish the image -> installation ID mapping into /run so Stage 2 (such as
+# NixOS's systemd generator for an immutable factory /etc/fstab) can mount
+# this installation's own filesystems without rewriting the store.
+aurora_ids_publish_runtime() {
+  local file=${AURORA_IDS_RUNTIME_FILE:-/run/aurora-root/install-ids}
+  mkdir -p "${file%/*}" || aurora_ids_fail 'could not create runtime directory for installation IDs'
+  rm -f -- "$file.tmp" || aurora_ids_fail 'could not clear temporary runtime installation IDs'
+  cat > "$file.tmp" <<EOF || aurora_ids_fail 'could not write runtime installation IDs'
+format=1
+image_esp_serial=$AURORA_IMAGE_ESP_SERIAL
+image_boot_uuid=$AURORA_IMAGE_BOOT_UUID
+image_root_uuid=$AURORA_IMAGE_ROOT_UUID
+esp_serial=$AURORA_IDS_ESP_SERIAL
+boot_uuid=$AURORA_IDS_BOOT_UUID
+root_uuid=$AURORA_IDS_ROOT_UUID
+boot_partuuid=$AURORA_IDS_BOOT_PARTUUID
+root_partuuid=$AURORA_IDS_ROOT_PARTUUID
+EOF
+  chmod 0644 "$file.tmp" || aurora_ids_fail 'could not set permissions on runtime installation IDs'
+  mv -f -- "$file.tmp" "$file" || aurora_ids_fail 'could not publish runtime installation IDs'
+}
+
+# Static initrd sysroot.mount units (such as NixOS systemd-initrd) bake the
+# image's Root UUID into What=. When encryption did not already redirect
+# sysroot.mount to /dev/mapper/root, point it at this installation's new Root
+# UUID so both Boot 1 and later plaintext boots find the right root even after
+# the kernel command line has switched to the new UUID.
+aurora_ids_point_sysroot() {
+  (( AURORA_IDS_REMAPPED )) || return 0
+  local unit=${AURORA_SYSROOT_MOUNT:-/etc/systemd/system/sysroot.mount}
+  local systemd_run=${OMARCHY_MAC_ENCRYPT_SYSTEMD_RUN:-/run/systemd/system}
+  [[ -f $unit && -d $systemd_run ]] || return 0
+  [[ ! -e $systemd_run/sysroot.mount.d/omarchy-mac-encrypt.conf ]] || return 0
+  grep -qxF "What=/dev/disk/by-uuid/$AURORA_IMAGE_ROOT_UUID" "$unit" 2>/dev/null || return 0
+  mkdir -p "$systemd_run/sysroot.mount.d" || aurora_ids_fail 'could not create sysroot.mount drop-in directory'
+  cat > "$systemd_run/sysroot.mount.d/aurora-install-ids.conf" <<EOF || aurora_ids_fail 'could not write sysroot.mount drop-in'
+[Mount]
+What=/dev/disk/by-uuid/$AURORA_IDS_ROOT_UUID
+EOF
+  if [[ -e /etc/initrd-release ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || aurora_ids_fail 'systemctl daemon-reload failed'
+  fi
+  omarchy_mac_encrypt_say "sysroot.mount drop-in What=/dev/disk/by-uuid/$AURORA_IDS_ROOT_UUID"
+}
+
 # root= on a command line written before this installation had its own IDs
 # names the image's Root UUID. Let it find this installation's root (and,
 # once encrypted, its opened mapping) until the boot entries are rebuilt.
@@ -922,8 +967,11 @@ aurora_ids_alias_root() {
   omarchy_mac_encrypt_say "root=UUID=$AURORA_IMAGE_ROOT_UUID names this installation's root until the boot entries are rebuilt"
 }
 
+AURORA_IDS_REMAPPED=0
+
 aurora_install_ids() {
   local mnt=/run/aurora-root/ids-read file boot_device root_device
+  AURORA_IDS_REMAPPED=0
   if [[ -n ${AURORA_IDS_ESP_DIR:-} ]]; then
     # Tests: the EFI partition's files, already in a directory.
     file=$AURORA_IDS_ESP_DIR/$AURORA_INSTALL_IDS
@@ -973,6 +1021,8 @@ aurora_install_ids() {
   udevadm settle --timeout=60 2>/dev/null || true
   BOOT_UUID=$AURORA_IDS_BOOT_UUID
   AURORA_ROOT_UUID=$AURORA_IDS_ROOT_UUID
+  AURORA_IDS_REMAPPED=1
+  aurora_ids_publish_runtime
   aurora_ids_alias_root "$root_device"
   aurora_splash_clear
 }
@@ -995,6 +1045,7 @@ aurora_root_main() {
     aurora_install_ids
     aurora_refuse_shared_ids "$(lsblk -ndo PKNAME "$ESP_DEVICE")" "$ESP_UUID"
     omarchy_mac_encrypt_main "$@"
+    aurora_ids_point_sysroot
   else
     aurora_main_without_handoff
   fi

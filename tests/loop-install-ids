@@ -130,6 +130,7 @@ export OMARCHY_MAC_ENCRYPT_PROGRESS_FILE="$scratch/progress"
 export OMARCHY_MAC_ENCRYPT_CONSOLE="$scratch/console"
 export AURORA_KMSG="$scratch/kmsg"
 export AURORA_UDEV_RULES="$scratch/udev-rules"
+export AURORA_IDS_RUNTIME_FILE="$scratch/runtime-install-ids"
 touch "$scratch/console"
 first_boot() {
   printf '%s\000' "${esp_partuuid[$1]}" > "$scratch/esp-property-$1"
@@ -267,6 +268,10 @@ check_installation() {
   umount "$scratch/mnt"
   # This boot's command line still names the image's root; udev lets it find
   # this installation's root.
+  grep -qx "boot_uuid=${new_boot[$x]}" "$scratch/runtime-install-ids"
+  grep -qx "root_uuid=${new_root[$x]}" "$scratch/runtime-install-ids"
+  grep -qx "image_boot_uuid=$image_boot" "$scratch/runtime-install-ids"
+  grep -qx "image_root_uuid=$image_root" "$scratch/runtime-install-ids"
   grep -qx "ENV{ID_FS_UUID}==\"${new_root[$x]}\", OPTIONS+=\"link_priority=100\", SYMLINK+=\"disk/by-uuid/$image_root\"" \
     "$scratch/udev-rules/61-aurora-image-root.rules"
   cryptsetup close root
@@ -293,9 +298,9 @@ done
 # An initramfs rebuilt with this installation's IDs needs no mapping.
 printf 'format=1\nroot_uuid=%s\nboot_uuid=%s\nroot_subvolume=root\n' "${new_root[A]}" "${new_boot[A]}" > "$scratch/layout"
 printf 'root=UUID=%s rootflags=subvol=root rootfstype=btrfs\n' "${new_root[A]}" > "$scratch/cmdline"
-rm -f "$scratch/udev-rules/61-aurora-image-root.rules"
+rm -f "$scratch/udev-rules/61-aurora-image-root.rules" "$scratch/runtime-install-ids"
 first_boot A
-[[ -b /dev/mapper/root && ! -e $scratch/udev-rules/61-aurora-image-root.rules ]]
+[[ -b /dev/mapper/root && ! -e $scratch/udev-rules/61-aurora-image-root.rules && ! -e $scratch/runtime-install-ids ]]
 cryptsetup close root
 # Six distinct filesystem IDs on one disk.
 ids=$(for p in "${esp[@]}" "${boot[@]}"; do blkid -c /dev/null -s UUID -o value "$p"; done; printf '%s\n%s\n' "${new_root[A]}" "${new_root[B]}")

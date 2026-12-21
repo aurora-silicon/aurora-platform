@@ -626,7 +626,7 @@ class PerInstallIDTests(unittest.TestCase):
                             command rm "$@"
                             if [[ $STOP == retired && ${{!#}} == */aurora-boot-$AURORA_IMAGE_BOOT_UUID ]]; then exit 73; fi
                         }}
-                        AURORA_IDS_ESP_DIR=$FIXTURE/esp ESP_DEVICE=esp ESP_UUID=4F4D-5801
+                        AURORA_IDS_ESP_DIR=$FIXTURE/esp AURORA_IDS_RUNTIME_FILE=$FIXTURE/runtime-install-ids ESP_DEVICE=esp ESP_UUID=4F4D-5801
                         BOOT_UUID={self.IMAGE_BOOT} AURORA_ROOT_UUID={self.IMAGE_ROOT}
                         aurora_install_ids
                     """], env=dict(os.environ, FIXTURE=tmp, STOP=stop), text=True, capture_output=True, timeout=10)
@@ -723,6 +723,83 @@ class PerInstallIDTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("own partition IDs could not be set up", result.failure)
                 self.assertNotIn('handoff main', ' '.join(result.log))
+
+
+    def test_runtime_mapping_and_static_sysroot_redirect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / 'esp/aurora').mkdir(parents=True)
+            (base / 'esp/aurora/install-ids').write_text(self.ids(boot=ROOT_PARTUUID, root=ROOT_UUID))
+            (base / 'systemd').mkdir()
+            sysroot = base / 'sysroot.mount'
+            sysroot.write_text(f'[Mount]\nWhat=/dev/disk/by-uuid/{self.IMAGE_ROOT}\nWhere=/sysroot\n')
+            runtime_file = base / 'run/install-ids'
+
+            # Plaintext boot with updated cmdline (Boot 2 before rebuild):
+            # runtime mapping is published and static sysroot.mount is redirected.
+            result = subprocess.run(['bash', '-c', f"""
+                set -euo pipefail
+                source "{ROOT}/vendor/omarchy-mac-encrypt"
+                {ADAPTER.replace('/run/aurora-root/ids', '$FIXTURE')}
+                udevadm() {{ :; }}
+                aurora_ids_partition() {{ echo "$2"; }}
+                aurora_ids_check_boot_uuid() {{ echo "{ROOT_PARTUUID}"; }}
+                aurora_ids_rewrite() {{ :; }}
+                aurora_ids_new_boot_uuid() {{ :; }}
+                AURORA_IDS_ESP_DIR=$FIXTURE/esp
+                AURORA_IDS_RUNTIME_FILE={runtime_file}
+                AURORA_SYSROOT_MOUNT={sysroot}
+                OMARCHY_MAC_ENCRYPT_SYSTEMD_RUN=$FIXTURE/systemd
+                OMARCHY_MAC_ENCRYPT_CMDLINE=$FIXTURE/cmdline
+                printf 'root=UUID={ROOT_UUID}\n' > "$FIXTURE/cmdline"
+                ESP_DEVICE=esp ESP_UUID=4F4D-5801
+                BOOT_UUID={self.IMAGE_BOOT} AURORA_ROOT_UUID={self.IMAGE_ROOT}
+                aurora_install_ids
+                aurora_ids_point_sysroot
+            """], env=dict(os.environ, FIXTURE=tmp), text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(runtime_file.read_text(), (
+                f'format=1\n'
+                f'image_esp_serial=1FE0-7AA4\n'
+                f'image_boot_uuid={self.IMAGE_BOOT}\n'
+                f'image_root_uuid={self.IMAGE_ROOT}\n'
+                f'esp_serial=4F4D-5801\n'
+                f'boot_uuid={ROOT_PARTUUID}\n'
+                f'root_uuid={ROOT_UUID}\n'
+                'boot_partuuid=cccccccc-0000-4000-8000-000000000001\n'
+                'root_partuuid=cccccccc-0000-4000-8000-000000000002\n'
+            ))
+            dropin = base / 'systemd/sysroot.mount.d/aurora-install-ids.conf'
+            self.assertTrue(dropin.is_file())
+            self.assertIn(f'What=/dev/disk/by-uuid/{ROOT_UUID}\n', dropin.read_text())
+
+            # When omarchy-mac-encrypt already redirected sysroot.mount to
+            # /dev/mapper/root, aurora_ids_point_sysroot leaves it untouched.
+            dropin.unlink()
+            (base / 'systemd/sysroot.mount.d/omarchy-mac-encrypt.conf').write_text('[Mount]\nWhat=/dev/mapper/root\n')
+            result2 = subprocess.run(['bash', '-c', f"""
+                set -euo pipefail
+                source "{ROOT}/vendor/omarchy-mac-encrypt"
+                {ADAPTER.replace('/run/aurora-root/ids', '$FIXTURE')}
+                AURORA_IDS_REMAPPED=1
+                AURORA_IMAGE_ROOT_UUID={self.IMAGE_ROOT}
+                AURORA_IDS_ROOT_UUID={ROOT_UUID}
+                AURORA_SYSROOT_MOUNT={sysroot}
+                OMARCHY_MAC_ENCRYPT_SYSTEMD_RUN=$FIXTURE/systemd
+                aurora_ids_point_sysroot
+            """], env=dict(os.environ, FIXTURE=tmp), text=True, capture_output=True, timeout=10)
+            self.assertEqual(result2.returncode, 0, result2.stderr)
+            self.assertFalse(dropin.exists())
+
+    def test_rebuilt_initramfs_writes_no_runtime_mapping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            runtime_file = base / 'run/install-ids'
+            f = self.fixture(self.ids(boot='4f4d5801-424f-4f54-8000-000000000001', root=ROOT_UUID))
+            f.env['AURORA_IDS_RUNTIME_FILE'] = str(runtime_file)
+            result = f.run()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(runtime_file.exists())
 
 
 if __name__ == '__main__':
