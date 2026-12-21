@@ -264,7 +264,28 @@ say() {
   fi
 }
 
+# The name of the step that failed, for the first-boot report the owner may
+# have chosen to share (aurora-install-report). Never the message.
+note_failure() {
+  local name step=other
+  [[ -f $state/install-report ]] || return 0
+  for name in "${FUNCNAME[@]:1}"; do
+    case $name in
+      protect_disk*|seal_disk|verify_sealed_password|read_journal|ask_disk_password|retire_key_files|rekey_from_owner_password) step=disk ;;
+      add_recovery_key|write_recovery_owner|enable_recovery_key_handoff) step=recovery_key ;;
+      arm_password_hooks|disarm_password_hooks) step=sign_in ;;
+      sync_initrd_keymap|refresh_install_ids|sep_rebuild_initrd) step=startup_files ;;
+      prepare) step=prepare ;;
+      setup_text|setup_preprovisioned|allow_wheel|install_authorized_key) step=account ;;
+      *) continue ;;
+    esac
+    break
+  done
+  printf '%s\n' "$step" >> "$state/setup-failures" 2>/dev/null || true
+}
+
 fail() {
+  note_failure
   printf 'Aurora setup: %s\n' "$*" > "$error_file" 2>/dev/null || true
   say "Aurora setup: $*"
   printf '\nAurora setup: %s\n' "$*" >&2
@@ -298,9 +319,24 @@ choose_mode() {
   echo text
 }
 
+# Only a fresh installation gets here, so only it can report how its first
+# boot went. The installer's answer comes with it; without one the owner is
+# asked. Nothing is sent unless the answer is yes (aurora-install-report).
+arm_install_report() {
+  local answer channel conf=$esp_dir/omarchy/install.conf
+  [[ ! -e $state/install-report ]] || return 0
+  answer=$(setting "$conf" stats 2>/dev/null || true)
+  channel=$(setting "$conf" lane 2>/dev/null || true)
+  case $answer in 1) answer=yes ;; 0) answer=no ;; *) answer=unknown ;; esac
+  [[ $channel =~ ^[a-z]+$ ]] || channel=''
+  printf 'consent=%s\nchannel=%s\n' "$answer" "$channel" > "$state/install-report" || return 0
+  label "$state/install-report" || true
+  systemctl start --no-block aurora-install-report.service 2>/dev/null || true
+}
+
 prepare() {
   set -E
-  trap 'printf "Aurora setup: a setup step failed (status %s): %s\n" "$?" "$BASH_COMMAND" | tee "$error_file" >&2' ERR
+  trap 'printf "Aurora setup: a setup step failed (status %s): %s\n" "$?" "$BASH_COMMAND" | tee "$error_file" >&2; note_failure' ERR
   trap 'cleanup_seal_secret; unset password confirmation; stty echo 2>/dev/null || true' EXIT
   [[ -f /usr/lib/aurora/image-format && $(</usr/lib/aurora/image-format) == aurora-btrfs-v1 ]] ||
     fail 'This installation is not an Aurora image'
@@ -311,6 +347,7 @@ prepare() {
   [[ ! -e /run/omarchy-mac-encrypt.failed ]] || fail "Root preparation failed: $(</run/omarchy-mac-encrypt.failed)"
   install -d -m 0700 "$state"
   label "$state"
+  arm_install_report
   [[ $(findmnt -nro FSTYPE /) == btrfs ]] || fail 'This image requires a Btrfs root'
   btrfs filesystem resize max / >/dev/null
 }
@@ -1383,6 +1420,8 @@ EOF
   [[ ! -f $recovery_key ]] || "$(dirname -- "${BASH_SOURCE[0]}")/aurora-recovery-key" --console
   rm -- "$state/pending"
   sync "$state"
+  # Asks only when the installer didn't. Setup is already done.
+  "$(dirname -- "${BASH_SOURCE[0]}")/aurora-install-report" prompt || true
   printf '\nAurora setup is complete. Sign in as %s.\n' "$username"
 }
 

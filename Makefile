@@ -14,6 +14,7 @@ install-common:
 	install -Dm755 libexec/aurora-gpu-ready $(DESTDIR)$(LIBDIR)/aurora/aurora-gpu-ready
 	install -Dm755 libexec/aurora-password-hook $(DESTDIR)$(LIBDIR)/aurora/aurora-password-hook
 	install -Dm755 libexec/aurora-recovery-key $(DESTDIR)$(LIBDIR)/aurora/aurora-recovery-key
+	install -Dm755 libexec/aurora-install-report $(DESTDIR)$(LIBDIR)/aurora/aurora-install-report
 	install -Dm755 libexec/aurora-growfs-needed $(DESTDIR)$(LIBDIR)/aurora/aurora-growfs-needed
 	install -Dm755 images/harden-grub.py $(DESTDIR)$(LIBDIR)/aurora/aurora-harden-grub
 	install -Dm644 vendor/omarchy-mac-encrypt $(DESTDIR)$(LIBDIR)/aurora/vendor/omarchy-mac-encrypt
@@ -32,6 +33,13 @@ install-common:
 # Every graphical session watches for the owner-only copy; only the owner's sees it.
 	install -dm755 $(DESTDIR)$(LIBDIR)/systemd/user/graphical-session.target.wants
 	ln -sfn ../aurora-recovery-key-show.path $(DESTDIR)$(LIBDIR)/systemd/user/graphical-session.target.wants/aurora-recovery-key-show.path
+# Starts by itself on a fresh installation (its condition), so no preset enables it.
+	install -Dm644 systemd/aurora-install-report.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-install-report.service
+	install -dm755 $(DESTDIR)$(LIBDIR)/systemd/system/multi-user.target.wants
+	ln -sfn ../aurora-install-report.service $(DESTDIR)$(LIBDIR)/systemd/system/multi-user.target.wants/aurora-install-report.service
+	install -Dm644 systemd/user/aurora-install-report-ask.path $(DESTDIR)$(LIBDIR)/systemd/user/aurora-install-report-ask.path
+	install -Dm644 systemd/user/aurora-install-report-ask.service $(DESTDIR)$(LIBDIR)/systemd/user/aurora-install-report-ask.service
+	ln -sfn ../aurora-install-report-ask.path $(DESTDIR)$(LIBDIR)/systemd/user/graphical-session.target.wants/aurora-install-report-ask.path
 	install -Dm644 systemd/aurora-initrd-keymap.path $(DESTDIR)$(LIBDIR)/systemd/system/aurora-initrd-keymap.path
 	install -Dm644 systemd/aurora-initrd-keymap.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-initrd-keymap.service
 	install -Dm644 systemd/aurora-display-manager.conf $(DESTDIR)$(LIBDIR)/systemd/system/display-manager.service.d/aurora-firstboot.conf

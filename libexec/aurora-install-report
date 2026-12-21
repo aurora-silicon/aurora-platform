@@ -1,0 +1,464 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""Send the first-boot report, if the owner chose to share it.
+
+The Aurora Installer asks before installing and hands the answer over in
+install.conf. aurora-firstboot arms this on a fresh installation only, so an
+updated system never asks or reports. Without an answer the owner is asked
+once: by the text wizard, or in their first desktop session.
+
+  run      (root, aurora-install-report.service) wait for the desktop or
+           console, then send one report, plus one for each setup step that
+           failed, and disarm
+  ask      (the owner's session) show the report and ask
+  prompt   (root, the text wizard) ask on the console
+  show     print the report that would be sent
+  accept, decline  (root) answer from a terminal
+
+Reports carry versions and counts only, never names, messages or logs:
+https://github.com/aurora-silicon/telemetry/blob/main/PRIVACY.md
+"""
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+URL = 'https://stats.aurorasilicon.org/api/report'
+DETAILS = 'https://aurorasilicon.org/stats/#privacy'
+STATE = Path('/var/lib/aurora/firstboot')
+HANDOFF = Path('/run/aurora-install-report')
+SYSROOT = Path('/')
+STEPS = ('prepare', 'disk', 'account', 'recovery_key', 'sign_in', 'startup_files', 'desktop', 'other')
+# Starts to keep trying for: an owner who never answers or a Mac that never
+# goes online is left alone after this.
+MAX_STARTS = 5
+
+
+def read(path, limit=4096):
+    """The start of a regular file or device-tree property, '' if unreadable."""
+    try:
+        with open(path, 'rb') as file:
+            return file.read(limit).rstrip(b'\0').decode('utf-8', 'replace').strip()
+    except OSError:
+        return ''
+
+
+def output(*command):
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=20).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+
+
+def properties(unit, *names):
+    """Properties of a unit, or of the manager itself when unit is None."""
+    text = output('systemctl', 'show', *([unit] if unit else []), *(f'--property={name}' for name in names))
+    return dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
+
+
+# ---- The armed state: consent, channel and start count ----
+
+def armed():
+    return STATE / 'install-report'
+
+
+def load():
+    fields = dict(line.split('=', 1) for line in read(armed()).splitlines() if '=' in line)
+    return fields if fields else None
+
+
+def save(fields):
+    new = armed().with_suffix('.new')
+    new.write_text(''.join(f'{key}={value}\n' for key, value in fields.items()))
+    new.chmod(0o600)
+    os.replace(new, armed())
+
+
+def disarm():
+    for name in ('install-report', 'install-report.new', 'install-report-sending', 'setup-failures'):
+        (STATE / name).unlink(missing_ok=True)
+    withdraw()
+
+
+# ---- What a report says ----
+
+def aura_version(text):
+    """A published version, or commits counted past one. Any other build is
+    'custom': its name or commit could point at the person who built it."""
+    if not text:
+        return 'unknown'
+    match = re.fullmatch(r'(\d{1,2}\.\d{1,2}\.\d{1,2}(?:b\d{1,3})?)(?:-(\d{1,4})-g[0-9a-f]+)?', text)
+    if not match:
+        return 'custom'
+    return match[1] + (f'+{match[2]}' if match[2] else '')
+
+
+def uboot_version(bios):
+    """The version and source date of the packaged U-Boot, from the DMI string."""
+    match = re.search(r'U-Boot (\S+)', bios)
+    if not match:
+        return 'unknown'
+    match = re.fullmatch(r'(20\d{2}\.\d{2})(?:-aurora-src\.(20\d{6})\d*(?:-g?[0-9a-f]*)?)?', match[1])
+    if not match:
+        return 'custom'
+    return match[1] + (f'-{match[2]}' if match[2] else '')
+
+
+def apple_version(text):
+    return text if re.fullmatch(r'\d{2}(\.\d{1,2}){0,2}', text) else 'unknown'
+
+
+def chosen(*names):
+    base = SYSROOT / 'sys/firmware/devicetree/base/chosen'
+    return next((value for value in (read(base / name) for name in names) if value), '')
+
+
+def distribution():
+    if (SYSROOT / 'usr/lib/omarchy-aurora').is_dir():
+        return 'omarchy'
+    release = dict(line.split('=', 1) for line in read(SYSROOT / 'etc/os-release').splitlines() if '=' in line)
+    name = release.get('ID', '').strip('"\'')
+    return {'archarm': 'arch'}.get(name, name)
+
+
+def desktop(graphical):
+    if not graphical:
+        return 'minimal'
+    sessions = set()
+    for base in ('usr/share', 'run/current-system/sw/share'):
+        sessions.update(path.stem for path in (SYSROOT / base / 'wayland-sessions').glob('*.desktop'))
+    # An installation starts with one desktop.
+    for name, prefix in (('hyprland', 'hyprland'), ('kde', 'plasma'), ('gnome', 'gnome'), ('gnome', 'ubuntu')):
+        if any(session.lower().startswith(prefix) for session in sessions):
+            return name
+    return ''
+
+
+def graphical_target():
+    return properties('default.target', 'Id').get('Id') == 'graphical.target'
+
+
+def common(fields):
+    dmi = SYSROOT / 'sys/class/dmi/id'
+    chip = re.search(r'\b(M[1-9](?: Pro| Max| Ultra)?|A\d{2} Pro)\b', read(dmi / 'product_name'))
+    report = {
+        'schema': 1,
+        'distro': distribution(),
+        'desktop': desktop(graphical_target()),
+        'model': read(dmi / 'product_sku'),
+        'chip': chip[1] if chip else '',
+        'stage1': aura_version(chosen('aurora,aura-stage1-version', 'asahi,m1n1-stage1-version')),
+        'stage2': aura_version(chosen('aurora,aura-stage2-version', 'asahi,m1n1-stage2-version')),
+        'uboot': uboot_version(read(dmi / 'bios_version')),
+        'stub_firmware': apple_version(chosen('aurora,os-fw-version', 'asahi,os-fw-version')),
+        'system_firmware': apple_version(chosen('aurora,system-fw-version', 'asahi,system-fw-version')),
+    }
+    if fields.get('channel') in ('stable', 'rc', 'testing', 'edge'):
+        report['channel'] = fields['channel']
+    return report
+
+
+def failures():
+    """The setup steps that failed, once each and only by their listed names."""
+    seen = read(STATE / 'setup-failures').split()
+    return [step for step in STEPS if step in seen]
+
+
+def encrypted():
+    return bool(re.search(r'(?m)^phase=(configured|rekeyed|finished)$',
+                          read(SYSROOT / 'boot/omarchy/encrypt.state')))
+
+
+def start_seconds():
+    """From the disk being open to the sign-in screen, without the time the
+    person spent in setup, to the nearest 10 seconds. None when unknown."""
+    try:
+        opened = int(properties(None, 'UserspaceTimestampMonotonic')['UserspaceTimestampMonotonic'])
+        ready = int(properties('default.target', 'ActiveEnterTimestampMonotonic')['ActiveEnterTimestampMonotonic'])
+        setup = properties('aurora-firstboot.service', 'ExecMainStartTimestampMonotonic',
+                           'ExecMainExitTimestampMonotonic')
+        typing = (int(setup['ExecMainExitTimestampMonotonic']) -
+                  int(setup['ExecMainStartTimestampMonotonic']))
+    except (KeyError, ValueError):
+        return None
+    if not opened or ready <= opened:
+        return None
+    seconds = (ready - opened - max(typing, 0)) / 1e6
+    return int(round(min(max(seconds, 0), 86400), -1))
+
+
+def first_boot(fields, result):
+    report = {'type': 'firstboot', 'report_id': str(uuid.uuid4()), **common(fields),
+              'result': result, 'encrypted': encrypted(),
+              'failed_units': min(20, len(output('systemctl', 'list-units', '--failed', '--plain',
+                                                 '--no-legend').splitlines())),
+              'setup_failures': failures()}
+    seconds = start_seconds() if result != 'failed' else None
+    if seconds is not None:
+        report['seconds'] = seconds
+    return report
+
+
+def error_report(fields, step):
+    return {'type': 'error', 'report_id': str(uuid.uuid4()), **common(fields), 'step': step}
+
+
+def preview(fields):
+    report = first_boot(fields, 'desktop')
+    report.update(report_id='random, new for each report', result='desktop, console or failed',
+                  setup_failures='names of setup steps that failed, from a fixed list')
+    return json.dumps(report, indent=2)
+
+
+# ---- Sending ----
+
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None
+
+
+def post(report):
+    """True once the service has it or refuses it for good; False to try later."""
+    request = urllib.request.Request(URL, json.dumps(report).encode(), method='POST', headers={
+        'Content-Type': 'application/json', 'User-Agent': 'aurora-install-report'})
+    try:
+        with urllib.request.build_opener(NoRedirects).open(request, timeout=15) as response:
+            return response.status in (200, 201)
+    except urllib.error.HTTPError as error:
+        # 4xx can never succeed later, except the rate limit.
+        return 400 <= error.code < 500 and error.code != 429
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+
+
+def queue():
+    return STATE / 'install-report-sending'
+
+
+def enqueue(reports):
+    """On disk before sending, so a report whose answer was lost keeps its ID
+    after a restart and counts once."""
+    new = queue().with_suffix('.new')
+    new.write_text(json.dumps(reports))
+    new.chmod(0o600)
+    os.replace(new, queue())
+
+
+def deliver():
+    """Send what is queued; True when nothing is left."""
+    if not queue().exists():
+        return True
+    try:
+        reports = json.loads(read(queue(), 65536))
+    except ValueError:
+        reports = []
+    while reports:
+        if not post(reports[0]):
+            return False
+        reports = reports[1:]
+        enqueue(reports)
+    queue().unlink()
+    return True
+
+
+# ---- Asking the owner ----
+
+def owner_sessions():
+    """UIDs of people signed in, with whether the session is graphical."""
+    found = []
+    for line in output('loginctl', 'list-sessions', '--no-legend').splitlines():
+        session = line.split()[0]
+        info = dict(entry.split('=', 1) for entry in output(
+            'loginctl', 'show-session', session, '--property=Class', '--property=Type',
+            '--property=User').splitlines() if '=' in entry)
+        uid = int(info.get('User') or 0)
+        if info.get('Class') == 'user' and 1000 <= uid < 60000:
+            found.append((uid, info.get('Type') in ('wayland', 'x11')))
+    return found
+
+
+def withdraw():
+    # rmtree refuses to follow a symlink put in place of the directory.
+    shutil.rmtree(HANDOFF, ignore_errors=True)
+
+
+def offer(fields, uid):
+    """Put the report where only this person's session can read and answer it."""
+    if HANDOFF.exists():
+        return
+    HANDOFF.mkdir(mode=0o700)
+    (HANDOFF / 'report').write_text(preview(fields))
+    (HANDOFF / 'report').chmod(0o444)
+    os.chown(HANDOFF, uid, -1)
+
+
+def answered():
+    """The answer from the owner's session. The directory is theirs, so
+    nothing but a plain yes or no in a regular file is accepted."""
+    try:
+        handle = os.open(HANDOFF / 'answer', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(handle, 'rb') as file:
+        return {b'yes': 'yes', b'no': 'no'}.get(file.read(8).strip())
+
+
+QUESTION = 'Share anonymous statistics about this installation?'
+EXPLAIN = (
+    'Aurora Silicon would like to know whether Linux started properly on this Mac. If you share, '
+    'the report below is sent once. It has no names, serial numbers, messages or logs, and your IP '
+    'address isn’t stored.')
+
+
+def ask():
+    report = read(HANDOFF / 'report')
+    if not report or (HANDOFF / 'answer').exists():
+        return
+    text = f'{EXPLAIN}\n\n{report}\n\n{DETAILS}'
+    # Closing the dialog is a no, and Don't Share is the default button.
+    if shutil.which('zenity'):
+        command = ['zenity', '--question', '--no-markup', '--default-cancel', '--width=560', f'--title={QUESTION}',
+                   f'--text={text}', '--ok-label=Share', '--cancel-label=Don’t Share']
+    elif shutil.which('kdialog'):
+        command = ['kdialog', '--title', QUESTION, '--yes-label', 'Share', '--no-label', 'Don’t Share',
+                   '--yesno', text]
+    else:
+        return
+    code = subprocess.run(command).returncode
+    if code not in (0, 1):
+        return  # The dialog couldn't open; that isn't an answer.
+    (HANDOFF / 'answer').write_text('yes' if code == 0 else 'no')
+
+
+def prompt():
+    """Ask on the text wizard's console. No answer in two minutes is a no."""
+    fields = load()
+    if not fields or fields.get('consent') != 'unknown':
+        return
+    print(f'\n{QUESTION}\n{EXPLAIN}\n\n{preview(fields)}\n\n{DETAILS}\n')
+    print('Share this report? [y/N] ', end='', flush=True)
+    ready = select.select([sys.stdin], [], [], 120)[0]
+    answer = sys.stdin.readline().strip().lower() if ready else ''
+    fields['consent'] = 'yes' if answer in ('y', 'yes') else 'no'
+    save(fields)
+    print()
+
+
+# ---- The service ----
+
+def outcome(uptime):
+    """How the first start ended: a result, or None while it is undecided."""
+    if (STATE / 'pending').exists():
+        return None  # The person is still in setup.
+    sessions = owner_sessions()
+    if graphical_target():
+        if any(graphical for _, graphical in sessions):
+            return 'desktop'
+        manager = properties('display-manager.service', 'ActiveState').get('ActiveState')
+        return 'failed' if manager == 'failed' or (manager != 'active' and uptime > 600) else None
+    return 'console' if sessions else None
+
+
+def step(fields, uptime):
+    """One look at the system; True when there is nothing left to do."""
+    in_setup = (STATE / 'pending').exists()
+    if fields['consent'] == 'no':
+        if in_setup:
+            return False  # Setup may be resumed; it must not ask again.
+        disarm()
+        return True
+    result = outcome(uptime)
+    if fields['consent'] != 'yes':
+        # The recovery key is shown first; two dialogs at once hide each other.
+        graphical = [uid for uid, is_graphical in owner_sessions() if is_graphical]
+        if not in_setup and graphical and not (STATE / 'recovery-key').exists():
+            offer(fields, graphical[0])
+        choice = answered()
+        if not choice:
+            return False
+        fields['consent'] = choice
+        save(fields)
+        withdraw()
+        return step(fields, uptime)
+    if not deliver():
+        return False
+    if fields.get('last') == 'queued':
+        disarm()
+        return True
+    if result == 'failed' and 'desktop' not in failures():
+        with open(STATE / 'setup-failures', 'a') as file:
+            file.write('desktop\n')
+    # A failed step is reported at once: setup may never finish.
+    reported = fields.get('errors', '').split(',')
+    new = [name for name in failures() if name not in reported]
+    reports = [error_report(fields, name) for name in new]
+    if result:
+        reports.append(first_boot(fields, result))
+        fields['last'] = 'queued'
+    if not reports:
+        return False
+    fields['errors'] = ','.join(name for name in [*reported, *new] if name)
+    # Marked first: a power cut here loses a report rather than counting it twice.
+    save(fields)
+    enqueue(reports)
+    delivered = deliver()
+    if delivered and result:
+        disarm()
+        return True
+    return False
+
+
+def run():
+    fields = load()
+    if not fields or fields.get('consent') not in ('yes', 'no', 'unknown'):
+        return disarm()
+    starts = int(fields.get('starts') or 0) if (fields.get('starts') or '0').isdigit() else 0
+    if starts >= MAX_STARTS:
+        return disarm()
+    fields['starts'] = starts + 1
+    save(fields)
+    withdraw()
+    wait = 10
+    while True:
+        fields = load()  # The wizard or a terminal may have answered.
+        if not fields or step(fields, time.monotonic()):
+            return None
+        time.sleep(wait)
+        if queue().exists():
+            wait = min(wait * 2, 600)  # Offline: slow down.
+
+
+def answer(consent):
+    fields = load()
+    if not fields:
+        sys.exit('No report is waiting.')
+    save({**fields, 'consent': consent})
+
+
+def main(arguments):
+    command = arguments[0] if len(arguments) == 1 else ''
+    if command == 'run':
+        run()
+    elif command == 'ask':
+        ask()
+    elif command == 'prompt':
+        prompt()
+    elif command == 'show':
+        print(preview(load() or {}))
+    elif command in ('accept', 'decline'):
+        answer('yes' if command == 'accept' else 'no')
+    else:
+        sys.exit('usage: aurora-install-report run | ask | prompt | show | accept | decline')
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])
