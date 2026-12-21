@@ -211,6 +211,9 @@ class SpinnerPixelTests(unittest.TestCase):
         no_screen = evaluate_boot_report(dict(self.REPORT), spinner=still, screen_attached=False, **kw)
         self.assertTrue(no_screen.passed)
         self.assertIn("no screen", no_screen.not_tested[0])
+        kw["require_plymouth_animation"] = False  # Omarchy: no splash, but still no picture to vouch for
+        self.assertEqual(len(evaluate_boot_report(dict(self.REPORT), screen_attached=False, **kw).not_tested), 1)
+        self.assertEqual(evaluate_boot_report(dict(self.REPORT), **kw).not_tested, [])
         for count in (2, 3):
             got = self._boot(self._judge([(i * 150, "card1", str(i)) for i in range(count)]))
             self.assertTrue(got.passed)

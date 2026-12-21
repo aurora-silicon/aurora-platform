@@ -237,12 +237,13 @@ def evaluate_boot_report(
         # The login manager starts on a dark Mac too (linux#7209).
         failures.append(f"boot {boot_num}: no display connected; this Mac's own system drives one")
 
+    if require_graphical and not screen_attached:
+        not_tested.append(f"boot {boot_num}: picture on screen (no screen is on this Mac)")
+
     if spinner is not None:
         # Lab Macs: pixels read back from the screen, on every boot.
-        if not require_plymouth_animation or spinner.get("animated"):
+        if not require_plymouth_animation or not screen_attached or spinner.get("animated"):
             pass
-        elif not screen_attached:
-            not_tested.append(f"boot {boot_num}: boot splash (no screen is on this Mac)")
         elif spinner.get("too_few"):
             not_tested.append(f"boot {boot_num}: boot splash (only {spinner['captures']} captures, all different)")
         else:
