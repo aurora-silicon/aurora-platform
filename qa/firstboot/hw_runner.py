@@ -10,8 +10,8 @@ import shutil
 import subprocess
 import time
 
-from .assertions import count_plymouth_redraws, evaluate_boot_report
-from .overlay import build_qa_overlay_cpio, concat_initrd
+from .assertions import count_plymouth_redraws, evaluate_boot_report, evaluate_spinner
+from .overlay import build_qa_overlay_cpio, build_spinner_sampler, concat_initrd
 from .payload import (
     BootArtifacts,
     PayloadInfo,
@@ -250,6 +250,7 @@ stage2=$(tr -d '\0' < /proc/device-tree/chosen/asahi,m1n1-stage2-version 2>/dev/
 mem_mb=$(awk '/MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo)
 printf 'boot_id=%s\nuname=%s\nsaved_entry=%s\nselinux=%s\nstage2=%s\nmem_mb=%s\nboot_avail_mb=%s\nefi_avail_mb=%s\n' \
   "$boot_id" "$uname_r" "$saved" "$selinux" "$stage2" "$mem_mb" "$boot_avail" "$efi_avail"
+printf 'displays=%s\n' "$(cat /sys/class/drm/*/status 2>/dev/null | grep -cx connected || true)"
 printf 'stage2_version=%s\nstage2_slot=%s\nstage2_sha=%s\ncompatible=%s\n' "$s2ver" "$slot" "$slot_sha" "$compatible"
 """.replace("__SLOTS__", " ".join(STAGE2_SLOTS))
     proc = _ssh(host, script, timeout=60, check=False)
@@ -511,6 +512,20 @@ printf 'marker=%s\\nslot_unchanged=%s\\n' "$marker" "$([ "$slot_sha" = {shlex.qu
     return out
 
 
+def _shows_spinner(profile: str) -> bool:
+    """Minimal images and Omarchy's text setup boot without the Plymouth splash by design."""
+    return not profile.endswith("-minimal") and not profile.startswith("omarchy-")
+
+
+def _display_connected(pre: dict, out_dir: Path) -> bool | None:
+    """Did the test boot drive a display? None when the Mac had none itself, or the guest recorded nothing."""
+    try:
+        status = (out_dir / "drm-connectors.txt").read_text(errors="replace").split()
+    except OSError:
+        return None
+    return "connected" in status if status and int(pre.get("displays") or 0) else None
+
+
 def _abnormal(state: dict, report: dict | None, wall: float, budget: int, boot_num: int | None = None) -> str | None:
     """Why a QA boot did not come back through a clean reboot (BOOT-SAFETY step 4), or None."""
     if report is None or (boot_num is not None and str(report.get("boot_num", boot_num)) != str(boot_num)):
@@ -654,13 +669,14 @@ def run_hw_qa(
     backing = _select_backing(host, run_id)
 
     loop_mod, losetup_bin = extract_hw_helpers(info.root_img, work_dir / "hw-modules")
+    spinner_bin = build_spinner_sampler(work_dir / "hw-modules" / "aurora-qa-spinner")
     overlay_cpio = build_qa_overlay_cpio(
         work_dir / "qa-overlay-hw.cpio",
         hw_mode=True,
         inject_initrd_root=inject_initrd_root,
         extra_files=initrd_files,
         extra_modules=[loop_mod] if loop_mod else None,
-        extra_bins=[losetup_bin] if losetup_bin else None,
+        extra_bins=[b for b in (losetup_bin, spinner_bin) if b],
     )
     boot1_artifacts = extract_boot_artifacts(
         info.boot_img,
@@ -736,6 +752,7 @@ def run_hw_qa(
         b1_out_dir = work_dir / "boot1-out"
         b2_stage_dir = work_dir / "boot2-from-mac"
         b1_report, host_seen_root = _remote_extract_qa_out_and_boot2(host, backing, b1_out_dir, b2_stage_dir)
+        b1_spinner = evaluate_spinner(b1_out_dir / "spinner.txt")
         b1_redraws = count_plymouth_redraws(b1_out_dir / "ftrace.txt")
         b1_assert = evaluate_boot_report(
             b1_report,
@@ -748,7 +765,9 @@ def run_hw_qa(
             require_grow=True,
             require_16k=True,
             require_graphical=not info.profile.endswith("-minimal"),
-            require_plymouth_animation=False,
+            require_plymouth_animation=_shows_spinner(info.profile),
+            spinner=b1_spinner,
+            display_connected=_display_connected(pre, b1_out_dir),
         )
         summary["phases"]["boot1"] = {
             "wall_seconds": b1_wall,
@@ -756,6 +775,7 @@ def run_hw_qa(
             "prod_return": prod_after_b1,
             "report": b1_report,
             "plymouth_redraws": b1_redraws,
+            "spinner": b1_spinner,
             "passed": b1_assert.passed,
             "failures": b1_assert.failures,
             "warnings": b1_assert.warnings,
@@ -811,6 +831,7 @@ def run_hw_qa(
             b2_abnormal = _abnormal(prod_after_b2, b2_report, b2_wall, budget, 2)
             if b2_abnormal:
                 record_abnormal_return(host)
+            b2_spinner = evaluate_spinner(b2_out_dir / "spinner.txt")
             b2_redraws = count_plymouth_redraws(b2_out_dir / "ftrace.txt")
             b2_assert = evaluate_boot_report(
                 b2_report,
@@ -823,7 +844,9 @@ def run_hw_qa(
                 require_grow=False,
                 require_16k=True,
                 require_graphical=not info.profile.endswith("-minimal"),
-                require_plymouth_animation=False,
+                require_plymouth_animation=_shows_spinner(info.profile),
+                spinner=b2_spinner,
+                display_connected=_display_connected(pre, b2_out_dir),
             )
             summary["phases"]["boot2"] = {
                 "wall_seconds": b2_wall,
@@ -831,6 +854,7 @@ def run_hw_qa(
                 "prod_return": prod_after_b2,
                 "report": b2_report,
                 "plymouth_redraws": b2_redraws,
+                "spinner": b2_spinner,
                 "abnormal": b2_abnormal,
                 "passed": b2_assert.passed and not b2_abnormal,
                 "failures": list(b2_assert.failures) + ([f"abnormal return: {b2_abnormal}"] if b2_abnormal else []),

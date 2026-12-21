@@ -5,7 +5,9 @@ from __future__ import annotations
 
 from pathlib import Path
 import os
+import platform
 import stat
+import subprocess
 
 
 def _pad4(n: int) -> bytes:
@@ -522,6 +524,7 @@ blkid > "$OUT_DIR/blkid.txt" 2>/dev/null || true
 systemd-analyze time > "$OUT_DIR/systemd-analyze.txt" 2>/dev/null || true
 systemd-analyze blame --no-pager | head -n 40 >> "$OUT_DIR/systemd-analyze.txt" 2>/dev/null || true
 [ -r /run/aurora-qa/initrd-root.journal ] && cp /run/aurora-qa/initrd-root.journal "$OUT_DIR/initrd-root.journal" || true
+[ -r /run/aurora-qa/spinner.txt ] && cp /run/aurora-qa/spinner.txt "$OUT_DIR/spinner.txt" || true
 for s in /sys/class/drm/*/status; do
   [ -r "$s" ] && echo "$s $(cat "$s")"
 done > "$OUT_DIR/drm-connectors.txt" 2>/dev/null || true
@@ -749,6 +752,30 @@ ExecStart=/usr/lib/aurora-qa/initrd-watchdog.sh
 """
 
 
+SPINNER_UNIT = """[Unit]
+Description=Sample the boot splash pixels for Aurora First-Boot QA
+DefaultDependencies=no
+IgnoreOnIsolate=yes
+ConditionKernelCommandLine=aurora.qa=1
+
+[Service]
+Type=simple
+KillMode=none
+ExecStartPre=/bin/mkdir -p /run/aurora-qa
+# argv[0] starts with '@' so systemd leaves it running across switch-root.
+ExecStart=@/usr/lib/aurora-qa/bin/aurora-qa-spinner @aurora-qa-spinner /run/aurora-qa/spinner.txt
+"""
+
+
+def build_spinner_sampler(out_path: Path) -> Path:
+    """Compile the static arm64 splash sampler that a lab Mac's initramfs runs."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cc = "aarch64-linux-gnu-gcc" if platform.machine() != "aarch64" else "gcc"
+    source = Path(__file__).with_name("spinner-sample.c")
+    subprocess.run([cc, "-O2", "-Wall", "-static", "-o", str(out_path), str(source)], check=True)
+    return out_path
+
+
 def build_qa_overlay_cpio(
     out_path: Path,
     *,
@@ -795,6 +822,12 @@ def build_qa_overlay_cpio(
         for b in extra_bins:
             if b and b.is_file():
                 entries.append((f"usr/lib/aurora-qa/bin/{b.name}", b.read_bytes(), file_exec))
+    if any(b and b.name == "aurora-qa-spinner" for b in extra_bins or []):
+        entries.append(("usr/lib/systemd/system/aurora-qa-spinner.service", SPINNER_UNIT, file_ro))
+        entries.append(("usr/lib/systemd/system/initrd.target.wants/aurora-qa-spinner.service",
+                        "../aurora-qa-spinner.service", symlink))
+        entries.append(("usr/lib/systemd/system/sysinit.target.wants/aurora-qa-spinner.service",
+                        "../aurora-qa-spinner.service", symlink))
     if hw_mode:
         hw_dropin = (
             "[Unit]\n"

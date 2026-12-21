@@ -147,6 +147,76 @@ class HardwareReportTests(unittest.TestCase):
         self.assertIn("no qa-report", _abnormal(state, stale, 60, 240, 2))
 
 
+class SpinnerPixelTests(unittest.TestCase):
+    REPORT = HardwareReportTests.REPORT
+
+    def _judge(self, rows: list[tuple[int, str, str]], blank: int = 0) -> dict:
+        from qa.firstboot.assertions import evaluate_spinner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "spinner.txt"
+            path.write_text("# aurora-qa spinner samples, period 150 ms\n" + "".join(
+                f"{t} {card} 37 80 1920x1080 {h} {blank}\n" for t, card, h in rows) + "# done\n")
+            return evaluate_spinner(path)
+
+    def _boot(self, spinner: dict, boot_num: int = 1, required: bool = True):
+        return evaluate_boot_report(dict(self.REPORT), expect_root_uuid="r", expect_boot_uuid="b",
+                                    expect_esp_serial="E", boot_num=boot_num, budget_seconds=100,
+                                    require_plymouth_animation=required, spinner=spinner)
+
+    def test_moving_spinner_passes_and_one_still_frame_fails_both_boots(self) -> None:
+        moving = self._judge([(i * 150, "card1", f"{i % 15:016x}") for i in range(30)])
+        still = self._judge([(i * 150, "card1", "00aa") for i in range(30)])
+        for boot_num in (1, 2):
+            self.assertTrue(self._boot(moving, boot_num).passed)
+            res = self._boot(still, boot_num)
+            self.assertFalse(res.passed)
+            self.assertIn("does not animate", res.failures[0])
+        self.assertTrue(self._boot(still, required=False).passed)
+
+    def test_changing_text_over_a_still_spinner_fails(self) -> None:
+        self.assertFalse(self._judge([(i * 150, "card1", f"{i // 6}") for i in range(30)])["animated"])
+
+    def test_early_framebuffer_motion_does_not_hide_a_still_display(self) -> None:
+        rows = [(i * 150, "card0", str(i)) for i in range(10)] + [(1500 + i * 150, "card1", "aa") for i in range(20)]
+        got = self._judge(rows)
+        self.assertFalse(got["animated"])
+        self.assertTrue(got["screen"].startswith("card1/"))
+
+    def test_nothing_captured_or_blank_fails(self) -> None:
+        self.assertIn("no splash pixels", self._judge([])["reason"])
+        self.assertFalse(self._judge([(i * 150, "card1", str(i)) for i in range(30)], blank=1)["animated"])
+
+    def test_a_boot_without_a_picture_fails(self) -> None:
+        from qa.firstboot.hw_runner import _display_connected
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            self.assertIsNone(_display_connected({"displays": "1"}, out))
+            conn = out / "drm-connectors.txt"
+            conn.write_text("/sys/class/drm/card1-DP-1/status disconnected\n"
+                            "/sys/class/drm/card1-HDMI-A-1/status disconnected\n")
+            self.assertIsNone(_display_connected({"displays": "0"}, out))
+            self.assertIs(_display_connected({"displays": "1"}, out), False)
+            conn.write_text("/sys/class/drm/card1-HDMI-A-1/status connected\n")
+            self.assertIs(_display_connected({"displays": "1"}, out), True)
+        kw = dict(expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E", boot_num=1, budget_seconds=100)
+        self.assertIn("no display", evaluate_boot_report(dict(self.REPORT), display_connected=False, **kw).failures[0])
+        self.assertTrue(evaluate_boot_report(dict(self.REPORT), display_connected=True, **kw).passed)
+
+    def test_images_without_a_splash_are_exempt(self) -> None:
+        from qa.firstboot.hw_runner import _shows_spinner
+        from qa.firstboot.payload import KNOWN_PROFILES
+
+        without = {p for p in KNOWN_PROFILES if not _shows_spinner(p)}
+        self.assertEqual(without, {p for p in KNOWN_PROFILES if p.endswith("-minimal")} | {"omarchy-hyprland"})
+
+    def test_lab_runner_enforces_it(self) -> None:
+        source = (Path(__file__).resolve().parents[1] / "qa/firstboot/hw_runner.py").read_text()
+        self.assertNotIn("require_plymouth_animation=False", source)
+        self.assertEqual(source.count("spinner=b"), 2)
+
+
 class VmCmdlineTests(unittest.TestCase):
     def test_vm_device_timeout_is_raised(self) -> None:
         from types import SimpleNamespace

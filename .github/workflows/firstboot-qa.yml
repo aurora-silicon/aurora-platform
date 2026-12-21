@@ -185,8 +185,8 @@ jobs:
             --smp 4
             --memory-mb 4096
             # TCG on a hosted runner: slow device probing, and too slow to
-            # capture the splash spinner animating reliably. Lab-Mac runs do
-            # not check the animation either, so confirm it there by hand.
+            # capture the splash spinner animating reliably. Lab-Mac runs
+            # read the screen back and fail on a still spinner.
             --extra-cmdline systemd.default_device_timeout_sec=300
             --no-plymouth-animation
           )
