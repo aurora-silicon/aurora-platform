@@ -38,6 +38,51 @@ def is_ppm_nonblank(data: bytes) -> tuple[bool, str]:
     return True, hashlib.sha256(pixels).hexdigest()
 
 
+def evaluate_spinner(samples: Path) -> dict:
+    """Judge the pixel samples spinner-sample.c took while the splash was up.
+
+    The screen sampled last decides: motion on the early boot framebuffer must
+    not hide a still splash on the real display. A changing status text also
+    changes pixels, so most neighbouring samples must differ, not just a few.
+    """
+    screens: dict[str, list[tuple[int, str, bool]]] = {}
+    last = None
+    try:
+        lines = samples.read_text(errors="replace").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        f = line.split()
+        if len(f) != 7 or not f[0].isdigit():
+            continue
+        last = f"{f[1]}/crtc{f[2]}/{f[4]}"
+        screens.setdefault(last, []).append((int(f[0]), f[5], f[6] == "1"))
+    if last is None:
+        return {"animated": False, "reason": "no splash pixels captured", "screen": None}
+    shots = [(t, h) for t, h, blank in screens[last] if not blank]
+    pairs = [(a, b) for a, b in zip(shots, shots[1:]) if b[0] - a[0] <= 1000]
+    changed = sum(1 for a, b in pairs if a[1] != b[1])
+    run = best = still = 0
+    since = shots[0][0] if shots else 0
+    for a, b in pairs:
+        if a[1] != b[1]:
+            run += 1
+            since = b[0]
+        else:
+            run = 0
+            still = max(still, b[0] - since)
+        best = max(best, run)
+    animated = best >= 3 and changed * 2 >= len(pairs)
+    return {
+        "animated": animated,
+        "screen": last,
+        "captures": len(shots),
+        "changed": changed,
+        "longest_still_ms": still,
+        "reason": f"{last}: {changed} of {len(pairs)} neighbouring captures differ, longest still {still} ms",
+    }
+
+
 def count_plymouth_redraws(trace: Path) -> int | None:
     """Count plymouthd's framebuffer redraws in a boot-time function trace.
 
@@ -67,6 +112,8 @@ def evaluate_boot_report(
     require_graphical: bool = True,
     require_plymouth_animation: bool = False,
     plymouth_unique_frames: int = 0,
+    spinner: dict | None = None,
+    display_connected: bool | None = None,
     allow_failed_units: set[str] | None = None,
     require_network: bool = False,
     require_ids_applied: bool = True,
@@ -180,7 +227,15 @@ def evaluate_boot_report(
     if not report.get("plymouth_seen"):
         warnings.append(f"boot {boot_num}: plymouth not observed via ping/journal")
 
-    if require_plymouth_animation and boot_num == 1:
+    if display_connected is False:
+        # The login manager starts on a dark Mac too (linux#7209).
+        failures.append(f"boot {boot_num}: no display connected; this Mac's own system drives one")
+
+    if spinner is not None:
+        # Lab Macs: pixels read back from the screen, on every boot.
+        if require_plymouth_animation and not spinner.get("animated"):
+            failures.append(f"boot {boot_num}: boot splash spinner does not animate ({spinner.get('reason')})")
+    elif require_plymouth_animation and boot_num == 1:
         if plymouth_unique_frames < 2:
             failures.append(
                 f"boot 1: plymouth spinner animation not observed (unique non-blank frames={plymouth_unique_frames} < 2)"
