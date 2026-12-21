@@ -43,6 +43,12 @@ If the enclave refuses the enrolment, the rekey falls back to the passphrase pat
 
 **Header size.** The conversion formats LUKS2 with 256 KiB of metadata instead of cryptsetup's default 16 KiB, which held only three SEP password tokens and the offline recovery slot. The data still starts 16 MiB in, and the keyslot area shrinks by 480 KiB. The size is fixed at format time, so it is the same on every Mac, and a Mac that starts on the passphrase path can be sealed later without re-encrypting.
 
+## First-boot report
+
+`aurora-install-report` sends one anonymous report about the first start to [Aurora's statistics](https://aurorasilicon.org/stats/), only if the owner chose to share it. [PRIVACY.md](https://github.com/aurora-silicon/telemetry/blob/main/PRIVACY.md) lists every field: versions of the boot software, the Mac model, whether the desktop was reached and how long that took, a count of failed units, and names of failed setup steps from a fixed list. It never sends names, messages or logs, and a private build's version is sent as `custom`.
+
+`aurora-firstboot` arms it on a fresh installation, so an updated system never asks or reports. The installer's answer comes in `install.conf` (`stats=1` or `stats=0`). Without one the owner is asked once, with the report on screen and No as the default: at the end of the text wizard, or in the first desktop session after the recovery key (zenity or kdialog; without either, nothing is asked or sent). An unsent report is kept for five starts, then dropped. Each failed setup step also sends one `error` report. `/usr/lib/aurora/aurora-install-report show` prints the report, and `sudo /usr/lib/aurora/aurora-install-report decline` stops it.
+
 ## Keyboard layout and the disk password
 
 The disk password is typed at the initrd prompt with the console keymap, which dracut's i18n module and mkinitcpio's `sd-vconsole` hook copy from `/etc/vconsole.conf` when the initrd is built, and NixOS from `console.keyMap`. The greeter uses the desktop's XKB layout. When the two differ, the same keys type different characters, and the password enrolled from the greeter would not unlock the disk.
