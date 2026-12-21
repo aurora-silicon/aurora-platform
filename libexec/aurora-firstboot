@@ -324,7 +324,7 @@ choose_mode() {
 # asked. Nothing is sent unless the answer is yes (aurora-install-report).
 arm_install_report() {
   local answer channel conf=$esp_dir/omarchy/install.conf
-  [[ ! -e $state/install-report ]] || return 0
+  [[ ! -e $state/install-report && ! -e $state/install-report-done ]] || return 0
   answer=$(setting "$conf" stats 2>/dev/null || true)
   channel=$(setting "$conf" lane 2>/dev/null || true)
   case $answer in 1) answer=yes ;; 0) answer=no ;; *) answer=unknown ;; esac

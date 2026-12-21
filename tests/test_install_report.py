@@ -86,7 +86,7 @@ class ReportTests(unittest.TestCase):
             'stub_firmware': '27.2', 'system_firmware': '27.2', 'channel': 'rc', 'result': 'desktop',
             'encrypted': True, 'failed_units': 1, 'setup_failures': [], 'seconds': 30})
         self.assertNotRegex(json.dumps(report), 'SERIAL|secret|b8c198bd|e0389')
-        self.assertEqual(list(self.r.STATE.iterdir()), [])
+        self.assertEqual([path.name for path in self.r.STATE.iterdir()], ['install-report-done'])
 
     def test_no_sends_and_asks_nothing(self):
         self.arm('no')
@@ -166,6 +166,7 @@ class ReportTests(unittest.TestCase):
         self.arm('unknown', starts=5)
         self.r.run()
         self.assertIsNone(self.r.load())
+        self.assertTrue((self.r.STATE / 'install-report-done').exists())
 
     def test_versions_never_carry_a_private_build(self):
         for text, expected in (('1.0.0b23', '1.0.0b23'), ('1.0.0', '1.0.0'), ('', 'unknown'),
@@ -214,6 +215,38 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(answer.read_text() if answer.exists() else None, expected)
             answer.unlink(missing_ok=True)
 
+    def test_the_kde_dialog_shares_only_when_share_is_picked(self):
+        self.r.HANDOFF.mkdir()
+        (self.r.HANDOFF / 'report').write_text('{"a": 1} ' * 60)
+        answer = self.r.HANDOFF / 'answer'
+        # As kdialog 26.12 behaves: Enter prints "no", Esc and a lost display exit 1.
+        for code, printed, expected in ((0, 'no\n', 'no'), (0, 'yes\n', 'yes'), (0, '', 'no'),
+                                        (1, '', 'no'), (1, 'yes\n', 'no'), (-6, '', None)):
+            with mock.patch.object(self.r.shutil, 'which', lambda name: name == 'kdialog'), \
+                    mock.patch.object(self.r.subprocess, 'run') as run:
+                run.return_value.returncode, run.return_value.stdout = code, printed
+                self.r.ask()
+            command = run.call_args.args[0]
+            self.assertEqual(command[-6:], ['no', 'Don’t share', 'on', 'yes', 'Share', 'off'])
+            self.assertLessEqual(max(map(len, command[4].splitlines())), 90)
+            self.assertEqual(answer.read_text() if answer.exists() else None, expected, (code, printed))
+            answer.unlink(missing_ok=True)
+
+    def test_an_unanswered_question_slows_down(self):
+        self.arm('unknown')
+        now, waits = [0], []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            now[0] += seconds
+            if now[0] > 2000:
+                raise KeyboardInterrupt
+        with mock.patch.object(self.r, 'step', return_value=False), \
+                mock.patch.object(self.r.time, 'monotonic', lambda: now[0]), \
+                mock.patch.object(self.r.time, 'sleep', sleep), self.assertRaises(KeyboardInterrupt):
+            self.r.run()
+        self.assertEqual((waits[0], waits[-1]), (10, 60))
+
 
 class WiringTests(unittest.TestCase):
     def shell(self, body, state, conf=None):
@@ -242,6 +275,10 @@ class WiringTests(unittest.TestCase):
                 (Path(state) / 'install-report').write_text('consent=no\n')
                 self.shell('arm_install_report', state, conf)
                 self.assertEqual((Path(state) / 'install-report').read_text(), 'consent=no\n')
+                # Setup run again after the report is finished with doesn't arm it again.
+                (Path(state) / 'install-report').rename(Path(state) / 'install-report-done')
+                self.shell('arm_install_report', state, conf)
+                self.assertFalse((Path(state) / 'install-report').exists())
 
     def test_a_failure_is_noted_by_step_name_only(self):
         steps = load().STEPS

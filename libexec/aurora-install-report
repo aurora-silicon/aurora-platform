@@ -27,6 +27,7 @@ import select
 import shutil
 import subprocess
 import sys
+import textwrap
 import time
 import urllib.error
 import urllib.request
@@ -86,6 +87,8 @@ def save(fields):
 def disarm():
     for name in ('install-report', 'install-report.new', 'install-report-sending', 'setup-failures'):
         (STATE / name).unlink(missing_ok=True)
+    # Setup that is run again must not ask or report a second time.
+    (STATE / 'install-report-done').touch(mode=0o600)
     withdraw()
 
 
@@ -324,19 +327,25 @@ def ask():
     if not report or (HANDOFF / 'answer').exists():
         return
     text = f'{EXPLAIN}\n\n{report}\n\n{DETAILS}'
-    # Closing the dialog is a no, and Don't Share is the default button.
+    # Closing the dialog is a no, and so is pressing Enter in it.
     if shutil.which('zenity'):
         command = ['zenity', '--question', '--no-markup', '--default-cancel', '--width=640', f'--title={QUESTION}',
                    f'--text={text}', '--ok-label=Share', '--cancel-label=Don’t Share']
+        code = subprocess.run(command).returncode
+        choice = {0: 'yes', 1: 'no'}.get(code)
     elif shutil.which('kdialog'):
-        command = ['kdialog', '--title', QUESTION, '--yes-label', 'Share', '--no-label', 'Don’t Share',
-                   '--yesno', text]
+        # kdialog's yes/no question makes Yes the default button. This one
+        # starts on Don't share and prints the choice, so an exit status is
+        # never taken for consent. It doesn't wrap its text.
+        text = '\n'.join(textwrap.fill(line, 90) for line in text.splitlines())
+        command = ['kdialog', '--title', QUESTION, '--radiolist', text,
+                   'no', 'Don’t share', 'on', 'yes', 'Share', 'off']
+        done = subprocess.run(command, stdout=subprocess.PIPE, text=True)
+        choice = {0: 'yes' if done.stdout.strip() == 'yes' else 'no', 1: 'no'}.get(done.returncode)
     else:
         return
-    code = subprocess.run(command).returncode
-    if code not in (0, 1):
-        return  # The dialog couldn't open; that isn't an answer.
-    (HANDOFF / 'answer').write_text('yes' if code == 0 else 'no')
+    if choice:  # Otherwise the dialog couldn't open; that isn't an answer.
+        (HANDOFF / 'answer').write_text(choice)
 
 
 def prompt():
@@ -435,6 +444,8 @@ def run():
         time.sleep(wait)
         if queue().exists():
             wait = min(wait * 2, 600)  # Offline: slow down.
+        elif time.monotonic() > 900:
+            wait = 60  # Still in setup, or the question is unanswered.
 
 
 def answer(consent):
