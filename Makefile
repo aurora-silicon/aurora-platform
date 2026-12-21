@@ -5,7 +5,7 @@ SYSCONFDIR ?= /etc
 LOCALSTATEDIR ?= /var
 SELINUX_DEVEL ?= /usr/share/selinux/devel/Makefile
 
-install: install-common install-dracut install-mkinitcpio install-power install-charge-full-now install-gamemode install-secboot install-secboot-mkinitcpio install-usb-gadget install-cec
+install: install-common install-dracut install-mkinitcpio install-power install-qos install-charge-full-now install-gamemode install-secboot install-secboot-mkinitcpio install-usb-gadget install-cec
 
 install-common:
 	install -Dm755 libexec/aurora-initrd-root $(DESTDIR)$(LIBDIR)/aurora/aurora-initrd-root
@@ -55,6 +55,36 @@ install-power:
 	install -Dm644 power/power-modes.conf $(DESTDIR)$(SYSCONFDIR)/aurora/power-modes.conf
 	install -Dm644 power/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-power-budget/README.md
 	install -Dm644 power/DESIGN.md $(DESTDIR)$(PREFIX)/share/doc/aurora-power-budget/DESIGN.md
+
+install-qos:
+	install -Dm755 power/aurora-qos $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-qos
+	install -dm755 $(DESTDIR)$(PREFIX)/libexec/aurora/aurora_qos
+	install -m644 power/aurora_qos/__init__.py \
+		power/aurora_qos/compositor_rt.py \
+		power/aurora_qos/config.py \
+		power/aurora_qos/conflict.py \
+		power/aurora_qos/daemon.py \
+		power/aurora_qos/enforcer.py \
+		power/aurora_qos/pipewire.py \
+		power/aurora_qos/power.py \
+		power/aurora_qos/state.py \
+		power/aurora_qos/syscalls.py \
+		power/aurora_qos/topology.py \
+		$(DESTDIR)$(PREFIX)/libexec/aurora/aurora_qos/
+	install -dm755 $(DESTDIR)$(PREFIX)/libexec/aurora/aurora_qos/adapters
+	install -m644 power/aurora_qos/adapters/__init__.py \
+		power/aurora_qos/adapters/base.py \
+		power/aurora_qos/adapters/fallback.py \
+		power/aurora_qos/adapters/gnome.py \
+		power/aurora_qos/adapters/hyprland.py \
+		power/aurora_qos/adapters/kwin.py \
+		power/aurora_qos/adapters/niri.py \
+		power/aurora_qos/adapters/sway.py \
+		$(DESTDIR)$(PREFIX)/libexec/aurora/aurora_qos/adapters/
+	install -Dm644 power/aurora-qos.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-qos.service
+	install -Dm644 power/qos.conf $(DESTDIR)$(SYSCONFDIR)/aurora/qos.conf
+	install -Dm644 power/kwin/aurora-qos-observer.js $(DESTDIR)$(PREFIX)/share/aurora/qos/kwin-observer.js
+	install -Dm644 power/QOS.md $(DESTDIR)$(PREFIX)/share/doc/aurora-qos/QOS.md
 
 # USB device mode: network, serial port and optional disk for a USB host
 # (usb-gadget/README.md). Started by udev; nothing to enable.
