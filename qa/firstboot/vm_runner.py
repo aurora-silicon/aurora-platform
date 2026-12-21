@@ -375,6 +375,7 @@ def run_vm_qa(
     root_files: list[tuple[str, Path]] | None = None,
     keep_disks: bool = False,
     extra_cmdline: str = "",
+    plymouth_animation: bool = True,
 ) -> dict:
     """Run the full VM first-boot QA suite for one distro payload."""
     work_dir = work_dir.resolve()
@@ -406,6 +407,7 @@ def run_vm_qa(
         "root_files": {dest: str(src) for dest, src in root_files or []},
         "encrypt": encrypt,
         "extra_cmdline": extra_cmdline,
+        "plymouth_animation_required": plymouth_animation,
         "phases": {},
         "passed": False,
     }
@@ -448,10 +450,15 @@ def run_vm_qa(
             require_grow=True,
             require_16k=True,
             require_graphical=not info.profile.endswith("-minimal"),
-            require_plymouth_animation=not info.profile.endswith("-minimal"),
+            require_plymouth_animation=plymouth_animation and not info.profile.endswith("-minimal"),
             plymouth_unique_frames=b1["unique_nonblank_frames"],
             require_network=True,
         )
+        if not plymouth_animation and not info.profile.endswith("-minimal") and b1["unique_nonblank_frames"] < 2:
+            b1_assert.warnings.append(
+                f"boot 1: plymouth spinner animation not captured (unique non-blank frames="
+                f"{b1['unique_nonblank_frames']}); not required for this run"
+            )
         summary["phases"]["boot1"] = {
             **b1,
             "passed": b1_assert.passed,

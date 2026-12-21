@@ -140,6 +140,11 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="Harness-only kernel arguments for every VM boot, e.g. systemd.default_device_timeout_sec=300",
     )
+    p_vm.add_argument(
+        "--no-plymouth-animation",
+        action="store_true",
+        help="Report a missing boot-1 spinner animation as a warning (frame capture under loaded TCG), not a failure",
+    )
     p_vm.add_argument("--keep-disks", action="store_true", help="Keep raw test disks after run")
 
     p_hw = sub.add_parser("hw", help="Run the real-Mac BLS one-shot first-boot QA suite")
@@ -221,6 +226,7 @@ def main(argv: list[str] | None = None) -> int:
             root_files=root_files,
             keep_disks=args.keep_disks,
             extra_cmdline=args.extra_cmdline,
+            plymouth_animation=not args.no_plymouth_animation,
         )
         sys.stdout.write(format_matrix_markdown([res]))
         return 0 if res["passed"] else 1

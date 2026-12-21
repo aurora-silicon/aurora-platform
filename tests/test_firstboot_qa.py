@@ -293,6 +293,21 @@ class ReceiptTests(unittest.TestCase):
         self.assertTrue(evaluate_boot_report(dict(report), require_ids_applied=False, **kw).passed)
 
 
+    def test_shell_fallback_report_is_checked(self) -> None:
+        from qa.firstboot.assertions import evaluate_boot_report
+
+        rep = {"boot_seconds": 80, "page_size": 16384, "root_uuid": "r", "boot_uuid": "b", "esp_serial": "E",
+               "root_size_bytes": 26297237504, "orig_root_bytes": 24149753856, "graphical_target_active": True,
+               "display_manager_active": True, "failed_units_raw": "", "plymouth_seen": True, "network_up": True}
+        kw = dict(expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E", boot_num=1, budget_seconds=900,
+                  require_ids_applied=False, require_network=True)
+        self.assertTrue(evaluate_boot_report(dict(rep), **kw).passed)
+        bad = evaluate_boot_report({**rep, "failed_units_raw": "x.service,y.mount"}, **kw)
+        self.assertIn("failed systemd units: x.service, y.mount", bad.failures[0])
+        small = evaluate_boot_report({**rep, "root_size_bytes": rep["orig_root_bytes"]}, **kw)
+        self.assertTrue(any("did not grow" in f for f in small.failures))
+
+
 class BootConfigParserTests(unittest.TestCase):
     def test_parse_bls_entry(self) -> None:
         sample = """
