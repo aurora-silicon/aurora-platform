@@ -112,7 +112,7 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   if the default temporary filesystem is too small. The defaults for the image are `/usr/lib/modules/KVER/vmlinuz` and `/boot/vmlinuz-KVER`, and for the
   initramfs `/boot/initramfs-KVER.img`.
 - `uki remove KVER`: remove that kernel's UKI.
-- `uki verify [PATH...]`: `sbverify --cert db.crt` on each UKI (default: all of this machine's). Exit 1 if any fails.
+- `uki verify [PATH...]`: `sbverify --cert db.crt` on each UKI (default: all of this machine's). Exit 1 if any fails or a signed EFI executable lacks a kernel section.
 - `enable [--uki P]`: refused under `KEY_OWNER=aurora` and when neither the running nor the newest kernel has a verified UKI
   (with `--uki`: when `P` is not a UKI that verifies). When `EFI/BOOT/BOOTAA64.EFI` is a boot loader rather than a UKI, it
   is copied to `EFI/BOOT/BOOTAA64.EFI.aurora-shim`, replacing an older copy, so a loader a package update just wrote is the
@@ -141,7 +141,8 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   a signature security version below the floor, too little space. `--enforce` is also refused unless this
   boot's record shows the Stage 1 next-stage entry `audit` (or `enforce`) and `verified` with this key, the
   ESP Stage 2 (and a staged `.next`) verifies with this key at or above the floor, no `aura-try` trial is
-  armed, Stage 2 signing is on, and the updater signs (`/usr/share/aurora/stage2-sign-hook` or
+  armed, and each Stage 2 has a U-Boot seed whose keys verify the installed UKI. Stage 2 signing must be on,
+  and the updater must sign (`/usr/share/aurora/stage2-sign-hook` or
   `/etc/aurora/stage2-sign-hook`) or `--sign-stage2-by-hand` is given.
 - `stage2 sign [--path P]`: sign the Stage 2 Stage 1 loads (and a staged `.next`) with `stage2.key`, through
   aura's `secboot_sign.py sign-image`; an existing trailer is replaced. Refused when Stage 2 signing is off.
