@@ -78,6 +78,10 @@ class InitrdHookTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, '')
 
+    def test_initrd_root_runs_before_dracut_initqueue(self):
+        unit = (ROOT / 'systemd/aurora-initrd-root.service').read_text()
+        self.assertIn('Before=dracut-initqueue.service', unit)
+
 
 if __name__ == '__main__':
     unittest.main()
