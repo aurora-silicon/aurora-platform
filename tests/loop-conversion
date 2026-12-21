@@ -18,10 +18,8 @@ cleanup() {
   }
 }
 trap cleanup EXIT
-# The interrupt case kills cryptsetup one second after the LUKS header lands.
-# A CI runner reencrypts about 300 MiB per second, so the encrypted extent
-# must take several seconds or the kill can land after the last hotzone and
-# skip the recovery path this test exists to cover.
+# Keep enough encrypted extent for multiple reencryption hotzones even on
+# fast CI runners so the interrupt wrapper reliably catches "in-reencryption".
 truncate -s 2560M "$scratch/disk.raw"
 printf 'label: gpt\nsize=64M,type=U\nsize=128M,type=L\ntype=L\n' | sfdisk "$scratch/disk.raw"
 loop=$(losetup --find --show --partscan "$scratch/disk.raw")
@@ -125,15 +123,25 @@ if [[ $1 == reencrypt && $2 == --encrypt ]]; then
   device=${@: -1}
   "$REAL_CRYPTSETUP" "$@" &
   child=$!
-  for _ in {1..200}; do
-    if "$REAL_CRYPTSETUP" isLuks "$device"; then
-      sleep 1
-      kill -KILL "$child"
-      wait "$child" 2>/dev/null
-      exit 137
+  for _ in {1..400}; do
+    kill -0 "$child" 2>/dev/null || break
+    if "$REAL_CRYPTSETUP" isLuks "$device" 2>/dev/null; then
+      for _ in {1..400}; do
+        kill -0 "$child" 2>/dev/null || break
+        kill -STOP "$child" 2>/dev/null || break
+        if "$REAL_CRYPTSETUP" luksDump --dump-json-metadata --disable-locks "$device" 2>/dev/null | grep -Fq '"in-reencryption"'; then
+          kill -KILL "$child" 2>/dev/null
+          wait "$child" 2>/dev/null
+          exit 137
+        fi
+        kill -CONT "$child" 2>/dev/null || break
+        sleep 0.01
+      done
+      break
     fi
-    sleep 0.1
+    sleep 0.05
   done
+  kill -CONT "$child" 2>/dev/null || true
   wait "$child"
   exit 1
 fi
@@ -155,17 +163,9 @@ fi
 timeout --kill-after=5s 120s bash -x "$repo/libexec/aurora-initrd-root"
 if [[ ${AURORA_TEST_INTERRUPT:-0} == 1 ]]; then
   mount "$boot" "$scratch/mnt"
-  # Quarantined (aurora-platform#136): the SIGKILL above sometimes lands where
-  # no hotzone write is in flight, so the resume completes without needing
-  # repair and writes no error file. Check the recovery path when it ran.
-  if [[ -e $scratch/mnt/omarchy/reencrypt-last-error.txt ]]; then
-    grep -Fq 'Device requires reencryption recovery. Run repair first.' \
-      "$scratch/mnt/omarchy/reencrypt-last-error.txt"
-    [[ $(stat -c %s "$scratch/mnt/omarchy/luks-header-before-recovery.bin") -ge 16777216 ]]
-  else
-    [[ ! -e $scratch/mnt/omarchy/luks-header-before-recovery.bin ]]
-    echo '::warning title=Recovery path not exercised::the interrupted reencrypt resumed without needing repair (aurora-platform#136)'
-  fi
+  grep -Fq 'Device requires reencryption recovery. Run repair first.' \
+    "$scratch/mnt/omarchy/reencrypt-last-error.txt"
+  [[ $(stat -c %s "$scratch/mnt/omarchy/luks-header-before-recovery.bin") -ge 16777216 ]]
   umount "$scratch/mnt"
 fi
 cryptsetup isLuks "$root"
