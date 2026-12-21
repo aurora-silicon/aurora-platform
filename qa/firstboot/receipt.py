@@ -38,9 +38,6 @@ LAB_HOSTS = {
 
 # Why a family has no hardware row, when that is known ahead of the run.
 FAMILY_GAP_REASON = {
-    "M4": "unattended test boots stay off on v2-watchdog Macs until the safe one-shot self-returns there",
-    "M5": "unattended test boots stay off on v2-watchdog Macs until the safe one-shot self-returns there",
-    "A18 Pro": "unattended test boots stay off on v2-watchdog Macs until the safe one-shot self-returns there",
     "M6": "no M6 Mac in either lab",
 }
 VM_NOTE = ("first boot verified in a 16K-page aarch64 VM: install ID change, login screen or setup "
@@ -122,7 +119,9 @@ def build_receipt(
             passed = [r for r in family_runs if r.get("passed")]
             if passed:
                 board = LAB_HOSTS[passed[0]["host"]][0]
-                families[family] = {"status": "pass", "lab": lab, "board": board, "evidence": evidence}
+                skipped = [n for ph in (passed[0].get("phases") or {}).values() for n in ph.get("not_tested") or []]
+                note = f"{evidence} (not tested: {'; '.join(skipped)})" if skipped else evidence
+                families[family] = {"status": "pass", "lab": lab, "board": board, "evidence": note}
                 if family == "A18 Pro":
                     # The Neo checks are not measured by this harness yet: never claim them.
                     families[family] = _gap(lab, board, evidence, gap_issue,

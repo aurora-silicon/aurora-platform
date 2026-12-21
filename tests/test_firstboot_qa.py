@@ -204,6 +204,25 @@ class SpinnerPixelTests(unittest.TestCase):
         self.assertIn("no display", evaluate_boot_report(dict(self.REPORT), display_connected=False, **kw).failures[0])
         self.assertTrue(evaluate_boot_report(dict(self.REPORT), display_connected=True, **kw).passed)
 
+    def test_too_little_to_judge_is_not_tested_and_not_a_failure(self) -> None:
+        kw = dict(expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E", boot_num=2, budget_seconds=100,
+                  require_plymouth_animation=True)
+        still = self._judge([(i * 150, "card1", "aa") for i in range(30)])
+        no_screen = evaluate_boot_report(dict(self.REPORT), spinner=still, screen_attached=False, **kw)
+        self.assertTrue(no_screen.passed)
+        self.assertIn("no screen", no_screen.not_tested[0])
+        kw["require_plymouth_animation"] = False  # Omarchy: no splash, but still no picture to vouch for
+        self.assertEqual(len(evaluate_boot_report(dict(self.REPORT), screen_attached=False, **kw).not_tested), 1)
+        self.assertEqual(evaluate_boot_report(dict(self.REPORT), **kw).not_tested, [])
+        for count in (2, 3):
+            got = self._boot(self._judge([(i * 150, "card1", str(i)) for i in range(count)]))
+            self.assertTrue(got.passed)
+            self.assertIn(f"only {count} captures", got.not_tested[0])
+        for rows in ([], [(0, "card1", "a")], [(i * 150, "card1", "aa") for i in range(3)]):
+            got = self._boot(self._judge(rows))
+            self.assertFalse(got.passed)
+            self.assertEqual(got.not_tested, [])
+
     def test_images_without_a_splash_are_exempt(self) -> None:
         from qa.firstboot.hw_runner import _shows_spinner
         from qa.firstboot.payload import KNOWN_PROFILES
@@ -215,6 +234,16 @@ class SpinnerPixelTests(unittest.TestCase):
         source = (Path(__file__).resolve().parents[1] / "qa/firstboot/hw_runner.py").read_text()
         self.assertNotIn("require_plymouth_animation=False", source)
         self.assertEqual(source.count("spinner=b"), 2)
+
+
+class DefaultBootEntryTests(unittest.TestCase):
+    def test_follows_grub_not_the_alphabet(self) -> None:
+        from qa.firstboot.payload import default_bls_entry
+
+        names = ["id-7.3.0-10.conf", "id-7.3.0-9.conf"]
+        self.assertEqual(default_bls_entry(names), "id-7.3.0-10.conf")
+        self.assertEqual(default_bls_entry(names, "# GRUB Environment Block\nsaved_entry=id-7.3.0-9\n"), names[1])
+        self.assertEqual(default_bls_entry(names, "saved_entry=gone\n"), names[0])
 
 
 class VmCmdlineTests(unittest.TestCase):
@@ -337,7 +366,7 @@ class ReceiptTests(unittest.TestCase):
             self.assertEqual(fam[family]["status"], "known-gap")
             self.assertEqual(fam[family]["issue"], issue)
             self.assertIn("16K-page aarch64 VM", fam[family]["release_note"])
-        self.assertIn("v2-watchdog", fam["M4"]["release_note"])
+        self.assertIn("no M4 Mac in first-boot QA", fam["M4"]["release_note"])
         self.assertIn("no M6 Mac", fam["M6"]["release_note"])
         only_vm = build_receipt([vm(True)], lab="ryan-lab", gap_issue=issue, evidence="e")
         self.assertTrue(all(r["status"] == "known-gap"

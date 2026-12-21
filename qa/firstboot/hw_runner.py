@@ -768,6 +768,7 @@ def run_hw_qa(
             require_plymouth_animation=_shows_spinner(info.profile),
             spinner=b1_spinner,
             display_connected=_display_connected(pre, b1_out_dir),
+            screen_attached=int(pre.get("displays") or 0) > 0,
         )
         summary["phases"]["boot1"] = {
             "wall_seconds": b1_wall,
@@ -779,6 +780,7 @@ def run_hw_qa(
             "passed": b1_assert.passed,
             "failures": b1_assert.failures,
             "warnings": b1_assert.warnings,
+            "not_tested": b1_assert.not_tested,
         }
 
         b1_abnormal = _abnormal(prod_after_b1, b1_report, b1_wall, budget, 1)
@@ -847,6 +849,7 @@ def run_hw_qa(
                 require_plymouth_animation=_shows_spinner(info.profile),
                 spinner=b2_spinner,
                 display_connected=_display_connected(pre, b2_out_dir),
+                screen_attached=int(pre.get("displays") or 0) > 0,
             )
             summary["phases"]["boot2"] = {
                 "wall_seconds": b2_wall,
@@ -859,6 +862,7 @@ def run_hw_qa(
                 "passed": b2_assert.passed and not b2_abnormal,
                 "failures": list(b2_assert.failures) + ([f"abnormal return: {b2_abnormal}"] if b2_abnormal else []),
                 "warnings": b2_assert.warnings,
+                "not_tested": b2_assert.not_tested,
             }
     finally:
         local_disk.unlink(missing_ok=True)

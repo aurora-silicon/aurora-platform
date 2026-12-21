@@ -13,6 +13,7 @@ class AssertionResult:
     passed: bool
     failures: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    not_tested: list[str] = field(default_factory=list)
 
 
 def is_ppm_nonblank(data: bytes) -> tuple[bool, str]:
@@ -73,8 +74,11 @@ def evaluate_spinner(samples: Path) -> dict:
             still = max(still, b[0] - since)
         best = max(best, run)
     animated = best >= 3 and changed * 2 >= len(pairs)
+    # A short splash that moved in every capture we got: too little to call it either way.
+    too_few = 2 <= len(shots) <= 3 and changed == len(shots) - 1
     return {
         "animated": animated,
+        "too_few": too_few,
         "screen": last,
         "captures": len(shots),
         "changed": changed,
@@ -114,6 +118,7 @@ def evaluate_boot_report(
     plymouth_unique_frames: int = 0,
     spinner: dict | None = None,
     display_connected: bool | None = None,
+    screen_attached: bool = True,
     allow_failed_units: set[str] | None = None,
     require_network: bool = False,
     require_ids_applied: bool = True,
@@ -121,6 +126,7 @@ def evaluate_boot_report(
     """Evaluate a single boot's qa-report.json against hard QA invariants."""
     failures: list[str] = []
     warnings: list[str] = []
+    not_tested: list[str] = []
     allowed = allow_failed_units or set()
 
     if report is None:
@@ -231,9 +237,16 @@ def evaluate_boot_report(
         # The login manager starts on a dark Mac too (linux#7209).
         failures.append(f"boot {boot_num}: no display connected; this Mac's own system drives one")
 
+    if require_graphical and not screen_attached:
+        not_tested.append(f"boot {boot_num}: picture on screen (no screen is on this Mac)")
+
     if spinner is not None:
         # Lab Macs: pixels read back from the screen, on every boot.
-        if require_plymouth_animation and not spinner.get("animated"):
+        if not require_plymouth_animation or not screen_attached or spinner.get("animated"):
+            pass
+        elif spinner.get("too_few"):
+            not_tested.append(f"boot {boot_num}: boot splash (only {spinner['captures']} captures, all different)")
+        else:
             failures.append(f"boot {boot_num}: boot splash spinner does not animate ({spinner.get('reason')})")
     elif require_plymouth_animation and boot_num == 1:
         if plymouth_unique_frames < 2:
@@ -241,4 +254,4 @@ def evaluate_boot_report(
                 f"boot 1: plymouth spinner animation not observed (unique non-blank frames={plymouth_unique_frames} < 2)"
             )
 
-    return AssertionResult(passed=(len(failures) == 0), failures=failures, warnings=warnings)
+    return AssertionResult(passed=(len(failures) == 0), failures=failures, warnings=warnings, not_tested=not_tested)
