@@ -44,7 +44,7 @@ jobs:
           python3 -m unittest discover -s tests
           bash -n libexec/* dracut/97aurora-root/module-setup.sh mkinitcpio/aurora-root tests/loop-conversion tests/loop-install-ids tests/loop-rekey tests/selinux-labels tests/selinux-policy images/finalize-image images/label-fedora-rootfs
           bash -n cec/aurora-cec secboot/92-aurora-secboot.install secboot/aurora-secboot.initcpio-post tests/secboot-roundtrip tests/selinux-secboot
-          python3 -m py_compile images/*.py qa/firstboot/*.py
+          python3 -m py_compile images/*.py qa/firstboot/*.py tests/vm-firstboot.py
           python3 -c 'import ast, sys; [ast.parse(open(p).read()) for p in sys.argv[1:]]' secboot/aurora-secboot secboot/aurora-dma-audit tools/aurora-firstboot-qa
   secboot:
     runs-on: ubuntu-24.04-arm
