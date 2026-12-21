@@ -699,8 +699,12 @@ def _copy_root_files(part: str, mnt: Path, root_files: list[tuple[str, Path]]) -
             if not rel or ".." in Path(rel).parts:
                 raise ValueError(f"invalid root file destination: {dest!r}")
             target = os_root / rel
-            if not target.parent.is_dir():
-                raise ValueError(f"root file destination directory missing in the image: {dest!r}")
+            missing = [d for d in reversed(target.parents) if d.is_relative_to(os_root) and not d.exists()]
+            for d in missing:  # e.g. a unit's drop-in folder; it takes its parent's label
+                label = _selinux_label(d.parent)
+                run_cmd(["install", "-d", "-m", "0755", "-o", "root", "-g", "root", str(d)], sudo=True)
+                if label:
+                    run_cmd(["setfattr", "-n", "security.selinux", "-v", label, str(d)], sudo=True)
             mode = "0755" if os.access(src, os.X_OK) else "0644"
             # Keep the SELinux label the image gives this path (the replaced file's, or
             # its directory's): systemd may not run an unlabeled file in enforcing mode.

@@ -34,13 +34,15 @@ from .payload import (
 # 4. pacing: one trial at a time, cool down after an abnormal return, at most
 #    two abnormal returns per Mac per hour (iBoot panic medic).
 TRIAL_IMAGE = "m1n1/edgetry.bin"
-STAGE2_SLOTS = ("aura/stage2.bin", "aurora/stage2.bin", "m1n1/boot.bin")
+STAGE2_SLOTS = ("aura/stage2.bin", "aurora/stage2.bin", "m1n1/boot.bin", "m1n1/boot-ctxr.bin")
 # v2-watchdog SoCs: Linux apple_wdt keeps the trial watchdog on WD2 with the
 # simple-reconfig route (T6050, T8132, T8140), or stops it and adopts only the
-# SMC deadline (T6041). The trial recipe is proven on T8112 only; re-prove on
-# each before allowing (the 12-20 K114s run powered off through dracut, see
-# step 3, so it proved nothing about the watchdog either way).
-V2_WATCHDOG_SOCS = frozenset({"t8132", "t6040", "t6041", "t8140", "t6050", "t6051", "t8142"})
+# SMC deadline (T6041). T8132 is proven: J713 came back from a restart, a
+# watchdog expiry, a panic and a hung startup (2026-12-22).
+V2_WATCHDOG_SOCS = frozenset({"t6040", "t6041", "t8140", "t6050", "t6051", "t8142"})
+# A startup that hangs with a live kernel is never reset here (aura#991): the
+# Mac stays off the network until someone reboots it over the USB-C cable.
+HUNG_STARTUP_SOCS = frozenset({"t6040", "t6041"})
 # No trial watchdog at all (aura 1.0.0b14.1 known issue): never eligible.
 NO_TRIAL_WATCHDOG_SOCS = frozenset({"t8142"})
 # On a real Mac the device tree names the Mac's own system ESP, so a QA guest's
@@ -110,7 +112,7 @@ def check_pacing(host: str, now: float | None = None) -> None:
         raise BootSafetyRefusal(f"{host}: {len(recent)} abnormal returns in the last hour (max {MAX_ABNORMAL_PER_HOUR})")
 
 
-def check_soc_eligible(compatible: str, *, allow_v2_watchdog: bool = False) -> str:
+def check_soc_eligible(compatible: str, *, allow_v2_watchdog: bool = False, cable_reboot_ready: bool = False) -> str:
     """Return the SoC name, or refuse a Mac the safe one-shot is not proven on (step 5)."""
     socs = [c.split(",", 1)[1] for c in compatible.split() if c.startswith("apple,t")]
     soc = socs[0] if socs else ""
@@ -120,8 +122,12 @@ def check_soc_eligible(compatible: str, *, allow_v2_watchdog: bool = False) -> s
         raise BootSafetyRefusal(f"{soc}: Stage 1 has no trial watchdog on this SoC")
     if soc in V2_WATCHDOG_SOCS and not allow_v2_watchdog:
         raise BootSafetyRefusal(
-            f"{soc}: v2-watchdog SoC; the safe one-shot is not re-proven on J713 yet "
-            "(pass --allow-v2-watchdog only after that proof)"
+            f"{soc}: v2-watchdog SoC; the safe one-shot is not proven on it yet (--allow-v2-watchdog)"
+        )
+    if soc in HUNG_STARTUP_SOCS and not cable_reboot_ready:
+        raise BootSafetyRefusal(
+            f"{soc}: does not come back from a hung startup (aura#991); pass --cable-reboot-ready only "
+            "with a neighbour Mac that can reboot this one over USB-C"
         )
     return soc
 
@@ -654,6 +660,7 @@ def run_hw_qa(
     inject_initrd_root: Path | None = None,
     initrd_files: list[tuple[str, Path]] | None = None,
     allow_v2_watchdog: bool = False,
+    cable_reboot_ready: bool = False,
     root_files: list[tuple[str, Path]] | None = None,
     allow_host_esp_writers: bool = False,
 ) -> dict:
@@ -665,7 +672,8 @@ def run_hw_qa(
     check_pacing(host)
     swept = _sweep_leftovers(host)
     pre = _preflight_mac(host)
-    soc = check_soc_eligible(pre.get("compatible", ""), allow_v2_watchdog=allow_v2_watchdog)
+    soc = check_soc_eligible(pre.get("compatible", ""), allow_v2_watchdog=allow_v2_watchdog,
+                             cable_reboot_ready=cable_reboot_ready)
     backing = _select_backing(host, run_id)
 
     loop_mod, losetup_bin = extract_hw_helpers(info.root_img, work_dir / "hw-modules")
