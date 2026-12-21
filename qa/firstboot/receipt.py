@@ -57,6 +57,14 @@ def _result_key(result: dict) -> tuple[str, str, str]:
     return key
 
 
+def _not_tested(result: dict) -> list[str]:
+    return [n for phase in (result.get("phases") or {}).values() for n in phase.get("not_tested") or []]
+
+
+def _picture_unseen(result: dict) -> bool:
+    return any("picture on screen" in n for n in _not_tested(result))
+
+
 def _failure_note(result: dict) -> str:
     for phase in ("boot1", "boot2"):
         failures = result.get("phases", {}).get(phase, {}).get("failures") or []
@@ -116,12 +124,18 @@ def build_receipt(
         families: dict[str, dict] = {}
         for family in REQUIRED_CHIP_FAMILIES:
             family_runs = by_family.get(family, [])
-            passed = [r for r in family_runs if r.get("passed")]
+            passed = sorted((r for r in family_runs if r.get("passed")),
+                            key=lambda r: (_picture_unseen(r), len(_not_tested(r))))
             if passed:
                 board = LAB_HOSTS[passed[0]["host"]][0]
-                skipped = [n for ph in (passed[0].get("phases") or {}).values() for n in ph.get("not_tested") or []]
+                skipped = _not_tested(passed[0])
                 note = f"{evidence} (not tested: {'; '.join(skipped)})" if skipped else evidence
                 families[family] = {"status": "pass", "lab": lab, "board": board, "evidence": note}
+                if _picture_unseen(passed[0]):
+                    # Nobody saw a desktop there: never claim a pass for it.
+                    families[family] = _gap(lab, board, note, gap_issue,
+                                            f"both boots worked on {board}, but the picture was not checked: "
+                                            "that Mac has no screen" + vm_note)
                 if family == "A18 Pro":
                     # The Neo checks are not measured by this harness yet: never claim them.
                     families[family] = _gap(lab, board, evidence, gap_issue,
