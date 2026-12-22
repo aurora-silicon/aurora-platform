@@ -376,6 +376,17 @@ class QaLoginTests(unittest.TestCase):
         with mock.patch.dict(os.environ, clear=True):
             self.assertFalse(_qa_login("fedora-gnome") or _require_speakers() or _silent("fedora-gnome"))
 
+    def test_refused_frame_is_counted_once(self) -> None:
+        """The display firmware and the driver both log a refused frame; only the driver's line counts."""
+        from qa.firstboot.overlay import COLLECTOR_SH
+
+        func = next(line for line in COLLECTOR_SH.splitlines() if line.startswith("refused_frames()"))
+        log = ("apple-dcp 1.dcp: RTKit: syslog message: FramebufferDCP.cpp:3078: AppleCLCD: verify_swap failed for swap id: 7\n"
+               "apple-dcp 1.dcp: swap failed! status 4\n") * 2
+        res = subprocess.run(["sh", "-c", f'journalctl() {{ printf "%s" "$LOG"; }}\n{func}\nrefused_frames'],
+                             env={**os.environ, "LOG": log}, capture_output=True, text=True)
+        self.assertEqual(res.stdout.strip(), "2")
+
     def test_refused_pointer_frames_fail_the_boot(self) -> None:
         from qa.firstboot.overlay import POINTER_PY
 

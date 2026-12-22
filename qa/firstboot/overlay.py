@@ -935,7 +935,7 @@ fi
 # Move the pointer on a real screen: a display engine that refuses the pointer
 # layer refuses the whole frame, and nothing but the kernel log shows it.
 POINTER_REFUSED=""
-refused_frames() { journalctl -k -b --no-pager 2>/dev/null | grep -c 'swap failed'; }
+refused_frames() { journalctl -k -b --no-pager 2>/dev/null | grep -c 'swap failed!'; }
 if [ "$WATCHDOG_MODE" = 0 ] && [ -z "$PCUT" ] && [ "$DM_ACTIVE" = 1 ] && get_arg aurora.qa.backing_uuid >/dev/null &&
   grep -qx connected /sys/class/drm/card*-*/status 2>/dev/null && command -v python3 >/dev/null; then
   modprobe uinput 2>/dev/null || true
