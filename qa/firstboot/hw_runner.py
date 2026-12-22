@@ -183,7 +183,7 @@ def _ssh(host: str, remote_cmd: str, *, timeout: int = 60, check: bool = True, s
     ]
     return subprocess.run(
         cmd,
-        input=remote_cmd,
+        input=('export PATH="/usr/sbin:/sbin:$PATH"\n' + remote_cmd) if sudo else remote_cmd,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -375,16 +375,21 @@ def _wait_return_to_production(host: str, prev_boot_id: str, expect_uname: str, 
     deadline = time.monotonic() + timeout_sec
     saw_down = False
     while time.monotonic() < deadline:
-        proc = _ssh(
-            host,
-            GRUB_HOST + "printf 'boot_id=%s\\nuname=%s\\nsaved=%s\\nnext=%s\\nselinux=%s\\nfailed=%s\\n' "
-            '"$(cat /proc/sys/kernel/random/boot_id)" "$(uname -r)" '
-            '"$(qa_saved)" "$(qa_env next_entry)" '
-            '"$(getenforce 2>/dev/null || echo none)" '
-            '"$(systemctl --failed --no-legend --plain 2>/dev/null | wc -l)"',
-            timeout=15,
-            check=False,
-        )
+        try:
+            proc = _ssh(
+                host,
+                GRUB_HOST + "printf 'boot_id=%s\\nuname=%s\\nsaved=%s\\nnext=%s\\nselinux=%s\\nfailed=%s\\n' "
+                '"$(cat /proc/sys/kernel/random/boot_id)" "$(uname -r)" '
+                '"$(qa_saved)" "$(qa_env next_entry)" '
+                '"$(getenforce 2>/dev/null || echo none)" '
+                '"$(systemctl --failed --no-legend --plain 2>/dev/null | wc -l)"',
+                timeout=15,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            saw_down = True
+            time.sleep(5)
+            continue
         if proc.returncode != 0:
             saw_down = True
             time.sleep(5)
