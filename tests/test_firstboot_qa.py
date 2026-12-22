@@ -349,44 +349,87 @@ echo "$SG_WAIT $T"
 
 
 class QaLoginTests(unittest.TestCase):
-    """AURORA_QA_LOGIN=1: boot 2 of a GNOME row shows the greeter, then a logged-in session."""
+    """AURORA_QA_LOGIN=1: boot 1 of a GNOME row logs a new user in, boot 2 shows the greeter."""
 
-    def _boot(self, shells, login="session"):
-        report = dict(HardwareReportTests.REPORT, login=login, topbar={"shells": shells})
-        return evaluate_boot_report(report, expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E",
-                                    boot_num=2, budget_seconds=100, require_login=True).failures
+    def _boot(self, boot_num, shells, login=""):
+        report = dict(HardwareReportTests.REPORT, boot_num=boot_num, login=login, topbar={"shells": shells})
+        return " ".join(evaluate_boot_report(report, expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E",
+                                             boot_num=boot_num, budget_seconds=100, require_login=True).failures)
 
-    def test_needs_the_greeter_and_a_session(self) -> None:
-        self.assertEqual(self._boot(["gdm:gdm-greeter:1", "user:fbqa:1"]), [])
-        self.assertEqual(self._boot(["gdm:gdm-greeter:1", "ubuntu:fbqa:1"]), [])
-        self.assertIn("greeter was not seen", self._boot(["user:fbqa:1"])[0])
-        self.assertIn("no gnome-shell", self._boot(["gdm:gdm-greeter:1"])[0])
-        self.assertIn("did not start", self._boot(["gdm:gdm:1", "user:fbqa:1"], login="no-session")[0])
+    def test_needs_a_session_then_the_greeter(self) -> None:
+        setup = "initial-setup:gnome-initial-setup:1"
+        self.assertNotIn("session", self._boot(1, [setup, "ubuntu:fbqa:1"], "session"))
+        self.assertIn("no gnome-shell", self._boot(1, [setup], "session"))
+        self.assertIn("did not start", self._boot(1, [setup, "user:fbqa:1"], "no-session"))
+        self.assertNotIn("greeter", self._boot(2, ["gdm:gdm-greeter:1"]))
+        self.assertIn("greeter was not seen", self._boot(2, ["user:fbqa:1"]))
 
-    def test_switches_per_profile_and_boot(self) -> None:
+    def test_switches_per_profile(self) -> None:
         from unittest import mock
-        from qa.firstboot.hw_runner import _qa_login, _require_speakers
+        from qa.firstboot.hw_runner import _qa_login, _require_speakers, _silent
 
-        with mock.patch.dict(os.environ, {"AURORA_QA_LOGIN": "1", "AURORA_QA_REQUIRE_SPEAKERS": "1"}):
-            self.assertTrue(_qa_login("fedora-gnome"))
-            self.assertFalse(_qa_login("fedora-kde"))
-            self.assertEqual([_require_speakers("fedora-gnome", b) for b in (1, 2)], [False, True])
-            self.assertEqual([_require_speakers("fedora-kde", b) for b in (1, 2)], [True, True])
+        with mock.patch.dict(os.environ, {"AURORA_QA_LOGIN": "1"}, clear=True):
+            self.assertTrue(_qa_login("fedora-gnome") and _silent("fedora-gnome"))
+            self.assertFalse(_qa_login("fedora-kde") or _silent("fedora-kde"))
+        with mock.patch.dict(os.environ, {"AURORA_QA_REQUIRE_SPEAKERS": "1"}, clear=True):
+            self.assertTrue(_require_speakers() and _silent("fedora-kde"))
         with mock.patch.dict(os.environ, clear=True):
-            self.assertFalse(_qa_login("fedora-gnome") or _require_speakers("fedora-gnome", 2))
+            self.assertFalse(_qa_login("fedora-gnome") or _require_speakers() or _silent("fedora-gnome"))
 
-    def test_gdm_config_edit_keeps_the_file_and_adds_a_timed_login(self) -> None:
-        body = COLLECTOR_SH[COLLECTOR_SH.index("qa_add_login() {"):COLLECTOR_SH.index("qa_has_session() {")]
+    def test_silence_must_be_proven(self) -> None:
+        for state, ok in (("yes", True), ("no", False), ("", False)):
+            res = evaluate_boot_report(dict(HardwareReportTests.REPORT, audio_silent=state), expect_root_uuid="r",
+                                       expect_boot_uuid="b", expect_esp_serial="E", boot_num=2, budget_seconds=100,
+                                       require_silent=True)
+            self.assertEqual(any("silence not proven" in f for f in res.failures), not ok)
+
+    def test_audio_watch_flags_only_a_running_unmuted_output(self) -> None:
+        from unittest import mock
+        from qa.firstboot.overlay import SILENCE_WATCH_PY
+
+        def node(state, mute, cls="Audio/Sink"):
+            return [{"id": 5, "info": {"state": state, "props": {"media.class": cls, "node.name": "x"},
+                                       "params": {"Props": [{"mute": mute, "channelVolumes": [0.027]}]}}}]
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("subprocess.run") as run:
+            ns = {"__name__": "watch"}
+            exec(SILENCE_WATCH_PY, ns)
+            ns["RUN"] = tmp
+            nodes: dict = {}
+            for batch in (node("suspended", False), node("running", True), node("running", False, "Audio/Sink/Internal")):
+                ns["check"]("s", nodes, batch)
+            self.assertFalse((Path(tmp) / "unmuted").exists())
+            ns["check"]("s", {}, node("running", False))
+            self.assertTrue((Path(tmp) / "unmuted").exists())
+            run.assert_called_once()
+
+    def _autologin(self, mode: str) -> tuple[int, str, str]:
+        body = COLLECTOR_SH[COLLECTOR_SH.index("qa_autologin() {"):COLLECTOR_SH.index("qa_has_session() {")]
         with tempfile.TemporaryDirectory() as tmp:
             conf = Path(tmp) / "custom.conf"
             conf.write_text("# keep\n[daemon]\nWaylandEnable=true\n\n[security]\n")
-            body = body.replace("/etc/gdm/custom.conf", str(conf)).replace("/run/aurora-qa", tmp)
-            subprocess.run(["sh", "-c", f"QA_USER=fbqa\nuseradd() {{ :; }}\n{body}\nqa_add_login"], check=True)
-            text = conf.read_text()
-        self.assertIn("[daemon]\nInitialSetupEnable=false\nTimedLoginEnable=true\nTimedLogin=fbqa\n"
-                      "TimedLoginDelay=45\nWaylandEnable=true\n", text)
-        self.assertTrue(text.startswith("# keep\n"))
-        self.assertIn("[security]", text)
+            for old, new in (("/etc/gdm/custom.conf", str(conf)), ("/run/", f"{tmp}/run/")):
+                body = body.replace(old, new)
+            (Path(tmp) / "run/aurora-qa").mkdir(parents=True)
+            res = subprocess.run(["sh", "-c", f"""QA_USER=fbqa
+systemctl() {{ echo "$1"; }}
+qa_silent() {{ return {mode}; }}
+{body}
+qa_autologin"""], capture_output=True, text=True)
+            return res.returncode, res.stdout, conf.read_text()
+
+    def test_autologin_edits_gdm_config_and_restarts_it(self) -> None:
+        rc, calls, text = self._autologin("0")
+        self.assertEqual((rc, calls.split()), (0, ["stop", "start"]))
+        self.assertIn("[daemon]\nInitialSetupEnable=false\nAutomaticLoginEnable=true\nAutomaticLogin=fbqa\n"
+                      "WaylandEnable=true\n", text)
+        self.assertTrue(text.startswith("# keep\n") and "[security]" in text)
+
+    def test_never_logs_in_while_sounds_can_play(self) -> None:
+        rc, calls, text = self._autologin("1")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(calls, "")
+        self.assertNotIn("AutomaticLogin", text)
 
 
 class DefaultBootEntryTests(unittest.TestCase):

@@ -166,6 +166,7 @@ def evaluate_boot_report(
     require_topbar: bool = False,
     require_speakers: bool = False,
     require_login: bool = False,
+    require_silent: bool = False,
 ) -> AssertionResult:
     """Evaluate a single boot's qa-report.json against hard QA invariants."""
     failures: list[str] = []
@@ -208,15 +209,20 @@ def evaluate_boot_report(
     if require_topbar:
         failures.extend(_topbar_failures(report, boot_num))
 
+    if require_silent and report.get("audio_silent") != "yes":
+        failures.append(f"boot {boot_num}: silence not proven (audio_silent="
+                        f"{report.get('audio_silent') or 'not recorded'}); do not run more rows")
+
     if require_login:
-        if report.get("login") != "session":
-            failures.append(f"boot {boot_num}: the QA user's session did not start "
-                            f"(login={report.get('login') or 'not recorded'})")
         modes = {str(x).split(":")[0] for x in (report.get("topbar") or {}).get("shells") or []}
-        if "gdm" not in modes:
-            failures.append(f"boot {boot_num}: the GDM greeter was not seen before the login")
-        if not modes - {"gdm", "initial-setup"}:
-            failures.append(f"boot {boot_num}: no gnome-shell in the QA user's session")
+        if boot_num == 1:
+            if report.get("login") != "session":
+                failures.append(f"boot {boot_num}: the QA user's session did not start "
+                                f"(login={report.get('login') or 'not recorded'})")
+            if not modes - {"gdm", "initial-setup"}:
+                failures.append(f"boot {boot_num}: no gnome-shell in the QA user's session")
+        elif "gdm" not in modes:
+            failures.append(f"boot {boot_num}: the GDM greeter was not seen")
 
     speakers = str(report.get("speakerguardd_state") or "not recorded")
     if speakers != "active":

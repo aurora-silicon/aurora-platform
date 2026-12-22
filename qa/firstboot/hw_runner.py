@@ -404,18 +404,18 @@ def _wait_return_to_production(host: str, prev_boot_id: str, expect_uname: str, 
 
 
 def _qa_login(profile: str) -> bool:
-    """AURORA_QA_LOGIN=1 (GNOME): boot 1 adds a user on the disposable disk, boot 2 logs it in."""
+    """AURORA_QA_LOGIN=1 (GNOME): boot 1 adds a user on the disposable disk and logs it in; boot 2 shows the greeter."""
     return os.environ.get("AURORA_QA_LOGIN", "0") == "1" and "gnome" in profile
 
 
-def _require_speakers(profile: str, boot_num: int) -> bool:
-    """AURORA_QA_REQUIRE_SPEAKERS=1: hold the boot for the speaker upgrade and fail without speakerguardd.
+def _silent(profile: str) -> bool:
+    """Rows in which speakerguardd can open the speakers run muted and prove it."""
+    return _qa_login(profile) or _require_speakers()
 
-    speakerguardd only starts after the first login, so with a QA login this applies from boot 2.
-    """
-    if os.environ.get("AURORA_QA_REQUIRE_SPEAKERS", "0") != "1":
-        return False
-    return boot_num >= 2 or not _qa_login(profile)
+
+def _require_speakers() -> bool:
+    """AURORA_QA_REQUIRE_SPEAKERS=1: hold each boot for the speaker upgrade and fail without speakerguardd."""
+    return os.environ.get("AURORA_QA_REQUIRE_SPEAKERS", "0") == "1"
 
 
 def _build_hw_cmdline(
@@ -466,7 +466,9 @@ def _build_hw_cmdline(
     ]
     if _qa_login(profile):
         extra.append("aurora.qa.login=1")
-    if _require_speakers(profile, boot_num):
+    if _silent(profile):
+        extra.append("aurora.qa.silent=1")
+    if _require_speakers():
         extra.append("aurora.qa.speakers=1")
     if not allow_host_esp_writers:
         extra.extend(f"systemd.mask={unit}" for unit in HOST_ESP_WRITERS)
@@ -845,7 +847,9 @@ def run_hw_qa(
             require_16k=True,
             require_graphical=not info.profile.endswith("-minimal"),
             require_topbar="gnome" in info.profile,
-            require_speakers=_require_speakers(info.profile, 1),
+            require_speakers=_require_speakers(),
+            require_login=_qa_login(info.profile),
+            require_silent=_silent(info.profile),
             require_plymouth_animation=_shows_spinner(info.profile),
             spinner=b1_spinner,
             display_connected=_display_connected(pre, b1_out_dir),
@@ -929,7 +933,8 @@ def run_hw_qa(
                 require_16k=True,
                 require_graphical=not info.profile.endswith("-minimal"),
                 require_topbar="gnome" in info.profile,
-                require_speakers=_require_speakers(info.profile, 2),
+                require_speakers=_require_speakers(),
+                require_silent=_silent(info.profile),
                 require_login=_qa_login(info.profile),
                 require_plymouth_animation=_shows_spinner(info.profile),
                 spinner=b2_spinner,
