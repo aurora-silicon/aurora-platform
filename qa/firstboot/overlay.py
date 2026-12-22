@@ -554,13 +554,15 @@ topbar_state() {
     --object-path /org/gnome/Shell --method org.gnome.Shell.Extensions.GetExtensionInfo "$TOPBAR_UUID" \
     | sed -n "s/.*'state': <\([0-9.]*\)>.*/\1/p" | head -n 1 | cut -d. -f1
 }
+# NixOS runs the shell through a wrapper with another process name.
+shell_pids() { pgrep "$@" -x 'gnome-shell|\.gnome-shell-wr' 2>/dev/null; }
 first=""
-if [ -n "$(pgrep -x gnome-shell 2>/dev/null)" ]; then
+if [ -n "$(shell_pids)" ]; then
   # A shell enables extensions a moment after it maps; give them 20 s.
   n=0
   while :; do
     TOPBAR_SHELLS=""; all=1; first=""
-    for p in $(pgrep -x gnome-shell 2>/dev/null); do
+    for p in $(shell_pids); do
       st=$(topbar_state "$p" || true)
       [ "$st" = 1 ] || all=0
       mode=$(topbar_mode "$p")
@@ -571,7 +573,7 @@ if [ -n "$(pgrep -x gnome-shell 2>/dev/null)" ]; then
     n=$((n + 1)); [ "$n" -ge 20 ] && break
     sleep 1
   done
-  [ -n "$first" ] || first=$(pgrep -x gnome-shell 2>/dev/null | head -n 1)
+  [ -n "$first" ] || first=$(shell_pids | head -n 1)
   if [ -n "$first" ]; then
     TOPBAR_FIRST_ENABLED=$(topbar_as_shell "$first" gsettings get org.gnome.shell enabled-extensions | tr -d '\n' || true)
     TOPBAR_FIRST_DISABLE_USER=$(topbar_as_shell "$first" gsettings get org.gnome.shell disable-user-extensions | tr -d '\n' || true)
