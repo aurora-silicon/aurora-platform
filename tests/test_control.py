@@ -194,6 +194,7 @@ class PrivacyTest(FakeMac):
         self.helper.ROOT = str(self.system)
         self.ran = []
         self.broken = []  # exit codes of the next commands that set the start option
+        self.gone = self.system / 'nothing'  # disappears when a command fails
 
     def there(self, *paths):
         for path in paths:
@@ -206,11 +207,12 @@ class PrivacyTest(FakeMac):
             self.ran.append(command)
             code = self.broken.pop(0) if self.broken else 0
             if code:
-                raise subprocess.CalledProcessError(code, command)
-            return subprocess.CompletedProcess(command, 0)
+                self.gone.unlink(missing_ok=True)
+                return subprocess.CompletedProcess(command, code, stderr='broken\n')
+            return subprocess.CompletedProcess(command, 0, stderr='progress\n')
         # Both programs share the subprocess module: the command's fake wins inside control().
         real = self.helper.subprocess
-        self.helper.subprocess = mock.Mock(run=run, CalledProcessError=real.CalledProcessError,
+        self.helper.subprocess = mock.Mock(run=run, PIPE=real.PIPE, CalledProcessError=real.CalledProcessError,
                                            DEVNULL=real.DEVNULL)
         self.addCleanup(setattr, self.helper, 'subprocess', real)
         return self.control('privacy', *args, **kwargs)
@@ -245,7 +247,7 @@ class PrivacyTest(FakeMac):
         self.assertFalse(self.next_start.exists())
 
     def test_grub_drop_in(self):
-        self.there('etc/default/grub.d/x', 'usr/sbin/update-grub')
+        self.there('etc/debian_version', 'etc/default/grub.d/x', 'usr/sbin/update-grub')
         drop_in = self.system / self.helper.GRUB_FILE.lstrip('/')
         self.assertEqual(self.privacy('off')[0], 0)
         shell = subprocess.run(['sh', '-c', f'GRUB_CMDLINE_LINUX=quiet; . {drop_in}; echo "$GRUB_CMDLINE_LINUX"'],
@@ -256,7 +258,7 @@ class PrivacyTest(FakeMac):
         self.assertEqual(self.ran, [['/usr/sbin/update-grub']] * 2)
 
     def test_failed_off_leaves_nothing_behind(self):
-        self.there('etc/default/grub.d/x', 'usr/sbin/update-grub')
+        self.there('etc/debian_version', 'etc/default/grub.d/x', 'usr/sbin/update-grub')
         drop_in = self.system / self.helper.GRUB_FILE.lstrip('/')
         self.broken = [1]
         code, out, err = self.privacy('off')
@@ -267,6 +269,15 @@ class PrivacyTest(FakeMac):
         self.assertFalse(drop_in.exists())
         self.assertFalse(self.next_start.exists())
 
+    def test_failed_off_when_the_boot_partition_went_away(self):
+        state = 'boot/efi/Aurora/limine/state'
+        self.there('etc/default/grub.d/x', 'usr/lib/aurora/aurora-limine-update', state)
+        self.broken = [1, 1]
+        self.gone = self.system / state
+        self.assertEqual(self.privacy('off')[0], 1)
+        self.assertFalse((self.system / self.helper.GRUB_FILE.lstrip('/')).exists())
+        self.assertEqual(self.next_start.read_text(), 'off\n')  # so that 'on' tries again
+
     def test_failed_off_with_grubby(self):
         self.there('usr/bin/grubby')
         self.broken = [1]
@@ -275,7 +286,7 @@ class PrivacyTest(FakeMac):
         self.assertFalse(self.next_start.exists())
 
     def test_on_finishes_what_a_failed_off_could_not_undo(self):
-        self.there('etc/default/grub.d/x', 'usr/sbin/update-grub')
+        self.there('etc/debian_version', 'etc/default/grub.d/x', 'usr/sbin/update-grub')
         self.broken = [1, 1]
         code, _, err = self.privacy('off')
         self.assertEqual(code, 1)
@@ -288,13 +299,29 @@ class PrivacyTest(FakeMac):
         self.assertEqual(len(self.ran), 4)  # the last 'on' ran it again
         self.assertEqual(self.next_start.read_text(), 'on\n')
 
-    def test_boot_commands_of_arch_and_omarchy(self):
-        self.there('etc/default/grub.d/x', 'usr/lib/aurora/aurora-limine-update', 'boot/grub/grub.cfg',
-                   'usr/bin/grub-mkconfig')
-        grub = ['/usr/bin/grub-mkconfig', '-o', '/boot/grub/grub.cfg']
-        self.assertEqual(self.helper.boot_commands(True), [['/usr/lib/aurora/aurora-limine-update'], grub])
-        self.there('usr/lib/omarchy-aurora/limine-cmdline', 'usr/bin/limine-update')
-        self.assertEqual(self.helper.boot_commands(True), [['/usr/bin/limine-update'], grub])
+    def test_boot_commands_of_arch(self):
+        # Arch's update-grub would replace Limine with GRUB.
+        self.there('etc/default/grub.d/x', 'usr/sbin/update-grub', 'usr/lib/aurora/aurora-limine-update')
+        self.assertIsNone(self.helper.boot_commands(True))  # Limine is not in use
+        self.there('boot/efi/Aurora/limine/state')
+        limine = ['/usr/lib/aurora/aurora-limine-update']
+        self.assertEqual(self.helper.boot_commands(True), [limine])
+        self.there('boot/grub/grub.cfg', 'usr/bin/grub-mkconfig')
+        self.assertEqual(self.helper.boot_commands(True),
+                         [limine, ['/usr/bin/grub-mkconfig', '-o', '/boot/grub/grub.cfg']])
+
+    def test_boot_commands_of_omarchy(self):
+        self.there('etc/default/grub.d/x', 'usr/sbin/update-grub', 'usr/lib/aurora/aurora-limine-update',
+                   'usr/bin/limine-update', 'var/lib/omarchy/limine.enabled')
+        self.assertIsNone(self.helper.boot_commands(True))  # nothing carries the option over to Limine
+        self.there('usr/lib/omarchy-aurora/limine-cmdline')
+        self.assertEqual(self.helper.boot_commands(True), [['/usr/bin/limine-update']])
+
+    def test_boot_tool_output_only_after_a_failure(self):
+        self.there('etc/debian_version', 'etc/default/grub.d/x', 'usr/sbin/update-grub')
+        self.assertNotIn('progress', self.privacy('off')[2])
+        self.broken = [1]
+        self.assertIn('broken', self.privacy('off')[2])
 
     def test_steps_where_the_option_cannot_be_set(self):
         for marker in ('etc/NIXOS', 'etc/other'):

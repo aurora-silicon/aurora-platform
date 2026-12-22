@@ -100,12 +100,16 @@ def boot_commands(off):
         return [['grubby', '--update-kernel=ALL', ('--args=' if off else '--remove-args=') + OPTION]]
     if not there('/etc/default/grub.d'):
         return None
-    if there('/usr/sbin/update-grub'):
+    # Only Debian's and Ubuntu's: Arch has another update-grub, which puts GRUB in the place of Limine.
+    if there('/etc/debian_version') and there('/usr/sbin/update-grub'):
         return [['/usr/sbin/update-grub']]
     commands = []
-    if there('/usr/lib/omarchy-aurora/limine-cmdline') and there('/usr/bin/limine-update'):
+    # Both Limine tools succeed without doing anything on a system that does not start with Limine.
+    if there('/var/lib/omarchy/limine.enabled'):
+        if not (there('/usr/lib/omarchy-aurora/limine-cmdline') and there('/usr/bin/limine-update')):
+            return None
         commands.append(['/usr/bin/limine-update'])
-    elif there('/usr/lib/aurora/aurora-limine-update'):
+    elif there('/boot/efi/Aurora/limine/state') and there('/usr/lib/aurora/aurora-limine-update'):
         commands.append(['/usr/lib/aurora/aurora-limine-update'])
     if there('/boot/grub/grub.cfg') and there('/usr/bin/grub-mkconfig'):
         commands.append(['/usr/bin/grub-mkconfig', '-o', '/boot/grub/grub.cfg'])
@@ -122,7 +126,10 @@ def set_boot_option(off, commands):
         elif os.path.exists(path):
             os.unlink(path)
     for command in commands:
-        subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+        done = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors='replace')
+        if done.returncode:
+            print(done.stderr, end='', file=sys.stderr)
+            raise subprocess.CalledProcessError(done.returncode, command)
 
 
 def by_hand(verb):
@@ -146,7 +153,7 @@ def privacy_off():
         return OK
     # A failed 'off' must not hide the indicator at some later start.
     try:
-        set_boot_option(False, boot_commands(False))
+        set_boot_option(False, boot_commands(False) or commands)
     except (OSError, subprocess.CalledProcessError):
         save('privacy', 'off')  # so that 'on' tries again
         fail(f"The start options may still contain '{OPTION}'. "
