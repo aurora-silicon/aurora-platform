@@ -1022,6 +1022,10 @@ def inspect_disk_post_boot(disk_path: Path, out_boot_dir: Path) -> tuple[dict, B
             "btrfs_super": btrfs_super,
             "ids_applied": ids_applied,
         }
+        stage2 = esp_mnt / "m1n1/boot.bin"
+        if _path_exists_sudo(stage2):
+            (out_boot_dir / "esp/m1n1").mkdir(parents=True, exist_ok=True)
+            _copy_file_sudo(stage2, out_boot_dir / "esp/m1n1/boot.bin")
         return state, artifacts
     finally:
         if boot_mounted:

@@ -1179,6 +1179,21 @@ class Stage2DeviceTreeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             self.assertFalse(check_payload(Path(td))["passed"])
 
+    def test_update_phase(self) -> None:
+        from qa.firstboot.vm_runner import evaluate_update
+
+        with tempfile.TemporaryDirectory() as td:
+            log, esp = Path(td) / "upgrade.log", Path(td) / "esp"
+            (esp / "m1n1").mkdir(parents=True)
+            (esp / "m1n1/boot.bin").write_bytes(b"".join(self._t602x(self.GOOD)))
+            self.assertEqual(evaluate_update(log, esp)["failures"], ["package update: did not finish"])
+            log.write_text("downloading\nexit=100\n")
+            self.assertEqual(evaluate_update(log, esp)["failures"], ["package update: exit=100"])
+            log.write_text("done\nexit=0\n")
+            self.assertTrue(evaluate_update(log, esp)["passed"])
+            (esp / "m1n1/boot.bin").write_bytes(b"".join(self._t602x("")))
+            self.assertIn("Stage 2 after the update", evaluate_update(log, esp)["failures"][0])
+
     def test_receipt_names_the_stage2_failure(self) -> None:
         from qa.firstboot.receipt import _failure_note
 

@@ -362,6 +362,16 @@ def _boot_vm_once(
     }
 
 
+def evaluate_update(log: Path, esp_dir: Path) -> dict:
+    """Result phase for the package update at the end of boot 1 and the Stage 2 it left."""
+    lines = log.read_text(errors="replace").splitlines() if log.is_file() else []
+    status = lines[-1] if lines else ""
+    failures = [] if status == "exit=0" else [f"package update: {status or 'did not finish'}"]
+    stage2 = check_stage2_device_trees(esp_dir)
+    failures += [f"Stage 2 after the update: {f}" for f in stage2["failures"]]
+    return {"passed": not failures, "failures": failures}
+
+
 def run_vm_qa(
     info: PayloadInfo,
     work_dir: Path,
@@ -377,10 +387,13 @@ def run_vm_qa(
     keep_disks: bool = False,
     extra_cmdline: str = "",
     plymouth_animation: bool = True,
+    update: bool = False,
 ) -> dict:
     """Run the full VM first-boot QA suite for one distro payload."""
     work_dir = work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
+    if update:
+        extra_cmdline += f" aurora.qa.upgrade=1 aurora.qa.epoch={int(time.time())}"
 
     overlay_cpio = build_qa_overlay_cpio(
         work_dir / "qa-overlay.cpio",
@@ -473,6 +486,10 @@ def run_vm_qa(
             main_disk_path, work_dir / "boot2-artifacts"
         )
         summary["post_boot1_disk"] = post_b1_state
+        if update:
+            summary["phases"]["update"] = evaluate_update(
+                Path(b1["qa_out_dir"]) / "upgrade.log", work_dir / "boot2-artifacts/esp"
+            )
         b2_failures_extra: list[str] = []
         if disk.install_ids and disk.image_root_uuid in boot2_artifacts.cmdline:
             b2_failures_extra.append(

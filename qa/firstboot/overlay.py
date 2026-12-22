@@ -725,6 +725,34 @@ else
 EOF
 fi
 
+# aurora.qa.upgrade=1 (VM only): end boot 1 with the distro's normal package
+# update, so boot 2 shows whether an installed system survives it. Never on a Mac:
+# there the device tree names the Mac's own ESP and an aura package would write it.
+stage2_state() {
+  uname -r
+  { dpkg-query -W 2>/dev/null || pacman -Q 2>/dev/null || rpm -qa 2>/dev/null; } | grep -iE 'aura|aurora|linux-image|kernel' | sort
+  find /boot/efi /usr/lib/aura /usr/share/aura /usr/lib/aurora -name '*.bin' -exec sha256sum {} + 2>/dev/null
+}
+if [ "$WATCHDOG_MODE" = 0 ] && [ "$(get_arg aurora.qa.upgrade || echo 0)" = 1 ] && ! get_arg aurora.qa.backing_uuid >/dev/null; then
+  stage2_state > "$OUT_DIR/packages-boot$BOOT_NUM.txt"
+  if [ "$BOOT_NUM" = 1 ]; then
+    {
+      # These kernels have no driver for the VM's clock; TLS needs the real date.
+      ! epoch=$(get_arg aurora.qa.epoch) || date -s "@$epoch"
+      if command -v apt-get >/dev/null; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get -o APT::Update::Error-Mode=any update && apt-get -y full-upgrade
+      elif command -v pacman >/dev/null; then pacman -Syu --noconfirm
+      elif command -v dnf >/dev/null; then dnf -y upgrade --refresh
+      elif command -v nixos-rebuild >/dev/null; then nixos-rebuild boot --upgrade
+      else false; fi
+      echo "exit=$?"
+    } > "$OUT_DIR/upgrade.log" 2>&1
+    stage2_state > "$OUT_DIR/packages-after-upgrade.txt"
+    systemctl --failed --no-legend --plain > "$OUT_DIR/failed-after-upgrade.txt"
+  fi
+fi
+
 # Persist artifacts to AURORA_QA_OUT partition (p4 on the disposable disk).
 QA_PART=$(blkid -c /dev/null -t LABEL=AURORA_QA_OUT -o device 2>/dev/null | head -n 1 || true)
 if [ -n "$QA_PART" ] && [ -b "$QA_PART" ]; then
