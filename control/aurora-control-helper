@@ -182,7 +182,18 @@ def restore_notch():
         time.sleep(0.05)
     if not glob.glob(NOTCH):
         return OK  # this disk is in a Mac without a notch now
+    # Every write is a display commit, so leave a panel that is right alone.
+    if all(current(path) == state for path in glob.glob(NOTCH)):
+        return OK
     return apply_notch(state)
+
+
+def current(path):
+    try:
+        with open(path, encoding='ascii') as file:
+            return file.read().strip()
+    except OSError:
+        return ''
 
 
 def main(args):
