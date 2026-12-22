@@ -47,7 +47,7 @@ def as_root(*args):
     try:
         code = subprocess.run(command).returncode
     except FileNotFoundError:
-        return fail(f'{command[0]} is not installed.', FAILED)
+        return fail(f'{command[0]} is not installed. Try again with sudo.', FAILED)
     if command[0] == 'pkexec' and code in (126, 127):
         return fail('No permission. Try again with sudo.', NO_RIGHTS)
     return code if code in range(5) else FAILED

@@ -111,7 +111,7 @@ class ControlTest(unittest.TestCase):
         with mock.patch.object(self.cli.subprocess, 'run', side_effect=FileNotFoundError), \
                 mock.patch.object(self.cli.os, 'geteuid', return_value=1000):
             code, _, err = self.run_main(self.cli, 'notch', 'off')
-        self.assertEqual((code, err), (1, 'pkexec is not installed.\n'))
+        self.assertEqual((code, err), (1, 'pkexec is not installed. Try again with sudo.\n'))
 
     def test_a_refused_change_is_not_saved(self):
         with mock.patch('builtins.open', side_effect=OSError(22, 'Invalid argument')):
