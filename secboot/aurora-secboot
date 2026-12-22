@@ -1312,6 +1312,7 @@ S1_FLAVOUR = b'chosen.aurora,stage1-flavour='
 AURA_LOAD = (0x808, b'AURALOAD')
 TRAILER = b'AURSIGT1'
 SIG_TAG = b'aura_sig'
+S2_ENFORCE_MAGIC = b'AURORA-S2-ENF01\0'  # Aura's secure ESP Stage 2 owner descriptor
 STAGE2_STANDARD = 'm1n1/boot.bin'
 STAGE2_CONFINED = 'm1n1/boot-ctxr.bin'
 STAGE1_DIR = 'aurora/stage1'
@@ -1478,8 +1479,17 @@ def stage2_verdict(sysobj, args, path, pub):
     rec = t[1]
     kid = rec[44:52].hex() if len(rec) >= 52 else None
     secver = struct.unpack_from('<I', rec, 28)[0] if len(rec) >= 32 else None
-    if pub is None or kid != stage2_key_id(open(pub, 'rb').read()):
+    public = None
+    if pub is not None:
+        with open(pub, 'rb') as f:
+            public = f.read()
+    if public is None or kid != stage2_key_id(public):
         return 'other-key', kid, secver
+    body = data[:t[0]]
+    if getattr(args, 'require_payloads', False) or enforced_stage2(body):
+        # Check both records over this same snapshot. This is also the
+        # verdict used by the enrollment checks for an enforcing image.
+        return payload_verdict(aura_signer(sysobj, args), body, rec, public), kid, secver
     r = subprocess.run([sys.executable, aura_tool(sysobj, args, 'secboot_sign.py'), 'verify', '--pub', pub, path],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     words = (r.stdout or '').split()
@@ -1498,6 +1508,37 @@ def payload_region(data):
         if off + 24 <= footprint <= len(data) and data[footprint - 8:footprint] == b'STACKBOT':
             return data[footprint:]
     return data
+
+
+def enforced_stage2(data):
+    """The marker selects a stricter check. Only Aura can authenticate the image."""
+    length = len(data) - len(payload_region(data))
+    # A broken header cannot move the marker into an unchecked region.
+    return S2_ENFORCE_MAGIC in (data[:length] if length else data)
+
+
+def require_payload_tools(mod):
+    functions = ('sign_enforced_payloads', 'verify_enforced_payloads', 'check_record')
+    if (not all(callable(getattr(mod, name, None)) for name in functions)
+            or not hasattr(mod, 'FORM_IMAGE') or not hasattr(mod, 'RECORD_SIZE')):
+        raise Refusal('this Stage 2 requires Aura tools with payload signing and verification.')
+
+
+def payload_verdict(mod, body, record, public):
+    """Require one image trailer and one payload record for the same owner and version."""
+    require_payload_tools(mod)
+    if (len(record) != mod.RECORD_SIZE or record[:12] != SIG_TAG + struct.pack('<I', mod.RECORD_SIZE)
+            or any(record[116:])):  # Aura v1 header and signature occupy the first 116 bytes.
+        return 'bad-format'
+    verdict, version, _ = mod.check_record(public, record, body, mod.FORM_IMAGE)
+    if verdict != 'verified':
+        return verdict
+    try:
+        if mod.verify_enforced_payloads(body, public, version) is True:
+            return 'verified'
+    except ValueError:
+        pass
+    return 'bad-payloads'
 
 
 # U-Boot's Secure Boot seed region (aurora-silicon/u-boot aurora-wip, board/apple/mac/uefi-seed.var): a fixed
@@ -1660,7 +1701,15 @@ def aura_signer(sysobj, args):
 
 def sign_stage2_bytes(sysobj, cfg, args, data, key, secver):
     """data with its aura image trailer replaced by one from key (aura's sign-image format)."""
+    strict = getattr(args, 'require_payloads', False)
     t = read_trailer(data)
+    if strict:
+        if not enforced_stage2(data):
+            raise Refusal('the updater requested payload signatures for a non-enforcing Stage 2.')
+        if t is not None or data.endswith(TRAILER) or payload_region(data).startswith((SIG_TAG, b'm1n1_sig')):
+            raise Refusal('payload signing needs a fresh Stage 2 composition without existing signatures.')
+    elif enforced_stage2(data):
+        raise Refusal('an enforcing Stage 2 needs a payload-aware updater and stage2 hook --require-payloads.')
     if t is not None:
         data = data[:t[0]]
     # Checked here rather than by sign-image, whose check before aura#197 also matched the format
@@ -1671,6 +1720,8 @@ def sign_stage2_bytes(sysobj, cfg, args, data, key, secver):
     try:
         seed = owner_seed(sysobj, cfg)
     except Refusal as e:
+        if strict:
+            raise Refusal(f'enforcing Stage 2 needs U-Boot Secure Boot keys ({e}).') from e
         warn(f'U-Boot gets no Secure Boot keys ({e}): under an enforcing Stage 1 it boots nothing')
         seed = EMPTY_SEED
     data = fill_uboot_seed(data, seed)
@@ -1679,7 +1730,20 @@ def sign_stage2_bytes(sysobj, cfg, args, data, key, secver):
         seed = f.read()
     if len(seed) != 32:
         raise Refusal(f'{key} is not a raw 32-byte Ed25519 seed.')
+    if strict:
+        require_payload_tools(mod)
+        _, pub = stage2_key(sysobj, cfg)
+        if pub is None:
+            raise Refusal('enforcing Stage 2 needs stage2.pub.')
+        with open(pub, 'rb') as f:
+            public = f.read()
+        try:
+            data = mod.sign_enforced_payloads(data, seed, secver)
+        except ValueError as e:
+            raise Refusal(f'cannot sign Stage 2 payloads ({e}).') from e
     rec, _ = mod.make_record(seed, data, secver)
+    if strict and payload_verdict(mod, data, rec, public) != 'verified':
+        raise Refusal('the signed Stage 2 and its payloads did not verify.')
     out = data + rec + struct.pack('<Q', len(data)) + mod.FOOTER
     t = read_trailer(out)
     if t is None or t[0] != len(data):
@@ -1767,15 +1831,17 @@ def trailer_strands(sysobj, data):
             'the trailer (aura#710) or update Stage 1 first.')
 
 
-def check_stage2_update(sysobj, cfg, signed, why=None):
+def check_stage2_update(sysobj, cfg, signed, why=None, *, require_payloads=False):
     """Keep an enforcing install bootable. The installer preference alone is not a live policy."""
     _, entries = boot_record(sysobj)
     checks = [e for e in entries if e['stage'] == 'stage1' and e['component'] == 'next-stage']
     enforce = any(e['policy'] == 'enforce' for e in checks)
-    if not enforce:
+    if not enforce and not require_payloads:
         return
     if len(checks) > 1:
         raise Refusal('ambiguous Stage 1 next-stage measurements.')
+    if not checks or checks[0]['policy'] not in ('enforce', 'audit'):
+        raise Refusal('payload signing needs a measured Stage 1 audit or enforcing boot.')
     s1 = checks[0]
     if signed is None:
         raise Refusal(f'Stage 1 enforces signatures: refusing an unsigned Stage 2 update ({why}).')
@@ -1861,8 +1927,11 @@ def cmd_stage2_hook(sysobj, cfg, args):
         if cfg.get('STAGE2_SIGN') == 'yes':
             raise Refusal(strand)
         key, why = None, strand
+    strict = getattr(args, 'require_payloads', False)
+    if key is None and (strict or enforced_stage2(data)):
+        raise Refusal(f'enforcing Stage 2 requires signing ({why}).')
     out = data if key is None else sign_stage2_bytes(sysobj, cfg, args, data, key, stage2_secver(cfg))
-    check_stage2_update(sysobj, cfg, out if key is not None else None, why)
+    check_stage2_update(sysobj, cfg, out if key is not None else None, why, require_payloads=strict)
     atomic_write(args.output, out, 0o644)
     if key is None:
         print(f'aurora-secboot: Stage 2 left unsigned ({why})')
@@ -2414,6 +2483,9 @@ def parser():
     for name, func, text in (('sign', cmd_stage2_sign, 'sign the ESP Stage 2 (and an armed trial) with stage2.key'),
                              ('verify', cmd_stage2_verify, 'check the ESP Stage 2 against stage2.pub')):
         s = s2.add_parser(name, help=text)
+        if name == 'verify':
+            s.add_argument('--require-payloads', action='store_true',
+                           help='require a verified image and enforcing payload signature')
         s.add_argument('--path', metavar='PATH', help='this Stage 2 file instead of the one Stage 1 loads')
         s.add_argument('--aura-dir', metavar='DIR')
         s.set_defaults(func=func)
@@ -2421,6 +2493,8 @@ def parser():
     s.add_argument('input')
     s.add_argument('output')
     s.add_argument('--aura-dir', metavar='DIR')
+    s.add_argument('--require-payloads', action='store_true',
+                   help='require both signatures on a fresh enforcing Stage 2')
     s.set_defaults(func=cmd_stage2_hook)
     s = sub.add_parser('hook', help='used by the kernel-install and mkinitcpio hooks')
     s.add_argument('event', choices=('add', 'remove'))
