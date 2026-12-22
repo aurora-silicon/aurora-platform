@@ -154,7 +154,7 @@ def check_pacing(host: str, now: float | None = None) -> None:
 # boot, then the guest back to the installed system about a minute later. So
 # this runner's own restarts on these SoCs are at least RESTART_SPACING_SECONDS
 # apart, across rows too, which keeps any 10 minutes to 3 restarts.
-RESTART_SPACED_SOCS = frozenset({"t6040", "t6041", "t6050"})
+RESTART_SPACED_SOCS = frozenset({"t6040", "t6041", "t6050", "t6051"})
 RESTART_SPACING_SECONDS = 630
 
 
@@ -537,6 +537,20 @@ fi
 """
 
 
+def _check_unchanged_after_wait(host: str, prev_boot_id: str) -> None:
+    """Refuse a restart if, during the wait, the Mac restarted or a package tool started."""
+    out = _ssh(host, """echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
+for tool in rpm dnf dnf5 dpkg apt-get update-grub kernel-install dracut; do
+  if pgrep -x "$tool" >/dev/null; then echo "busy=$tool"; fi
+done
+""", timeout=20).stdout.split()
+    if f"boot_id={prev_boot_id}" not in out:
+        raise BootSafetyRefusal(f"{host} was restarted during the wait; nothing was armed")
+    busy = [x.split("=", 1)[1] for x in out if x.startswith("busy=")]
+    if busy:
+        raise BootSafetyRefusal(f"{host}: {', '.join(busy)} started during the wait; nothing was armed")
+
+
 def _stage_and_oneshot_boot(
     *,
     host: str,
@@ -581,6 +595,7 @@ sync
         print(f"[firstboot-qa] {host}: waiting {int(wait)}s so restarts stay at most 3 in 10 min (B13)",
               flush=True)
         time.sleep(wait)
+        _check_unchanged_after_wait(host, prev_boot_id)
     _ssh(host, arm_script, timeout=30)
 
     record_restart(host)
