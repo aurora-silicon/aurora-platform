@@ -287,20 +287,28 @@ export PATH=/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:
 q=/run/aurora-qa
 command -v python3 >/dev/null
 command -v pw-dump >/dev/null
-mkdir -p /etc/wireplumber/wireplumber.conf.d /usr/share/wireplumber/scripts/node /etc/dconf/db/local.d /etc/dconf/db/gdm.d
+mkdir -p /etc/wireplumber/wireplumber.conf.d /usr/share/wireplumber/scripts/node
 # No network speakers: a mistake there would play in somebody's room.
 mkdir -p /etc/pipewire/pipewire.conf.d
 printf 'context.properties = {\n    module.raop = false\n}\n' > /etc/pipewire/pipewire.conf.d/90-aurora-qa-raop-off.conf
 chmod -R u=rwX,go=rX /etc/pipewire
 cp "$q/silence.conf" /etc/wireplumber/wireplumber.conf.d/99-zz-aurora-qa-mute.conf
 cp "$q/silence.lua" /usr/share/wireplumber/scripts/node/aurora-qa-mute.lua
-for db in local gdm; do
-  printf '[org/gnome/desktop/sound]\nevent-sounds=false\n' > "/etc/dconf/db/$db.d/99-aurora-qa"
-done
-dconf update
-chmod -R u=rwX,go=rX /etc/wireplumber /etc/dconf/db
+# GNOME's event sounds, off as the schema default: distros name their dconf databases differently.
+schemas=/usr/share/glib-2.0/schemas
+if [ -e "$schemas/org.gnome.desktop.sound.gschema.xml" ]; then
+  printf '[org.gnome.desktop.sound]\nevent-sounds=false\n' > "$schemas/zz-aurora-qa.gschema.override"
+  for c in glib-compile-schemas /usr/lib/*/glib-2.0/glib-compile-schemas /usr/libexec/glib-2.0/glib-compile-schemas; do
+    command -v "$c" >/dev/null || continue
+    "$c" "$schemas"
+    break
+  done
+  chmod 644 "$schemas/zz-aurora-qa.gschema.override" "$schemas/gschemas.compiled"
+  [ "$(GSETTINGS_BACKEND=memory gsettings get org.gnome.desktop.sound event-sounds)" = false ]
+fi
+chmod -R u=rwX,go=rX /etc/wireplumber
 chmod 644 /usr/share/wireplumber/scripts/node/aurora-qa-mute.lua
-if command -v restorecon >/dev/null; then restorecon -RF /etc/pipewire /etc/wireplumber /etc/dconf/db /usr/share/wireplumber; fi
+if command -v restorecon >/dev/null; then restorecon -RF /etc/pipewire /etc/wireplumber /usr/share/wireplumber /usr/share/glib-2.0/schemas; fi
 # Sound themes: unreadable for every user, whatever a program asks for.
 chmod 000 /usr/share/sounds
 touch "$q/silent"
