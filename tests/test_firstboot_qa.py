@@ -192,6 +192,26 @@ class SpinnerPixelTests(unittest.TestCase):
         self.assertIn("no splash pixels", self._judge([])["reason"])
         self.assertFalse(self._judge([(i * 150, "card1", str(i)) for i in range(30)], blank=1)["animated"])
 
+    def test_a_second_screen_still_black_does_not_hide_the_splash(self) -> None:
+        from qa.firstboot.assertions import evaluate_spinner
+
+        def judge(first: str) -> dict:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "spinner.txt"
+                path.write_text("".join(
+                    f"{i * 150} card0 37 41 1920x1080 {i} 0\n" for i in range(5)) + "".join(
+                    f"{2000 + i * 150} card1 45 114 3456x2234 {first.format(i)}\n"
+                    f"{2000 + i * 150} card1 63 113 3456x2160 00 1\n" for i in range(5)))
+                return evaluate_spinner(path)
+
+        moving = judge("{} 0")
+        self.assertTrue(moving["animated"])
+        self.assertTrue(moving["screen"].startswith("card1/crtc45/"))
+        self.assertIn("card1/crtc63/3456x2160 stayed black", moving["reason"])
+        self.assertFalse(judge("aa 0")["animated"])
+        # Black on every real screen fails, whatever the early framebuffer showed.
+        self.assertFalse(judge("00 1")["animated"])
+
     def test_a_boot_without_a_picture_fails(self) -> None:
         from qa.firstboot.hw_runner import _display_connected
 

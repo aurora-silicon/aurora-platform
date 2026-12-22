@@ -43,8 +43,11 @@ def evaluate_spinner(samples: Path) -> dict:
     """Judge the pixel samples spinner-sample.c took while the splash was up.
 
     The screen sampled last decides: motion on the early boot framebuffer must
-    not hide a still splash on the real display. A changing status text also
-    changes pixels, so most neighbouring samples must differ, not just a few.
+    not hide a still splash on the real display. With two screens on that
+    display the splash may sit on one while the other is still black, so a
+    screen that only ever showed black gives way to one on the same card that
+    did not. A changing status text also changes pixels, so most neighbouring
+    samples must differ, not just a few.
     """
     screens: dict[str, list[tuple[int, str, bool]]] = {}
     last = None
@@ -60,6 +63,14 @@ def evaluate_spinner(samples: Path) -> dict:
         screens.setdefault(last, []).append((int(f[0]), f[5], f[6] == "1"))
     if last is None:
         return {"animated": False, "reason": "no splash pixels captured", "screen": None}
+    black = ""
+    if all(blank for _, _, blank in screens[last]):
+        card = last.split("/")[0]
+        lit = [s for s, shots in screens.items()
+               if s.split("/")[0] == card and any(not blank for _, _, blank in shots)]
+        if lit:
+            black = f"; {last} stayed black"
+            last = max(lit, key=lambda s: screens[s][-1][0])
     shots = [(t, h) for t, h, blank in screens[last] if not blank]
     pairs = [(a, b) for a, b in zip(shots, shots[1:]) if b[0] - a[0] <= 1000]
     changed = sum(1 for a, b in pairs if a[1] != b[1])
@@ -83,7 +94,7 @@ def evaluate_spinner(samples: Path) -> dict:
         "captures": len(shots),
         "changed": changed,
         "longest_still_ms": still,
-        "reason": f"{last}: {changed} of {len(pairs)} neighbouring captures differ, longest still {still} ms",
+        "reason": f"{last}: {changed} of {len(pairs)} neighbouring captures differ, longest still {still} ms{black}",
     }
 
 
