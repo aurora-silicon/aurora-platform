@@ -1,0 +1,87 @@
+name: First-boot check of new images
+
+# The distro repositories publish their images themselves. Every two hours this
+# starts each image published since the last check twice in a VM, with power cuts.
+on:
+  schedule:
+    - cron: '23 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: Look back this many hours (blank = since the last scheduled check)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firstboot-qa-new-images-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  find:
+    # The script finds the last successful check by this job's name.
+    name: find
+    if: github.repository == 'aurora-silicon/aurora-platform'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      images: ${{ steps.find.outputs.images }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: List new images
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOURS: ${{ inputs.hours }}
+        run: |
+          set -euo pipefail
+          images=$(python3 qa/firstboot/new_images.py ${HOURS:+--hours "$HOURS"})
+          echo "images=$images" >> "$GITHUB_OUTPUT"
+          jq -r '"New images: \(length)", (.[] | "- `\(.tag)`")' <<< "$images" >> "$GITHUB_STEP_SUMMARY"
+
+  vm:
+    name: ${{ matrix.image.tag }}
+    needs: find
+    if: needs.find.outputs.images != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        image: ${{ fromJSON(needs.find.outputs.images) }}
+    uses: ./.github/workflows/firstboot-qa.yml
+    with:
+      repo: ${{ matrix.image.repo }}
+      profile: ${{ matrix.image.profile }}
+      tag: ${{ matrix.image.tag }}
+
+  report:
+    needs: [find, vm]
+    if: always() && needs.vm.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Open an issue for each image that failed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "failure" and (.name | startswith("payload-"))) | .name | split(" ")[0]' |
+          sort -u | while read -r tag; do
+            title="First boot failed in the VM: $tag"
+            open=$(gh issue list --state open --limit 200 --json title --jq '.[].title')
+            grep -qxF "$title" <<< "$open" && continue
+            gh issue create --title "$title" --body "The scheduled check of new images failed for \`$tag\`. The serial logs and reports are attached to [the run]($RUN_URL). The VM has no KVM and is slow, so look for a time limit first."
+          done
