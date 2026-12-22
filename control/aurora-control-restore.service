@@ -1,0 +1,16 @@
+[Unit]
+Description=Apply the saved aurora-control settings
+Documentation=https://github.com/aurora-silicon/aurora-platform/blob/main/control/README.md
+# Written by the first aurora-control change; nothing to do before that.
+ConditionPathExists=/var/lib/aurora/control/notch
+After=aurora-gpu-ready.service
+Before=display-manager.service greetd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/aurora/aurora-control-helper restore
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict

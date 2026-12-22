@@ -1184,3 +1184,49 @@ class Stage2DeviceTreeTests(unittest.TestCase):
 
         phases = {"stage2_device_trees": {"failures": ["no DMA window"]}, "boot1": {"failures": ["later"]}}
         self.assertEqual(_failure_note({"phases": phases}), "no DMA window")
+
+
+class HardwareSshResilienceTests(unittest.TestCase):
+    def test_sudo_ssh_prepends_sbin_to_path(self) -> None:
+        from unittest import mock
+
+        from qa.firstboot.hw_runner import _ssh
+
+        seen: list[str] = []
+
+        def fake_run(cmd, *, input, text, stdout, stderr, check, timeout):
+            seen.append(input)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch("qa.firstboot.hw_runner.subprocess.run", side_effect=fake_run):
+            _ssh("lab-host", "grub-reboot entry", sudo=True)
+            _ssh("lab-host", "uname -r", sudo=False)
+
+        self.assertTrue(seen[0].startswith('export PATH="/usr/sbin:/sbin:$PATH"\n'))
+        self.assertIn("grub-reboot entry", seen[0])
+        self.assertEqual(seen[1], "uname -r")
+
+    def test_wait_return_survives_ssh_timeout(self) -> None:
+        from unittest import mock
+
+        from qa.firstboot.hw_runner import _wait_return_to_production
+
+        calls = 0
+
+        def fake_ssh(host, remote_cmd, *, timeout=60, check=True, sudo=True):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise subprocess.TimeoutExpired(["ssh", host], timeout)
+            out = "boot_id=new-id\nuname=7.4.0-aurora\nsaved=0\nnext=\nselinux=none\nfailed=0\n"
+            return subprocess.CompletedProcess(["ssh", host], 0, out, "")
+
+        with (
+            mock.patch("qa.firstboot.hw_runner._ssh", side_effect=fake_ssh),
+            mock.patch("qa.firstboot.hw_runner.time.sleep"),
+        ):
+            state = _wait_return_to_production("lab-host", "old-id", "7.4.0-aurora", timeout_sec=60)
+
+        self.assertEqual(calls, 2)
+        self.assertEqual(state["boot_id"], "new-id")
+        self.assertEqual(state["uname"], "7.4.0-aurora")
