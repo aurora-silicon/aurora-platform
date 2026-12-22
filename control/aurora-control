@@ -1,0 +1,98 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""aurora-control: change Aurora settings of this Mac (control/README.md)."""
+import glob
+import os
+import subprocess
+import sys
+
+VERSION = '1.0'
+HELPER = '/usr/libexec/aurora/aurora-control-helper'
+NOTCH = '/sys/class/drm/card*-eDP-*/notch'
+
+OK, FAILED, USAGE, NO_HARDWARE, NO_RIGHTS = range(5)
+
+HELP = """\
+Usage: aurora-control notch on|off|status
+
+  notch on      use the whole screen, including the area beside the notch
+  notch off     keep the desktop below the notch
+  notch status  show the current setting
+
+The change is immediate and is kept after a restart.
+
+  --help        show this help
+  --version     show the version
+
+Exit codes: 0 done, 1 failed, 2 wrong arguments, 3 this Mac has no notch,
+4 no permission.
+"""
+
+NOTCH_TEXT = {
+    'shown': 'Notch: on. The desktop uses the whole screen.',
+    'hidden': 'Notch: off. The desktop stays below the notch.',
+}
+
+
+def fail(message, code):
+    print(message, file=sys.stderr)
+    return code
+
+
+def as_root(*args):
+    """Run the helper, through polkit unless this is root already."""
+    command = [HELPER, *args]
+    if os.geteuid() != 0:
+        command.insert(0, 'pkexec')
+    try:
+        code = subprocess.run(command).returncode
+    except FileNotFoundError:
+        return fail(f'{command[0]} is not installed. Try again with sudo.', FAILED)
+    if command[0] == 'pkexec' and code in (126, 127):
+        return fail('No permission. Try again with sudo.', NO_RIGHTS)
+    return code if code in range(5) else FAILED
+
+
+def notch(value):
+    files = glob.glob(NOTCH)
+    if not files:
+        return fail('This Mac has no notch.', NO_HARDWARE)
+    if value != 'status':
+        code = as_root('notch', value)
+        if code != OK:
+            return code
+    try:
+        with open(files[0], encoding='ascii') as file:
+            state = file.read().strip()
+    except OSError as error:
+        return fail(f'Cannot read the notch setting: {error.strerror}.', FAILED)
+    print(NOTCH_TEXT.get(state, f'Notch: {state}'))
+    return OK
+
+
+# setting: (function, the values it takes)
+SETTINGS = {
+    'notch': (notch, ('on', 'off', 'status')),
+}
+
+
+def main(args):
+    if args in (['--help'], ['-h']):
+        print(HELP, end='')
+        return OK
+    if args == ['--version']:
+        print(f'aurora-control {VERSION}')
+        return OK
+    if not args:
+        print(HELP, end='', file=sys.stderr)
+        return USAGE
+    if args[0] not in SETTINGS:
+        return fail(f"Unknown setting '{args[0]}'. See aurora-control --help.", USAGE)
+    function, values = SETTINGS[args[0]]
+    if len(args) != 2 or args[1] not in values:
+        return fail(f"Use 'aurora-control {args[0]} {'|'.join(values)}'.", USAGE)
+    return function(args[1])
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,84 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""The part of aurora-control that runs as root (control/README.md).
+
+  aurora-control-helper notch on|off   apply and save; polkit allows exactly this
+  aurora-control-helper restore        apply the saved choices, at boot
+"""
+import glob
+import os
+import sys
+import time
+
+NOTCH = '/sys/class/drm/card*-eDP-*/notch'
+STATE = '/var/lib/aurora/control'
+VALUES = {'on': 'shown', 'off': 'hidden'}
+RESTORE_WAIT = 5  # seconds for the display driver at boot
+
+OK, FAILED, USAGE, NO_HARDWARE, NO_RIGHTS = range(5)
+
+
+def fail(message, code):
+    print(message, file=sys.stderr)
+    return code
+
+
+def apply_notch(state):
+    files = glob.glob(NOTCH)
+    if not files:
+        return fail('This Mac has no notch.', NO_HARDWARE)
+    try:
+        for path in files:
+            with open(path, 'w', encoding='ascii') as file:
+                file.write(state + '\n')
+    except PermissionError:
+        return fail('No permission. Try again with sudo.', NO_RIGHTS)
+    except OSError as error:
+        return fail(f'The display refused the change: {error.strerror}.', FAILED)
+    return OK
+
+
+def save(name, state):
+    path = os.path.join(STATE, name)
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        with open(path + '.new', 'w', encoding='ascii') as file:
+            file.write(state + '\n')
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(path + '.new', path)
+    except OSError as error:
+        return fail(f'Changed, but not saved for the next restart: {error.strerror}.', FAILED)
+    return OK
+
+
+def restore():
+    try:
+        with open(os.path.join(STATE, 'notch'), encoding='ascii') as file:
+            state = file.read().strip()
+    except FileNotFoundError:
+        return OK  # no choice was made
+    except (OSError, UnicodeDecodeError) as error:
+        return fail(f'Cannot read the saved notch setting: {error}', FAILED)
+    if state not in VALUES.values():
+        return fail('The saved notch setting is not valid; ignored.', FAILED)
+    deadline = time.monotonic() + RESTORE_WAIT
+    while not glob.glob(NOTCH) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if not glob.glob(NOTCH):
+        return OK  # this disk is in a Mac without a notch now
+    return apply_notch(state)
+
+
+def main(args):
+    os.umask(0o022)
+    if args == ['restore']:
+        return restore()
+    if len(args) == 2 and args[0] == 'notch' and args[1] in VALUES:
+        state = VALUES[args[1]]
+        return apply_notch(state) or save('notch', state)
+    return fail('Wrong arguments.', USAGE)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
