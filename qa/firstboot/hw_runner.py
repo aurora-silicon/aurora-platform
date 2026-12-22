@@ -147,6 +147,47 @@ def check_pacing(host: str, now: float | None = None) -> None:
         raise BootSafetyRefusal(f"{host}: {len(recent)} abnormal returns in the last hour (max {MAX_ABNORMAL_PER_HOUR})")
 
 
+# B13 (12-22, linux#7370): on M4 Pro/Max and M5 Pro a burst of warm restarts
+# makes Apple's boot code refuse the Aurora volume ("The version of macOS on
+# the selected disk needs to be reinstalled"). ORCH5 rule: at most 3 restarts
+# in 10 minutes there. A row restarts twice per QA boot: this runner into the
+# boot, then the guest back to the installed system about a minute later. So
+# this runner's own restarts on these SoCs are at least RESTART_SPACING_SECONDS
+# apart, across rows too, which keeps any 10 minutes to 3 restarts.
+RESTART_SPACED_SOCS = frozenset({"t6040", "t6041", "t6050"})
+RESTART_SPACING_SECONDS = 630
+
+
+def restart_spacing_for(soc: str) -> int:
+    raw = os.environ.get("AURORA_QA_RESTART_SPACING")
+    if raw is not None:
+        return max(0, int(raw))
+    return RESTART_SPACING_SECONDS if soc in RESTART_SPACED_SOCS else 0
+
+
+def _restart_log(host: str) -> Path:
+    return _state_dir() / f"last-restart-{host}.json"
+
+
+def restart_wait_seconds(host: str, spacing: int, now: float | None = None) -> float:
+    """Seconds to wait before this runner may restart host again."""
+    if spacing <= 0:
+        return 0.0
+    now = time.time() if now is None else now
+    try:
+        last = float(json.loads(_restart_log(host).read_text()))
+    except (OSError, ValueError, TypeError):
+        return 0.0
+    return max(0.0, min(float(spacing), last + spacing - now))
+
+
+def record_restart(host: str, now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    path = _restart_log(host)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(now))
+
+
 def check_soc_eligible(compatible: str, *, allow_v2_watchdog: bool = False, cable_reboot_ready: bool = False) -> str:
     """Return the SoC name, or refuse a Mac the safe one-shot is not proven on (step 5)."""
     socs = [c.split(",", 1)[1] for c in compatible.split() if c.startswith("apple,t")]
@@ -509,6 +550,7 @@ def _stage_and_oneshot_boot(
     budget: int,
     stage2_slot: str,
     stage2_sha: str,
+    restart_spacing: int = 0,
 ) -> tuple[dict, float]:
     """Stage kernel+initrd+one-shot GRUB entry, reboot Mac, and await production return."""
     boot_dir_remote = f"/boot/firstboot-qa-{run_id}"
@@ -534,8 +576,14 @@ next=$(qa_env next_entry)
 [ "$next" = {shlex.quote(entry_id)} ] || {{ echo "ERR: next_entry mismatch ($next)"; exit 11; }}
 sync
 """
+    wait = restart_wait_seconds(host, restart_spacing)
+    if wait > 0:
+        print(f"[firstboot-qa] {host}: waiting {int(wait)}s so restarts stay at most 3 in 10 min (B13)",
+              flush=True)
+        time.sleep(wait)
     _ssh(host, arm_script, timeout=30)
 
+    record_restart(host)
     t0 = time.monotonic()
     # Reboot in background so SSH exits cleanly.
     _ssh(host, "nohup sh -c 'sleep 1; systemctl reboot' >/dev/null 2>&1 &", timeout=20, check=False)
@@ -806,6 +854,7 @@ def run_hw_qa(
             budget=budget,
             stage2_slot=pre["stage2_slot"],
             stage2_sha=pre["stage2_sha"],
+            restart_spacing=restart_spacing_for(soc),
         )
         b1_out_dir = work_dir / "boot1-out"
         b2_stage_dir = work_dir / "boot2-from-mac"
@@ -884,6 +933,7 @@ def run_hw_qa(
                 budget=budget,
                 stage2_slot=pre["stage2_slot"],
                 stage2_sha=pre["stage2_sha"],
+                restart_spacing=restart_spacing_for(soc),
             )
             b2_out_dir = work_dir / "boot2-out"
             b2_report, _ = _remote_extract_qa_out_and_boot2(

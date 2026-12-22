@@ -297,6 +297,54 @@ class TopbarTests(unittest.TestCase):
             self.assertIn(needle, COLLECTOR_SH)
 
 
+class RestartSpacingTests(unittest.TestCase):
+    """B13: at most 3 restarts in 10 min on M4 Pro/Max and M5 Pro."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = {k: os.environ.get(k) for k in ("AURORA_QA_STATE_DIR", "AURORA_QA_RESTART_SPACING")}
+        os.environ["AURORA_QA_STATE_DIR"] = self.tmp.name
+        os.environ.pop("AURORA_QA_RESTART_SPACING", None)
+
+    def tearDown(self) -> None:
+        for k, v in self.env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def test_spaced_socs_only_unless_overridden(self) -> None:
+        from qa.firstboot.hw_runner import RESTART_SPACING_SECONDS, restart_spacing_for
+
+        self.assertGreater(RESTART_SPACING_SECONDS, 600)
+        for soc in ("t6040", "t6041", "t6050"):
+            self.assertEqual(restart_spacing_for(soc), RESTART_SPACING_SECONDS)
+        self.assertEqual(restart_spacing_for("t8112"), 0)
+        os.environ["AURORA_QA_RESTART_SPACING"] = "120"
+        self.assertEqual(restart_spacing_for("t8112"), 120)
+
+    def test_wait_counts_from_the_last_restart_across_rows(self) -> None:
+        from qa.firstboot.hw_runner import record_restart, restart_wait_seconds
+
+        self.assertEqual(restart_wait_seconds("mac", 630, now=1000.0), 0.0)
+        record_restart("mac", now=1000.0)
+        self.assertEqual(restart_wait_seconds("mac", 630, now=1100.0), 530.0)
+        self.assertEqual(restart_wait_seconds("mac", 630, now=1700.0), 0.0)
+        self.assertEqual(restart_wait_seconds("mac", 0, now=1100.0), 0.0)
+        self.assertEqual(restart_wait_seconds("other", 630, now=1100.0), 0.0)
+        # A clock step backwards never means more than one spacing of waiting.
+        self.assertEqual(restart_wait_seconds("mac", 630, now=0.0), 630.0)
+
+    def test_two_runner_restarts_plus_guest_restarts_stay_three_in_ten_minutes(self) -> None:
+        from qa.firstboot.hw_runner import RESTART_SPACING_SECONDS as gap
+
+        # Runner restarts at 0, gap, 2*gap...; each guest restart follows ~90 s later.
+        restarts = sorted([i * gap for i in range(4)] + [i * gap + 90 for i in range(4)])
+        worst = max(sum(1 for t in restarts if s <= t < s + 600) for s in restarts)
+        self.assertLessEqual(worst, 3)
+
+
 class DefaultBootEntryTests(unittest.TestCase):
     def test_follows_grub_not_the_alphabet(self) -> None:
         from qa.firstboot.payload import default_bls_entry
