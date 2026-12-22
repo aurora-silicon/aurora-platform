@@ -336,7 +336,9 @@ class TopbarTests(unittest.TestCase):
 
     def test_collector_checks_every_shell_and_a_new_user(self) -> None:
         for needle in ("org.gnome.Shell.Extensions.GetExtensionInfo", "--mode=", "GNOME_SHELL_SESSION_MODE",
-                       "enabled-extensions", "disable-user-extensions", '"topbar": {'):
+                       "enabled-extensions", "disable-user-extensions", '"topbar": {',
+                       # NixOS names its GSettings defaults here; without it they read as empty.
+                       "(NIX_)?GSETTINGS_"):
             self.assertIn(needle, COLLECTOR_SH)
 
 

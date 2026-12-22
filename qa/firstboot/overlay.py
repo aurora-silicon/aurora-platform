@@ -540,7 +540,7 @@ topbar_as_shell() {
   gid=$(stat -c %g "/proc/$pid" 2>/dev/null) || return 1
   # One NAME=value per line; values with spaces would split, and these have none.
   vars=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null |
-    grep -E '^(DBUS_SESSION_BUS_ADDRESS|XDG_[A-Z_]+|DCONF_PROFILE|GSETTINGS_[A-Z_]+|HOME|PATH|GIO_[A-Z_]+)=[^ ]*$' || true)
+    grep -E '^(DBUS_SESSION_BUS_ADDRESS|XDG_[A-Z_]+|DCONF_PROFILE|(NIX_)?GSETTINGS_[A-Z_]+|HOME|PATH|GIO_[A-Z_]+)=[^ ]*$' || true)
   set -f
   # shellcheck disable=SC2086
   setpriv --reuid="$uid" --regid="$gid" --clear-groups env -i $vars "$@" 2>>"$OUT_DIR/topbar.err"
