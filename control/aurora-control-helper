@@ -2,17 +2,31 @@
 # SPDX-License-Identifier: MIT
 """The part of aurora-control that runs as root (control/README.md).
 
-  aurora-control-helper notch on|off   apply and save; polkit allows exactly this
+  aurora-control-helper notch on|off            apply and save
+  aurora-control-helper privacy-on              apply and save
+  aurora-control-helper privacy-style NAME      apply and save
+  aurora-control-helper privacy-off             set for the next start
+Each first argument has a polkit action of its own; privacy-off always asks
+for an administrator.
   aurora-control-helper restore        apply the saved choices, at boot
 """
 import glob
 import os
+import subprocess
 import sys
 import time
 
 NOTCH = '/sys/class/drm/card*-eDP-*/notch'
+PRIVACY = '/sys/module/capture_privacy/parameters'
 STATE = '/var/lib/aurora/control'
 VALUES = {'on': 'shown', 'off': 'hidden'}
+STYLES = ('auto', 'dot', 'outline')
+OPTION = 'capture_privacy.mode=0'
+ROOT = ''  # for the tests
+GRUB_FILE = '/etc/default/grub.d/60-aurora-control.cfg'
+GRUB_TEXT = f"""# Written by 'aurora-control privacy off'; 'aurora-control privacy on' removes it.
+GRUB_CMDLINE_LINUX="${{GRUB_CMDLINE_LINUX:+$GRUB_CMDLINE_LINUX }}{OPTION}"
+"""
 RESTORE_WAIT = 5  # seconds for the display driver at boot
 
 OK, FAILED, USAGE, NO_HARDWARE, NO_RIGHTS = range(5)
@@ -52,14 +66,115 @@ def save(name, state):
     return OK
 
 
-def restore():
+def set_privacy(name, value):
     try:
-        with open(os.path.join(STATE, 'notch'), encoding='ascii') as file:
-            state = file.read().strip()
+        with open(os.path.join(PRIVACY, name), 'w', encoding='ascii') as file:
+            file.write(value + '\n')
     except FileNotFoundError:
+        return fail('This system has no on-screen privacy indicator.', NO_HARDWARE)
+    except PermissionError:
+        return fail('The kernel refused the change until the next restart.', FAILED)
+    except OSError as error:
+        return fail(f'The kernel refused the change: {error.strerror}.', FAILED)
+    return OK
+
+
+def raise_mode():
+    """Turn the indicator on; the kernel takes raises only, so leave 1 and 2."""
+    try:
+        with open(os.path.join(PRIVACY, 'mode'), encoding='ascii') as file:
+            if file.read().strip() != '0':
+                return OK
+    except OSError:
+        return fail('This system has no on-screen privacy indicator.', NO_HARDWARE)
+    return set_privacy('mode', '1')
+
+
+def boot_commands(off):
+    """How this distribution sets a kernel option, or None if this program does not know."""
+    def there(path):
+        return os.path.exists(ROOT + path)
+    if there('/etc/NIXOS'):
+        return None
+    if there('/usr/bin/grubby') or there('/usr/sbin/grubby'):
+        return [['grubby', '--update-kernel=ALL', ('--args=' if off else '--remove-args=') + OPTION]]
+    if not there('/etc/default/grub.d'):
+        return None
+    if there('/usr/sbin/update-grub'):
+        return [['/usr/sbin/update-grub']]
+    commands = []
+    if there('/usr/lib/omarchy-aurora/limine-cmdline') and there('/usr/bin/limine-update'):
+        commands.append(['/usr/bin/limine-update'])
+    elif there('/usr/lib/aurora/aurora-limine-update'):
+        commands.append(['/usr/lib/aurora/aurora-limine-update'])
+    if there('/boot/grub/grub.cfg') and there('/usr/bin/grub-mkconfig'):
+        commands.append(['/usr/bin/grub-mkconfig', '-o', '/boot/grub/grub.cfg'])
+    return commands or None
+
+
+def set_boot_option(off):
+    commands = boot_commands(off)
+    if commands is None:
+        verb = 'Add' if off else 'Remove'
+        return fail(f"{verb} the kernel option '{OPTION}' yourself on this system, then restart. On NixOS: "
+                    f'boot.kernelParams = [ "{OPTION}" ];', FAILED)
+    path = ROOT + GRUB_FILE
+    drop_in = commands[0][0] != 'grubby'
+    try:
+        if drop_in and off:
+            with open(path, 'w', encoding='ascii') as file:
+                file.write(GRUB_TEXT)
+        elif drop_in:
+            if not os.path.exists(path):
+                return OK
+            os.unlink(path)
+        for command in commands:
+            subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError) as error:
+        return fail(f'Could not change the start options: {error}', FAILED)
+    return OK
+
+
+def privacy_off():
+    if not os.path.exists(os.path.join(PRIVACY, 'mode')):
+        return fail('This system has no on-screen privacy indicator.', NO_HARDWARE)
+    code = set_boot_option(True) or save('privacy', 'off')
+    if code == OK:
+        print('Takes effect after a restart.')
+    return code
+
+
+def privacy_on():
+    # The option first: on 'off', only it brings the indicator back for good.
+    code = set_boot_option(False) if saved('privacy') == 'off' else OK
+    return raise_mode() or code or save('privacy', 'on')
+
+
+def saved(name):
+    """The saved choice, None if there is none, '' if it cannot be read."""
+    try:
+        with open(os.path.join(STATE, name), encoding='ascii') as file:
+            return file.read().strip()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError):
+        return ''
+
+
+def restore():
+    code = OK
+    if saved('privacy') == 'on':
+        code = raise_mode()
+    style = saved('privacy-style')
+    if style in STYLES:
+        code = set_privacy('style', style) or code
+    return restore_notch() or code
+
+
+def restore_notch():
+    state = saved('notch')
+    if state is None:
         return OK  # no choice was made
-    except (OSError, UnicodeDecodeError) as error:
-        return fail(f'Cannot read the saved notch setting: {error}', FAILED)
     if state not in VALUES.values():
         return fail('The saved notch setting is not valid; ignored.', FAILED)
     deadline = time.monotonic() + RESTORE_WAIT
@@ -77,6 +192,12 @@ def main(args):
     if len(args) == 2 and args[0] == 'notch' and args[1] in VALUES:
         state = VALUES[args[1]]
         return apply_notch(state) or save('notch', state)
+    if args == ['privacy-on']:
+        return privacy_on()
+    if args == ['privacy-off']:
+        return privacy_off()
+    if len(args) == 2 and args[0] == 'privacy-style' and args[1] in STYLES:
+        return set_privacy('style', args[1]) or save('privacy-style', args[1])
     return fail('Wrong arguments.', USAGE)
 
 

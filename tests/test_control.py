@@ -24,7 +24,7 @@ def load(name):
     return module
 
 
-class ControlTest(unittest.TestCase):
+class FakeMac(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -60,6 +60,8 @@ class ControlTest(unittest.TestCase):
                 mock.patch.object(self.cli.os, 'geteuid', return_value=uid):
             return self.run_main(self.cli, *args)
 
+
+class NotchTest(FakeMac):
     def test_off_and_on(self):
         code, out, err = self.control('notch', 'off')
         self.assertEqual((code, err), (0, ''))
@@ -167,6 +169,123 @@ class ControlTest(unittest.TestCase):
         self.assertEqual(other.read_text(), 'shown\n')
 
 
+class PrivacyTest(FakeMac):
+    def setUp(self):
+        super().setUp()
+        self.kernel = self.root / 'parameters'
+        self.kernel.mkdir()
+        (self.kernel / 'mode').write_text('1\n')
+        (self.kernel / 'style').write_text('auto\n')
+        self.cli.PRIVACY = self.helper.PRIVACY = str(self.kernel)
+        self.next_start = self.root / 'state/privacy'
+        self.cli.NEXT_START = str(self.next_start)
+        self.system = self.root / 'system'
+        self.helper.ROOT = str(self.system)
+        self.ran = []
+
+    def there(self, *paths):
+        for path in paths:
+            file = self.system / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.touch()
+
+    def privacy(self, *args, **kwargs):
+        def run(command, **options):
+            self.ran.append(command)
+            return subprocess.CompletedProcess(command, 0)
+        # Both programs share the subprocess module: the command's fake wins inside control().
+        real = self.helper.subprocess
+        self.helper.subprocess = mock.Mock(run=run, CalledProcessError=real.CalledProcessError,
+                                           DEVNULL=real.DEVNULL)
+        self.addCleanup(setattr, self.helper, 'subprocess', real)
+        return self.control('privacy', *args, **kwargs)
+
+    def test_style(self):
+        code, out, _ = self.privacy('style', 'dot')
+        self.assertEqual((code, out), (0, 'Privacy indicator: on, style dot.\n'))
+        self.assertEqual((self.kernel / 'style').read_text(), 'dot\n')
+        self.assertEqual((self.root / 'state/privacy-style').read_text(), 'dot\n')
+        self.assertIn('* dot', self.privacy('style', 'list')[1])
+        self.assertEqual(self.privacy('style', 'none')[0], 2)
+        self.assertEqual(self.privacy('style')[0], 2)
+
+    def test_off_never_changes_the_running_kernel(self):
+        self.there('usr/bin/grubby')
+        code, out, _ = self.privacy('off')
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith(self.cli.PRIVACY_WARNING))
+        self.assertIn('Takes effect after a restart.', out)
+        self.assertIn('off after the next restart', out)
+        self.assertEqual((self.kernel / 'mode').read_text(), '1\n')
+        self.assertEqual(self.commands[0][2], 'privacy-off')
+        self.assertEqual(self.ran, [['grubby', '--update-kernel=ALL', '--args=capture_privacy.mode=0']])
+        self.assertEqual(self.privacy('on')[0], 0)
+        self.assertEqual(self.ran[1], ['grubby', '--update-kernel=ALL', '--remove-args=capture_privacy.mode=0'])
+        self.assertEqual(self.next_start.read_text(), 'on\n')
+
+    def test_off_refused(self):
+        self.there('usr/bin/grubby')
+        self.assertEqual(self.privacy('off', pkexec=126)[0], 4)
+        self.assertEqual(self.ran, [])
+        self.assertFalse(self.next_start.exists())
+
+    def test_grub_drop_in(self):
+        self.there('etc/default/grub.d/x', 'usr/sbin/update-grub')
+        drop_in = self.system / self.helper.GRUB_FILE.lstrip('/')
+        self.assertEqual(self.privacy('off')[0], 0)
+        shell = subprocess.run(['sh', '-c', f'GRUB_CMDLINE_LINUX=quiet; . {drop_in}; echo "$GRUB_CMDLINE_LINUX"'],
+                               capture_output=True, text=True)
+        self.assertEqual(shell.stdout, 'quiet capture_privacy.mode=0\n')
+        self.assertEqual(self.privacy('on')[0], 0)
+        self.assertFalse(drop_in.exists())
+        self.assertEqual(self.ran, [['/usr/sbin/update-grub']] * 2)
+
+    def test_boot_commands_of_arch_and_omarchy(self):
+        self.there('etc/default/grub.d/x', 'usr/lib/aurora/aurora-limine-update', 'boot/grub/grub.cfg',
+                   'usr/bin/grub-mkconfig')
+        grub = ['/usr/bin/grub-mkconfig', '-o', '/boot/grub/grub.cfg']
+        self.assertEqual(self.helper.boot_commands(True), [['/usr/lib/aurora/aurora-limine-update'], grub])
+        self.there('usr/lib/omarchy-aurora/limine-cmdline', 'usr/bin/limine-update')
+        self.assertEqual(self.helper.boot_commands(True), [['/usr/bin/limine-update'], grub])
+
+    def test_steps_where_the_option_cannot_be_set(self):
+        for marker in ('etc/NIXOS', 'etc/other'):
+            self.there(marker)
+            code, _, err = self.privacy('off')
+            self.assertEqual(code, 1)
+            self.assertIn("Add the kernel option 'capture_privacy.mode=0' yourself", err)
+            self.assertFalse(self.next_start.exists())
+
+    def test_on_raises_only(self):
+        (self.kernel / 'mode').write_text('0\n')
+        self.assertEqual(self.privacy('on')[:2], (0, 'Privacy indicator: on, style auto.\n'))
+        self.assertEqual((self.kernel / 'mode').read_text(), '1\n')
+        (self.kernel / 'mode').write_text('2\n')
+        self.assertEqual(self.privacy('on')[0], 0)
+        self.assertEqual((self.kernel / 'mode').read_text(), '2\n')
+
+    def test_restored_at_start(self):
+        self.saved.parent.mkdir()
+        (self.kernel / 'mode').write_text('0\n')
+        self.next_start.write_text('on\n')
+        (self.root / 'state/privacy-style').write_text('outline\n')
+        self.assertEqual(self.run_main(self.helper, 'restore'), (0, '', ''))
+        self.assertEqual((self.kernel / 'mode').read_text(), '1\n')
+        self.assertEqual((self.kernel / 'style').read_text(), 'outline\n')
+        self.next_start.write_text('off\n')
+        (self.root / 'state/privacy-style').write_text('/etc/passwd\n')
+        self.assertEqual(self.run_main(self.helper, 'restore')[0], 0)
+        self.assertEqual((self.kernel / 'mode').read_text(), '1\n')
+
+    def test_no_indicator_in_this_kernel(self):
+        self.cli.PRIVACY = self.helper.PRIVACY = str(self.root / 'absent')
+        for args in (['status'], ['on'], ['off'], ['style', 'dot'], ['style', 'list']):
+            self.assertEqual(self.privacy(*args)[0], 3, args)
+        self.assertEqual(self.commands, [])
+        self.assertEqual(self.run_main(self.helper, 'privacy-off')[0], 3)
+        self.assertEqual(self.run_main(self.helper, 'privacy-on')[0], 3)
+
+
 class InstallTest(unittest.TestCase):
     def install(self, prefix):
         directory = tempfile.TemporaryDirectory()
@@ -187,14 +306,16 @@ class InstallTest(unittest.TestCase):
                           (units / 'plasmalogin.service.d/zz-aurora-control.conf').read_text())
             self.assertTrue((units / 'graphical.target.wants/aurora-control-restore.service').is_file())
             policy = ET.parse(root / 'share/polkit-1/actions/org.aurorasilicon.control.policy')
-            notes = {n.get('key').rsplit('.', 1)[1]: n.text for n in policy.iter('annotate')}
-            self.assertEqual(notes, {'path': helper, 'argv1': 'notch'})
+            for action in policy.iter('action'):
+                notes = {n.get('key').rsplit('.', 1)[1]: n.text for n in action.iter('annotate')}
+                self.assertEqual(notes, {'path': helper, 'argv1': action.get('id').rsplit('.', 1)[1]})
 
     def test_only_the_person_at_the_mac_needs_no_password(self):
-        actions = ET.parse(CONTROL / 'org.aurorasilicon.control.policy').findall('action')
-        self.assertEqual([a.get('id') for a in actions], ['org.aurorasilicon.control.notch'])
-        self.assertEqual({d.tag: d.text for d in actions[0].find('defaults')},
-                         {'allow_any': 'auth_admin', 'allow_inactive': 'auth_admin', 'allow_active': 'yes'})
+        rights = {a.get('id').rsplit('.', 1)[1]: [d.text for d in a.find('defaults')]
+                  for a in ET.parse(CONTROL / 'org.aurorasilicon.control.policy').findall('action')}
+        free = ['auth_admin', 'auth_admin', 'yes']
+        self.assertEqual(rights, {'notch': free, 'privacy-on': free, 'privacy-style': free,
+                                  'privacy-off': ['auth_admin'] * 3})
 
     def test_the_plasma_drop_in_runs_after_the_one_that_hides_the_notch(self):
         root = self.install('/usr')
