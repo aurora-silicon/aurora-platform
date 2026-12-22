@@ -27,6 +27,7 @@ from pathlib import Path
 import re
 import select
 import shutil
+import stat
 import subprocess
 import sys
 import textwrap
@@ -356,6 +357,8 @@ def answered():
     except OSError:
         return None
     with os.fdopen(handle, 'rb') as file:
+        if not stat.S_ISREG(os.fstat(handle).st_mode):
+            return None
         return {b'yes': 'yes', b'no': 'no'}.get(file.read(8).strip())
 
 
