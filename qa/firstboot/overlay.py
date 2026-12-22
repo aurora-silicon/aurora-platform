@@ -288,6 +288,10 @@ q=/run/aurora-qa
 command -v python3 >/dev/null
 command -v pw-dump >/dev/null
 mkdir -p /etc/wireplumber/wireplumber.conf.d /usr/share/wireplumber/scripts/node /etc/dconf/db/local.d /etc/dconf/db/gdm.d
+# No network speakers: a mistake there would play in somebody's room.
+mkdir -p /etc/pipewire/pipewire.conf.d
+printf 'context.properties = {\n    module.raop = false\n}\n' > /etc/pipewire/pipewire.conf.d/90-aurora-qa-raop-off.conf
+chmod -R u=rwX,go=rX /etc/pipewire
 cp "$q/silence.conf" /etc/wireplumber/wireplumber.conf.d/99-zz-aurora-qa-mute.conf
 cp "$q/silence.lua" /usr/share/wireplumber/scripts/node/aurora-qa-mute.lua
 for db in local gdm; do
@@ -296,15 +300,15 @@ done
 dconf update
 chmod -R u=rwX,go=rX /etc/wireplumber /etc/dconf/db
 chmod 644 /usr/share/wireplumber/scripts/node/aurora-qa-mute.lua
-if command -v restorecon >/dev/null; then restorecon -RF /etc/wireplumber /etc/dconf/db /usr/share/wireplumber; fi
+if command -v restorecon >/dev/null; then restorecon -RF /etc/pipewire /etc/wireplumber /etc/dconf/db /usr/share/wireplumber; fi
 # Sound themes: unreadable for every user, whatever a program asks for.
 chmod 000 /usr/share/sounds
 touch "$q/silent"
 '''
 
 # Follows every user's PipeWire. A stream linked to a running, unmuted output ends
-# the boot. A new output exists unmuted for a few ms before WirePlumber mutes it;
-# WirePlumber also makes the links, and only after that.
+# the boot, and so does a network speaker. A new output is unmuted for a few ms
+# until WirePlumber mutes it; WirePlumber links streams only after that.
 SILENCE_WATCH_PY = r'''import glob, json, os, subprocess, threading, time
 RUN = "/run/aurora-qa"
 lock = threading.Lock()
@@ -313,6 +317,12 @@ lock = threading.Lock()
 def say(text):
     with lock, open(RUN + "/audio-watch.txt", "a") as f:
         f.write("%.2f %s\n" % (time.monotonic(), text))
+
+
+def loud(text):
+    say(text)
+    open(RUN + "/unmuted", "w").close()
+    subprocess.run(["systemctl", "--no-block", "stop", "display-manager.service"])
 
 
 def check(sock, nodes, batch):
@@ -340,13 +350,14 @@ def check(sock, nodes, batch):
         if now != node.get("said"):
             node["said"] = now
             say("%s %s %s state=%s mute=%s vol=%s" % (sock, node["class"], node.get("name"), *now))
+    for node in nodes.values():
+        if node.get("class") == "Audio/Sink" and str(node.get("name")).startswith("raop_sink."):
+            return loud("NETWORK OUTPUT %s %s" % (sock, node["name"]))
     for link in [n for n in nodes.values() if "into" in n]:
         node = nodes.get(link["into"]) or {}
         if node.get("class") == "Audio/Sink" and node.get("state") == "running" and node.get("mute") is not True:
             source = (nodes.get(link["from"]) or {}).get("name")
-            say("UNMUTED %s %s played by %s" % (sock, node.get("name"), source))
-            open(RUN + "/unmuted", "w").close()
-            subprocess.run(["systemctl", "--no-block", "stop", "display-manager.service"])
+            loud("UNMUTED %s %s played by %s" % (sock, node.get("name"), source))
             return
 
 

@@ -405,6 +405,10 @@ class QaLoginTests(unittest.TestCase):
             ns["check"]("s", {}, [link, node("running", False)])
             self.assertTrue((Path(tmp) / "unmuted").exists())
             run.assert_called_once()
+            airplay = node("suspended", True)
+            airplay["info"]["props"]["node.name"] = "raop_sink.x"
+            ns["check"]("s", {}, [airplay])
+            self.assertIn("NETWORK OUTPUT", (Path(tmp) / "audio-watch.txt").read_text())
 
     def _autologin(self, mode: str) -> tuple[int, str, str]:
         body = COLLECTOR_SH[COLLECTOR_SH.index("qa_autologin() {"):COLLECTOR_SH.index("qa_has_session() {")]
