@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Aurora Silicon</vendor>
+  <vendor_url>https://github.com/aurora-silicon/aurora-platform</vendor_url>
+  <!-- Whoever sits at the Mac may switch the notch; the helper takes only on
+       and off. Anyone else, for example over ssh, needs an administrator. -->
+  <action id="org.aurorasilicon.control.notch">
+    <description>Show or hide the notch area of the built-in screen</description>
+    <message>Authentication is required to change the notch setting</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/aurora/aurora-control-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">notch</annotate>
+  </action>
+</policyconfig>

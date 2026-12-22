@@ -5,7 +5,7 @@ SYSCONFDIR ?= /etc
 LOCALSTATEDIR ?= /var
 SELINUX_DEVEL ?= /usr/share/selinux/devel/Makefile
 
-install: install-common install-dracut install-mkinitcpio install-power install-qos install-charge-full-now install-gamemode install-secboot install-secboot-mkinitcpio install-usb-gadget install-cec
+install: install-common install-dracut install-mkinitcpio install-power install-qos install-charge-full-now install-gamemode install-secboot install-secboot-mkinitcpio install-usb-gadget install-cec install-control
 
 install-common:
 	install -Dm755 libexec/aurora-initrd-root $(DESTDIR)$(LIBDIR)/aurora/aurora-initrd-root
@@ -133,6 +133,22 @@ install-cec:
 	install -Dm644 cec/aurora-cec-sleep.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-cec-sleep.service
 	install -Dm644 cec/70-aurora-cec.rules $(DESTDIR)$(LIBDIR)/udev/rules.d/70-aurora-cec.rules
 	install -Dm644 cec/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-cec/README.md
+
+# aurora-control: settings of this Mac, today the notch (control/README.md).
+# Nothing to enable: the restore unit runs only after a choice was made.
+install-control:
+	install -Dm755 control/aurora-control $(DESTDIR)$(PREFIX)/bin/aurora-control
+	install -Dm755 control/aurora-control-helper $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-control-helper
+	install -Dm644 control/org.aurorasilicon.control.policy $(DESTDIR)$(PREFIX)/share/polkit-1/actions/org.aurorasilicon.control.policy
+	install -Dm644 control/aurora-control-restore.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-control-restore.service
+	install -dm755 $(DESTDIR)$(LIBDIR)/systemd/system/graphical.target.wants
+	ln -sfn ../aurora-control-restore.service $(DESTDIR)$(LIBDIR)/systemd/system/graphical.target.wants/aurora-control-restore.service
+	install -Dm644 control/aurora-control-plasmalogin.conf $(DESTDIR)$(LIBDIR)/systemd/system/plasmalogin.service.d/zz-aurora-control.conf
+	install -Dm644 control/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-control/README.md
+	sed -i 's|/usr/libexec/aurora|$(PREFIX)/libexec/aurora|g' $(DESTDIR)$(PREFIX)/bin/aurora-control \
+		$(DESTDIR)$(PREFIX)/share/polkit-1/actions/org.aurorasilicon.control.policy \
+		$(DESTDIR)$(LIBDIR)/systemd/system/aurora-control-restore.service \
+		$(DESTDIR)$(LIBDIR)/systemd/system/plasmalogin.service.d/zz-aurora-control.conf
 
 # Optional, not part of install: Thunderbolt/USB4 NVIDIA eGPU bring-up and
 # session environment selection (egpu/README.md). Packaged opt-in so default
