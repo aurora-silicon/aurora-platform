@@ -420,11 +420,14 @@ class QaLoginTests(unittest.TestCase):
             ns["check"]("s", {}, [airplay])
             self.assertIn("NETWORK OUTPUT", (Path(tmp) / "audio-watch.txt").read_text())
 
-    def _autologin(self, mode: str) -> tuple[int, str, str]:
+    def _autologin(self, mode: str, link: Path | None = None) -> tuple[int, str, str]:
         body = COLLECTOR_SH[COLLECTOR_SH.index("qa_autologin() {"):COLLECTOR_SH.index("qa_has_session() {")]
         with tempfile.TemporaryDirectory() as tmp:
             conf = Path(tmp) / "custom.conf"
-            conf.write_text("# keep\n[daemon]\nWaylandEnable=true\n\n[security]\n")
+            if link:
+                conf.symlink_to(link)
+            else:
+                conf.write_text("# keep\n[daemon]\nWaylandEnable=true\n\n[security]\n")
             for old, new in (("/etc/gdm/custom.conf", str(conf)), ("/run/", f"{tmp}/run/")):
                 body = body.replace(old, new)
             (Path(tmp) / "run/aurora-qa").mkdir(parents=True)
@@ -441,6 +444,35 @@ qa_autologin"""], capture_output=True, text=True)
         self.assertIn("[daemon]\nInitialSetupEnable=false\nAutomaticLoginEnable=true\nAutomaticLogin=fbqa\n"
                       "WaylandEnable=true\n", text)
         self.assertTrue(text.startswith("# keep\n") and "[security]" in text)
+
+    def test_autologin_replaces_a_link_into_the_nixos_store(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stored = Path(tmp) / "store.conf"
+            stored.write_text("")
+            rc, _, text = self._autologin("0", link=stored)
+            self.assertEqual((rc, stored.read_text()), (0, ""))
+            self.assertTrue(text.startswith("[daemon]\n") and "AutomaticLogin=fbqa\n" in text)
+
+    def test_silence_makes_nixos_store_directories_editable(self) -> None:
+        from qa.firstboot.overlay import SILENCE_SH
+
+        body = SILENCE_SH[SILENCE_SH.index("editable() {"):SILENCE_SH.index("\nschemas=")]
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp).resolve() / "store"
+            (store / "pkg").mkdir(parents=True)
+            (store / "pkg/a.conf").write_text("a")
+            (store / "pkg").chmod(0o555)
+            (Path(tmp) / "etc").symlink_to(store / "pkg")
+            (Path(tmp) / "plain").mkdir()
+            res = subprocess.run(["sh", "-euc", f"""q={tmp}/run; store={store}
+mount() {{ echo "$@"; }}
+{body}
+for d in {tmp}/etc {tmp}/plain {tmp}/missing; do editable "$d"; done"""], capture_output=True, text=True)
+            self.assertEqual((res.returncode, res.stderr), (0, ""))
+            option, copy, target = res.stdout.split()
+            self.assertEqual((option, target), ("--bind", str(store / "pkg")))
+            (Path(copy) / "b.conf").write_text("b")
+            self.assertEqual((Path(copy) / "a.conf").read_text(), "a")
 
     def test_never_logs_in_while_sounds_can_play(self) -> None:
         rc, calls, text = self._autologin("1")

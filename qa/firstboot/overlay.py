@@ -285,32 +285,67 @@ SILENCE_SH = r'''#!/bin/sh
 set -eu
 export PATH=/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 q=/run/aurora-qa
+store=/nix/store
+# NixOS: programs read these files from the read-only store. Put an editable copy
+# over a store directory until the next boot.
+editable() {
+  [ -d "$1" ] || return 0
+  d=$(readlink -f "$1")
+  case "$d" in "$store"/*) ;; *) return 0 ;; esac
+  c=$q/store/$(printf %s "$d" | cksum | cut -d' ' -f1)
+  mkdir -p "$c"
+  cp -a "$d/." "$c/"
+  chmod -R u+w "$c"
+  mount --bind "$c" "$d"
+}
+schemas=/usr/share/glib-2.0/schemas
+scripts=/usr/share/wireplumber/scripts/node
+sounds=/usr/share/sounds
+if [ -d "$store" ]; then
+  mkdir -p "$q/bin" "$q/no-sounds"
+  for f in "$store"/*-python3-3*/bin/python3; do ln -sf "$f" "$q/bin/python3"; done
+  PATH=$q/bin:$PATH
+  scripts=$(echo "$store"/*-wireplumber-*/share/wireplumber/scripts/node)
+  schemas=$(echo "$store"/*-gnome-gsettings-overrides/share/gsettings-schemas/*/glib-2.0/schemas)
+  sounds=
+  chmod 000 "$q/no-sounds"
+  for d in "$store"/*/share/sounds; do
+    [ ! -d "$d" ] || [ -L "$d" ] || mount --bind "$q/no-sounds" "$d"
+  done
+  for d in /etc/pipewire /etc/pipewire/pipewire.conf.d $scripts; do editable "$d"; done
+  if [ -d "$schemas" ]; then
+    export NIX_GSETTINGS_OVERRIDES_DIR="$schemas"
+    editable "$schemas"
+  fi
+fi
 command -v python3 >/dev/null
 command -v pw-dump >/dev/null
-mkdir -p /etc/wireplumber/wireplumber.conf.d /usr/share/wireplumber/scripts/node
+mkdir -p /etc/wireplumber/wireplumber.conf.d $scripts
 # No network speakers: a mistake there would play in somebody's room.
 mkdir -p /etc/pipewire/pipewire.conf.d
 printf 'context.properties = {\n    module.raop = false\n}\n' > /etc/pipewire/pipewire.conf.d/90-aurora-qa-raop-off.conf
 chmod -R u=rwX,go=rX /etc/pipewire
 cp "$q/silence.conf" /etc/wireplumber/wireplumber.conf.d/99-zz-aurora-qa-mute.conf
-cp "$q/silence.lua" /usr/share/wireplumber/scripts/node/aurora-qa-mute.lua
+for d in $scripts; do
+  cp "$q/silence.lua" "$d/aurora-qa-mute.lua"
+  chmod 644 "$d/aurora-qa-mute.lua"
+done
 # GNOME's event sounds, off as the schema default: distros name their dconf databases differently.
-schemas=/usr/share/glib-2.0/schemas
 if [ -e "$schemas/org.gnome.desktop.sound.gschema.xml" ]; then
-  printf '[org.gnome.desktop.sound]\nevent-sounds=false\n' > "$schemas/zz-aurora-qa.gschema.override"
-  for c in glib-compile-schemas /usr/lib/*/glib-2.0/glib-compile-schemas /usr/libexec/glib-2.0/glib-compile-schemas; do
+  printf '[org.gnome.desktop.sound]\nevent-sounds=false\n' > "$schemas/zzz-aurora-qa.gschema.override"
+  for c in glib-compile-schemas /usr/lib/*/glib-2.0/glib-compile-schemas /usr/libexec/glib-2.0/glib-compile-schemas \
+    "$store"/*-glib-2*/bin/glib-compile-schemas; do
     command -v "$c" >/dev/null || continue
     "$c" "$schemas"
     break
   done
-  chmod 644 "$schemas/zz-aurora-qa.gschema.override" "$schemas/gschemas.compiled"
+  chmod 644 "$schemas/zzz-aurora-qa.gschema.override" "$schemas/gschemas.compiled"
   [ "$(GSETTINGS_BACKEND=memory gsettings get org.gnome.desktop.sound event-sounds)" = false ]
 fi
 chmod -R u=rwX,go=rX /etc/wireplumber
-chmod 644 /usr/share/wireplumber/scripts/node/aurora-qa-mute.lua
 if command -v restorecon >/dev/null; then restorecon -RF /etc/pipewire /etc/wireplumber /usr/share/wireplumber /usr/share/glib-2.0/schemas; fi
 # Sound themes: unreadable for every user, whatever a program asks for.
-chmod 000 /usr/share/sounds
+[ -z "$sounds" ] || chmod 000 "$sounds"
 touch "$q/silent"
 '''
 
@@ -511,7 +546,7 @@ After=aurora-qa-silence.service
 Requires=aurora-qa-silence.service
 
 [Service]
-Environment=PATH=/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=/run/aurora-qa/bin:/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/env python3 -I /run/aurora-qa/silence-watch.py
 EOF
   for u in display-manager.service systemd-user-sessions.service; do
@@ -549,7 +584,7 @@ ln -sf ../aurora-qa-watchdog.timer /run/systemd/system/timers.target.wants/auror
 
 COLLECTOR_SH = r'''#!/bin/sh
 set -u
-export PATH=/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH=/run/aurora-qa/bin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 WATCHDOG_MODE=0
 if [ "${1:-}" = "--watchdog" ]; then
@@ -739,13 +774,15 @@ topbar_state() {
     --object-path /org/gnome/Shell --method org.gnome.Shell.Extensions.GetExtensionInfo "$TOPBAR_UUID" \
     | sed -n "s/.*'state': <\([0-9.]*\)>.*/\1/p" | head -n 1 | cut -d. -f1
 }
+# NixOS starts gnome-shell through a wrapper, under a cut-off name.
+shell_pids() { pgrep "$@" -x 'gnome-shell|\.gnome-shell-wr' 2>/dev/null; }
 # Every running gnome-shell as mode:user:state in TOPBAR_SHELLS.
 topbar_scan() {
   # A shell enables extensions a moment after it maps; give them 20 s.
   n=0
   while :; do
     TOPBAR_SHELLS=""; all=1; first=""
-    for p in $(pgrep -x gnome-shell 2>/dev/null); do
+    for p in $(shell_pids); do
       st=$(topbar_state "$p" || true)
       [ "$st" = 1 ] || all=0
       mode=$(topbar_mode "$p")
@@ -785,7 +822,13 @@ qa_autologin() {
   for f in /etc/gdm/custom.conf /etc/gdm3/custom.conf /etc/gdm3/daemon.conf; do
     [ -f "$f" ] && { conf=$f; break; }
   done
-  [ -n "$conf" ] && grep -q '^\[daemon\]' "$conf" || return 1
+  [ -n "$conf" ] || return 1
+  if [ -L "$conf" ]; then
+    # NixOS: a link into the read-only store, which the next boot puts back.
+    { cat "$conf"; grep -q '^\[daemon\]' "$conf" || printf '[daemon]\n'; } > /run/aurora-qa/gdm.conf
+    rm -f "$conf" && cat /run/aurora-qa/gdm.conf > "$conf"
+  fi
+  grep -q '^\[daemon\]' "$conf" || return 1
   sed '/^\[daemon\]/a InitialSetupEnable=false\nAutomaticLoginEnable=true\nAutomaticLogin='"$QA_USER" \
     "$conf" > /run/aurora-qa/gdm.conf && cat /run/aurora-qa/gdm.conf > "$conf"
   # GDM logs in automatically only on its first start in a boot.
@@ -794,7 +837,7 @@ qa_autologin() {
   systemctl start display-manager.service
 }
 qa_has_session() {
-  for p in $(pgrep -u "$QA_USER" -x gnome-shell 2>/dev/null); do return 0; done
+  for p in $(shell_pids -u "$QA_USER"); do return 0; done
   return 1
 }
 if [ "$WATCHDOG_MODE" = 0 ] && [ "$LOGIN" = 1 ] && [ "$BOOT_NUM" = 1 ]; then
@@ -917,10 +960,10 @@ DM_PROCS=$(ps -eo comm= 2>/dev/null | grep -E '^(sddm|plasmalogin|plasma-login|g
 
 # Top bar: helpers are above, next to the login step.
 first=""
-if [ -n "$(pgrep -x gnome-shell 2>/dev/null)" ]; then
+if [ -n "$(shell_pids)" ]; then
   topbar_scan
   [ -z "$TOPBAR_GREETER_SHELLS" ] || TOPBAR_SHELLS="$TOPBAR_GREETER_SHELLS,$TOPBAR_SHELLS"
-  [ -n "$first" ] || first=$(pgrep -x gnome-shell 2>/dev/null | head -n 1)
+  [ -n "$first" ] || first=$(shell_pids | head -n 1)
   if [ -n "$first" ]; then
     TOPBAR_FIRST_ENABLED=$(topbar_as_shell "$first" gsettings get org.gnome.shell enabled-extensions | tr -d '\n' || true)
     TOPBAR_FIRST_DISABLE_USER=$(topbar_as_shell "$first" gsettings get org.gnome.shell disable-user-extensions | tr -d '\n' || true)
