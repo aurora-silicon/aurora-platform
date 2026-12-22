@@ -802,7 +802,16 @@ def build_test_disk(
             f'size={root_mib}M, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, uuid={root_partuuid}, name="AURORA_ROOT"\n'
             f'size={qa_out_mib}M, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, uuid={qa_partuuid}, name="AURORA_QA_OUT"\n'
         )
-        run_cmd(["sfdisk", "--wipe", "always", loop_dev], input_text=sfdisk_script, sudo=True, capture=True)
+        for attempt in range(5):  # the disk node can still be busy from the read-only look at the image just before
+            try:
+                run_cmd(["sfdisk", "--wipe", "always", loop_dev], input_text=sfdisk_script, sudo=True, capture=True)
+                break
+            except subprocess.CalledProcessError as err:
+                print(f"[firstboot-qa] sfdisk on {loop_dev} failed: {(err.stderr or '').strip()[-400:]}", flush=True)
+                if attempt == 4:
+                    raise
+                run_cmd(["udevadm", "settle", "--timeout=30"], sudo=True, check=False)
+                time.sleep(3)
         run_cmd(["partprobe", loop_dev], sudo=True, check=False)
         run_cmd(["udevadm", "settle", "--timeout=30"], sudo=True, check=False)
 
