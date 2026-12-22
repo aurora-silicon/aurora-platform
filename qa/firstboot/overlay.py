@@ -302,7 +302,9 @@ chmod 000 /usr/share/sounds
 touch "$q/silent"
 '''
 
-# Follows every user's PipeWire. An output that runs unmuted ends the boot.
+# Follows every user's PipeWire. A stream linked to a running, unmuted output ends
+# the boot. A new output exists unmuted for a few ms before WirePlumber mutes it;
+# WirePlumber also makes the links, and only after that.
 SILENCE_WATCH_PY = r'''import glob, json, os, subprocess, threading, time
 RUN = "/run/aurora-qa"
 lock = threading.Lock()
@@ -319,6 +321,9 @@ def check(sock, nodes, batch):
             nodes.pop(obj.get("id"), None)
             continue
         info = obj["info"]
+        if "input-node-id" in info:
+            nodes[obj["id"]] = {"into": info["input-node-id"], "from": info.get("output-node-id")}
+            continue
         node = nodes.setdefault(obj["id"], {})
         props = info.get("props") or {}
         for key, name in (("class", "media.class"), ("name", "node.name")):
@@ -335,10 +340,14 @@ def check(sock, nodes, batch):
         if now != node.get("said"):
             node["said"] = now
             say("%s %s %s state=%s mute=%s vol=%s" % (sock, node["class"], node.get("name"), *now))
-        if node["class"] == "Audio/Sink" and node.get("state") == "running" and node.get("mute") is not True:
-            say("UNMUTED %s %s" % (sock, node.get("name")))
+    for link in [n for n in nodes.values() if "into" in n]:
+        node = nodes.get(link["into"]) or {}
+        if node.get("class") == "Audio/Sink" and node.get("state") == "running" and node.get("mute") is not True:
+            source = (nodes.get(link["from"]) or {}).get("name")
+            say("UNMUTED %s %s played by %s" % (sock, node.get("name"), source))
             open(RUN + "/unmuted", "w").close()
             subprocess.run(["systemctl", "--no-block", "stop", "display-manager.service"])
+            return
 
 
 def follow(sock):

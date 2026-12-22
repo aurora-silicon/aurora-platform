@@ -383,23 +383,26 @@ class QaLoginTests(unittest.TestCase):
                                        require_silent=True)
             self.assertEqual(any("silence not proven" in f for f in res.failures), not ok)
 
-    def test_audio_watch_flags_only_a_running_unmuted_output(self) -> None:
+    def test_audio_watch_flags_only_a_stream_into_an_unmuted_output(self) -> None:
         from unittest import mock
         from qa.firstboot.overlay import SILENCE_WATCH_PY
 
         def node(state, mute, cls="Audio/Sink"):
-            return [{"id": 5, "info": {"state": state, "props": {"media.class": cls, "node.name": "x"},
-                                       "params": {"Props": [{"mute": mute, "channelVolumes": [0.027]}]}}}]
+            return {"id": 5, "info": {"state": state, "props": {"media.class": cls, "node.name": "x"},
+                                      "params": {"Props": [{"mute": mute, "channelVolumes": [0.027]}]}}}
 
+        link = {"id": 9, "info": {"output-node-id": 7, "input-node-id": 5}}
+        gone = {"id": 9, "info": None}
         with tempfile.TemporaryDirectory() as tmp, mock.patch("subprocess.run") as run:
             ns = {"__name__": "watch"}
             exec(SILENCE_WATCH_PY, ns)
             ns["RUN"] = tmp
             nodes: dict = {}
-            for batch in (node("suspended", False), node("running", True), node("running", False, "Audio/Sink/Internal")):
+            for batch in ([node("running", False)], [node("running", True), link], [node("suspended", False)],
+                          [gone, node("running", False)], [node("running", False, "Audio/Sink/Internal"), link]):
                 ns["check"]("s", nodes, batch)
             self.assertFalse((Path(tmp) / "unmuted").exists())
-            ns["check"]("s", {}, node("running", False))
+            ns["check"]("s", {}, [link, node("running", False)])
             self.assertTrue((Path(tmp) / "unmuted").exists())
             run.assert_called_once()
 
