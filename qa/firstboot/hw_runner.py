@@ -748,7 +748,13 @@ def run_hw_qa(
                              cable_reboot_ready=cable_reboot_ready)
     backing = _select_backing(host, run_id)
 
-    loop_mod, losetup_bin = extract_hw_helpers(info.root_img, work_dir / "hw-modules")
+    boot1_artifacts = extract_boot_artifacts(
+        info.boot_img,
+        work_dir / "boot1-artifacts",
+        esp_dir=info.esp_dir,
+        fallback_root_uuid=info.image_root_uuid,
+    )
+    loop_mod, losetup_bin = extract_hw_helpers(info.root_img, work_dir / "hw-modules", boot1_artifacts.kernel)
     spinner_bin = build_spinner_sampler(work_dir / "hw-modules" / "aurora-qa-spinner")
     overlay_cpio = build_qa_overlay_cpio(
         work_dir / "qa-overlay-hw.cpio",
@@ -757,12 +763,6 @@ def run_hw_qa(
         extra_files=initrd_files,
         extra_modules=[loop_mod] if loop_mod else None,
         extra_bins=[b for b in (losetup_bin, spinner_bin) if b],
-    )
-    boot1_artifacts = extract_boot_artifacts(
-        info.boot_img,
-        work_dir / "boot1-artifacts",
-        esp_dir=info.esp_dir,
-        fallback_root_uuid=info.image_root_uuid,
     )
     boot1_initrd = concat_initrd(boot1_artifacts.initrd, overlay_cpio, work_dir / "initrd-b1.img")
 

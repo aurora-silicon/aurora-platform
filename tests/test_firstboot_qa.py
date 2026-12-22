@@ -152,6 +152,31 @@ class HardwareReportTests(unittest.TestCase):
         self.assertIn("no qa-report", _abnormal(state, stale, 60, 240, 2))
 
 
+class KernelModuleTests(unittest.TestCase):
+    def test_an_updated_system_gets_the_module_of_the_kernel_it_starts(self) -> None:
+        from qa.firstboot.payload import _module_for_kernel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kernel = Path(tmp) / "vmlinuz"
+            kernel.write_bytes(b"\0Linux version 7.3.0-new (builder) \0")
+            nix = []
+            for build in ("old", "new"):
+                m = Path(tmp) / build / "lib/modules/7.3.0/kernel/drivers/block/loop.ko"
+                m.parent.mkdir(parents=True)
+                m.write_bytes(f"\0vermagic=7.3.0-{build} SMP\0".encode())
+                nix.append(m)
+            self.assertEqual(_module_for_kernel(nix, kernel), nix[1])
+            self.assertEqual(_module_for_kernel(nix[:1], kernel), nix[0])
+            self.assertEqual(_module_for_kernel(nix, None), nix[0])
+            packed = []
+            for release in ("7.3.0-a", "7.3.0-new"):
+                m = Path(tmp) / f"root/lib/modules/{release}/kernel/drivers/block/loop.ko.xz"
+                m.parent.mkdir(parents=True)
+                m.write_bytes(b"packed")
+                packed.append(m)
+            self.assertEqual(_module_for_kernel(packed, kernel), packed[1])
+
+
 class SpinnerPixelTests(unittest.TestCase):
     REPORT = HardwareReportTests.REPORT
 

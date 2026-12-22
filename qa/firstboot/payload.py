@@ -1177,7 +1177,25 @@ print(f"Patched {patched} superblock(s) with CHANGING_FSID_V2")
         run_cmd(["losetup", "-d", loop_dev], sudo=True, check=False)
 
 
-def extract_hw_helpers(root_img: Path, out_dir: Path) -> tuple[Path | None, Path | None]:
+def _module_for_kernel(modules: list[Path], kernel: Path | None) -> Path:
+    """The one of modules that kernel can load; an updated system holds several kernels.
+
+    NixOS names the module folder of two builds of one version alike, so the
+    module's own vermagic decides and the folder name is only the fallback.
+    """
+    if kernel is not None and len(modules) > 1:
+        found = re.search(rb"Linux version (\S+) ", kernel.read_bytes())
+        release = found.group(1) if found else b""
+        for module in modules if release else []:
+            if b"vermagic=" + release + b" " in module.read_bytes():
+                return module
+        for module in modules if release else []:
+            if f"/lib/modules/{release.decode()}/" in str(module):
+                return module
+    return modules[0]
+
+
+def extract_hw_helpers(root_img: Path, out_dir: Path, kernel: Path | None = None) -> tuple[Path | None, Path | None]:
     """Extract loop.ko* and util-linux losetup from root.img for real-Mac initrds.
 
     ALARM/Omarchy (mkinitcpio) ship busybox losetup (no --sector-size/--partscan)
@@ -1204,7 +1222,7 @@ def extract_hw_helpers(root_img: Path, out_dir: Path) -> tuple[Path | None, Path
         for pat in mod_patterns:
             matches = sorted(mnt.glob(pat))
             if matches:
-                src = matches[0]
+                src = _module_for_kernel(matches, kernel)
                 loop_dst = out_dir / src.name
                 _copy_file_sudo(src, loop_dst)
                 break
