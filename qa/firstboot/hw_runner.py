@@ -409,8 +409,8 @@ def _qa_login(profile: str) -> bool:
 
 
 def _silent(profile: str) -> bool:
-    """Rows in which speakerguardd can open the speakers run muted and prove it."""
-    return _qa_login(profile) or _require_speakers()
+    """Rows in which speakerguardd can open the speakers run muted and prove it. AURORA_QA_SILENT=1 asks for it."""
+    return _qa_login(profile) or _require_speakers() or os.environ.get("AURORA_QA_SILENT", "0") == "1"
 
 
 def _require_speakers() -> bool:

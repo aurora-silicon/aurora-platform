@@ -371,6 +371,8 @@ class QaLoginTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AURORA_QA_LOGIN": "1"}, clear=True):
             self.assertTrue(_qa_login("fedora-gnome") and _silent("fedora-gnome"))
             self.assertFalse(_qa_login("fedora-kde") or _silent("fedora-kde"))
+        with mock.patch.dict(os.environ, {"AURORA_QA_SILENT": "1"}, clear=True):
+            self.assertTrue(_silent("omarchy-hyprland") and not _require_speakers())
         with mock.patch.dict(os.environ, {"AURORA_QA_REQUIRE_SPEAKERS": "1"}, clear=True):
             self.assertTrue(_require_speakers() and _silent("fedora-kde"))
         with mock.patch.dict(os.environ, clear=True):
