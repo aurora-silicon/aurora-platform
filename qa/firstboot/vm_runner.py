@@ -155,7 +155,7 @@ def _boot_vm_once(
 
     kvm = os.uname().machine == "aarch64" and os.access("/dev/kvm", os.R_OK | os.W_OK)
     accel = "kvm" if kvm else "tcg"
-    cpu = "host" if kvm else "max"
+    cpu = "host" if kvm else os.environ.get("AURORA_QA_VM_CPU") or "max"
 
     qemu_base = [
         "qemu-system-aarch64",

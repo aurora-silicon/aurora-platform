@@ -41,6 +41,11 @@ on:
     types: [firstboot-qa-payload]
   workflow_dispatch:
     inputs:
+      cpu:
+        description: Emulated processor for QEMU (empty = max)
+        required: false
+        type: string
+        default: ''
       profile:
         description: Profile to test
         type: choice
@@ -181,6 +186,7 @@ jobs:
           QA_REPO: ${{ steps.target.outputs.repo }}
           QA_TAG: ${{ steps.target.outputs.tag }}
           QA_POWERCUT: ${{ steps.target.outputs.powercut }}
+          AURORA_QA_VM_CPU: ${{ github.event.inputs.cpu }}
           QA_INJECT_PLATFORM: ${{ steps.target.outputs.inject_platform }}
         run: |
           set -euo pipefail
@@ -195,8 +201,9 @@ jobs:
             # TCG on a hosted runner: slow device probing, and too slow to
             # capture the splash spinner animating reliably. Lab-Mac runs
             # read the screen back and fail on a still spinner.
-            --extra-cmdline systemd.default_device_timeout_sec=300
+            --extra-cmdline "systemd.default_device_timeout_sec=300 systemd.journald.forward_to_console=1"
             --no-plymouth-animation
+            --keep-disks
           )
           if [[ -n "$QA_REPO" ]]; then
             args+=(--repo "$QA_REPO")
@@ -217,6 +224,19 @@ jobs:
             cat "$RUNNER_TEMP/matrix.md"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # A start that hung wrote no report; its journal and crash dumps say why.
+      - name: Keep the journal of a failed start
+        if: failure()
+        run: |
+          set -x
+          disk=$(ls "$RUNNER_TEMP"/firstboot-qa/*.raw | head -1)
+          loop=$(sudo losetup --find --show --partscan --read-only --sector-size 4096 "$disk"); sudo udevadm settle; lsblk -f "$loop"
+          out="$RUNNER_TEMP/firstboot-qa/phase1-boot1/guest"; mkdir -p "$out" /tmp/guestroot
+          sudo mount -o ro,subvol=root,rescue=nologreplay "${loop}p3" /tmp/guestroot || sudo mount -o ro,rescue=nologreplay "${loop}p3" /tmp/guestroot
+          sudo cp -a /tmp/guestroot/var/log/journal "$out/" || true
+          sudo cp -a /tmp/guestroot/var/lib/systemd/coredump "$out/" || true
+          sudo chown -R "$USER" "$out"; du -sh "$out"; rm -f "$disk"
+
       - name: Upload first-boot QA evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -226,6 +246,7 @@ jobs:
           path: |
             ${{ runner.temp }}/firstboot-qa/vm-qa-result.json
             ${{ runner.temp }}/firstboot-qa/*/serial-*.log
+            ${{ runner.temp }}/firstboot-qa/phase1-boot1/guest/**
             ${{ runner.temp }}/firstboot-qa/*/qa-out-*/qa-report.json
             ${{ runner.temp }}/firstboot-qa/*/qa-out-*/units.txt
             ${{ runner.temp }}/firstboot-qa/*/qa-out-*/journal.log
