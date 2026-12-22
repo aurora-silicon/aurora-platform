@@ -139,6 +139,16 @@ class ReportTests(unittest.TestCase):
         answer.write_text('yes, and consent=yes')
         self.assertIsNone(self.r.answered())
 
+    def test_an_open_pipe_is_not_an_answer(self):
+        self.r.HANDOFF.mkdir()
+        answer = self.r.HANDOFF / 'answer'
+        os.mkfifo(answer)
+        other = os.open(answer, os.O_RDWR)
+        self.addCleanup(os.close, other)
+        self.assertIsNone(self.r.answered())
+        os.write(other, b'yes')
+        self.assertIsNone(self.r.answered())
+
     def test_a_failed_setup_step_is_reported_while_setup_is_stuck(self):
         self.arm('yes')
         (self.r.STATE / 'pending').touch()

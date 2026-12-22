@@ -118,13 +118,17 @@ def change(command):
             'force-' + name for name in KEYS}:
         raise ValueError('Invalid trackpad setting')
 
-    # The package owns the lock directory. Serialize user changes with
-    # boot and rebind so replay cannot overwrite a newer preference.
+    # The package owns the state directory. Serialize user changes with
+    # boot and rebind so replay cannot overwrite a newer preference. The lock
+    # is a file only root can open: the directory itself is open to everyone.
     fd = os.open(STATE, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         directory = os.fstat(fd)
         if directory.st_uid != os.geteuid() or directory.st_mode & 0o022:
             raise OSError('Unsafe trackpad state directory')
+        lock = os.open('lock', os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        os.close(fd)
+        fd = lock
         fcntl.flock(fd, fcntl.LOCK_EX)
         if command == '--restore':
             restore()
