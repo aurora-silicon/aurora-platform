@@ -584,9 +584,13 @@ if [ -n "$(pgrep -x gnome-shell 2>/dev/null)" ]; then
     # Only the schema search path comes from the shell (NixOS keeps schemas off /usr).
     h=$( [ -n "$first" ] && topbar_env "$first" HOME )
     dirs=$( [ -n "$first" ] && topbar_env "$first" XDG_DATA_DIRS | tr ':' '\n' | grep -v "^${h:-/nonexistent}" | paste -sd: - )
+    # ... and its path to the distribution's defaults, which a greeter may not have.
+    nixg=$( [ -n "$first" ] && topbar_env "$first" NIX_GSETTINGS_OVERRIDES_DIR )
+    [ -n "$nixg" ] || nixg=$(sed -n 's/^export NIX_GSETTINGS_OVERRIDES_DIR="\{0,1\}\([^" ]*\)"\{0,1\}$/\1/p' /etc/set-environment 2>/dev/null | head -n 1)
     topbar_new_user() {
       setpriv --reuid="$u" --regid="$u" --clear-groups env -i HOME="$t" XDG_CONFIG_HOME="$t" \
         XDG_RUNTIME_DIR="$t" PATH="$PATH" ${dirs:+XDG_DATA_DIRS="$dirs"} \
+        ${nixg:+NIX_GSETTINGS_OVERRIDES_DIR="$nixg"} \
         gsettings get org.gnome.shell "$1" 2>>"$OUT_DIR/topbar.err" | tr -d '\n'
     }
     TOPBAR_USER_ENABLED=$(topbar_new_user enabled-extensions || true)
