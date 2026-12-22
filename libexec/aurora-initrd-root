@@ -343,7 +343,9 @@ aurora_recovery_form() {
 # answer it asks for a passphrase, which the recovery key's offline keyslot
 # accepts.
 aurora_sep_sealed() {
-  command cryptsetup luksDump "$ROOT_DEV" 2>/dev/null | grep -Eq '^[[:space:]]+[0-9]+: aurora-sep$'
+  local dump
+  dump=$(command cryptsetup luksDump "$ROOT_DEV" 2>/dev/null) || return 1
+  grep -Eq '^[[:space:]]+[0-9]+: aurora-sep$' <<<"$dump"
 }
 
 aurora_systemd_cryptsetup() {
