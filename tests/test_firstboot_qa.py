@@ -1305,6 +1305,37 @@ class RootFileLabelTests(unittest.TestCase):
         self.assertNotIn("setfattr", [c[0] for c in self._copy({})])
 
 
+class LoopHelperTests(unittest.TestCase):
+    """A busy loop device must not send a Mac into an initrd without loop.ko and losetup."""
+
+    def _extract(self, busy):
+        from unittest import mock
+        from qa.firstboot import payload
+
+        calls = []
+
+        def run_cmd(args, **kwargs):
+            if args[0] == "mount":
+                calls.append(args)
+                if len(calls) <= busy:
+                    raise RuntimeError("failed to set up loop device")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(payload, "run_cmd", run_cmd), \
+                mock.patch.object(payload.time, "sleep"):
+            try:
+                return payload.extract_hw_helpers(Path(tmp) / "root.img", Path(tmp) / "out"), len(calls)
+            except RuntimeError as err:
+                return str(err), len(calls)
+
+    def test_a_busy_loop_device_is_tried_again(self):
+        self.assertEqual(self._extract(2), ((None, None), 3))
+
+    def test_no_loop_device_stops_the_row(self):
+        message, tries = self._extract(99)
+        self.assertIn("the Mac was not restarted", message)
+        self.assertEqual(tries, 6)
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -1209,7 +1209,16 @@ def extract_hw_helpers(root_img: Path, out_dir: Path, kernel: Path | None = None
     loop_dst: Path | None = None
     losetup_dst: Path | None = None
     try:
-        run_cmd(["mount", "-o", "ro,loop", str(root_img), str(mnt)], sudo=True)
+        # Two mounts that pick the same free loop device at once: one gets EBUSY. Try again;
+        # a real Mac must not be restarted into an initrd without these helpers.
+        for attempt in range(6):
+            try:
+                run_cmd(["mount", "-o", "ro,loop", str(root_img), str(mnt)], sudo=True)
+                break
+            except Exception:
+                if attempt == 5:
+                    raise RuntimeError(f"cannot mount {root_img} to read the loop helpers; the Mac was not restarted")
+                time.sleep(2)
         mounted = True
         mod_patterns = (
             "usr/lib/modules/*/kernel/drivers/block/loop.ko*",
@@ -1245,6 +1254,8 @@ def extract_hw_helpers(root_img: Path, out_dir: Path, kernel: Path | None = None
                 tmp_bin.unlink(missing_ok=True)
         return loop_dst, losetup_dst
     except Exception:
+        if not mounted:
+            raise
         return loop_dst, losetup_dst
     finally:
         if mounted:
