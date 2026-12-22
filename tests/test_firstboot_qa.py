@@ -1119,3 +1119,68 @@ class WorkflowProfilesTests(unittest.TestCase):
         block = text.split("workflow_dispatch:", 1)[1].split("options:", 1)[1].split("default:", 1)[0]
         options = [line.strip()[2:] for line in block.splitlines() if line.strip().startswith("- ")]
         self.assertEqual(sorted(options), sorted(KNOWN_PROFILES))
+
+
+class Stage2DeviceTreeTests(unittest.TestCase):
+    """M2 Pro/Max/Ultra stop in Stage 2 without the SEP DART's window (aura#956)."""
+
+    GOOD = "apple,dma-range = /bits/ 64 <0x4000 0xffff0000>; apple,dma-offset = /bits/ 64 <0x10000000000>;"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not shutil.which("dtc"):
+            raise unittest.SkipTest("dtc not installed")
+
+    def _tree(self, board: str, soc: str, dart: str, window: str = "", handoff: bool = True) -> bytes:
+        marker = "aurora,sep-handoff-version = <1>;" if handoff else ""
+        dts = f"""/dts-v1/;
+        / {{ compatible = "apple,{board}", "apple,{soc}", "apple,arm-platform"; #address-cells = <1>; #size-cells = <1>;
+            sep_dart: iommu@1000 {{ compatible = {dart}; reg = <0x1000 0x1000>; #iommu-cells = <1>; {window} }};
+            sep@2000 {{ compatible = "apple,sep"; reg = <0x2000 0x1000>; iommus = <&sep_dart 0>; {marker} }};
+        }};"""
+        return subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb"], input=dts.encode(),
+                              capture_output=True, check=True).stdout
+
+    def _t602x(self, window: str) -> list[bytes]:
+        from qa.firstboot.stage2_dt import T602X_BOARDS
+
+        return [self._tree(b.removeprefix("apple,"), "t6021", '"apple,t6020-dart", "apple,t8110-dart"', window)
+                for b in T602X_BOARDS]
+
+    def _check(self, trees: list[bytes]) -> dict:
+        from qa.firstboot.stage2_dt import check_payload
+
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "m1n1").mkdir()
+            (Path(td) / "m1n1/boot.bin").write_bytes(b"aura" * 99 + b"\xd0\x0d\xfe\xedjunk" + b"\0\0".join(trees) + b"tail")
+            return check_payload(Path(td))
+
+    def test_t602x_needs_the_sep_window(self) -> None:
+        self.assertEqual(self._check(self._t602x(self.GOOD)), {"passed": True, "failures": []})
+        for window in ("", self.GOOD.replace("0x4000 ", "0x10000004000 "), self.GOOD.split(";")[0] + ";"):
+            res = self._check(self._t602x(window))
+            self.assertFalse(res["passed"], window)
+            self.assertIn("j414c", res["failures"][0])
+            self.assertIn("j180d", res["failures"][0])
+
+    def test_other_chips(self) -> None:
+        base = self._t602x(self.GOOD)
+        second = '"apple,t9999-dart", "apple,t8110-dart"'
+        self.assertTrue(self._check([*base, self._tree("j313", "t8103", '"apple,t8103-dart"')])["passed"])
+        self.assertTrue(self._check([*base, self._tree("j575d", "t6032", second)])["passed"])
+        self.assertTrue(self._check([*base, self._tree("j999", "t9999", second, handoff=False)])["passed"])
+        res = self._check([*base, self._tree("j999", "t9999", second)])
+        self.assertEqual(res["failures"], ["no DMA window for the SEP: j999"])
+
+    def test_missing_boards_and_image_fail(self) -> None:
+        from qa.firstboot.stage2_dt import check_payload
+
+        self.assertEqual(self._check(self._t602x(self.GOOD)[1:])["failures"], ["no device tree in Stage 2: j180d"])
+        with tempfile.TemporaryDirectory() as td:
+            self.assertFalse(check_payload(Path(td))["passed"])
+
+    def test_receipt_names_the_stage2_failure(self) -> None:
+        from qa.firstboot.receipt import _failure_note
+
+        phases = {"stage2_device_trees": {"failures": ["no DMA window"]}, "boot1": {"failures": ["later"]}}
+        self.assertEqual(_failure_note({"phases": phases}), "no DMA window")

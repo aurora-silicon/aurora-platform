@@ -38,7 +38,7 @@ jobs:
           path: .installer
           sparse-checkout: macOS/scripts
       # A mock UPower on a private system bus, for tests/test_charge_full_now_dbus.py.
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-dbusmock dbus-daemon python3-cbor2 python3-cryptography btrfs-progs
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-dbusmock dbus-daemon python3-cbor2 python3-cryptography btrfs-progs device-tree-compiler
       - run: |
           (cd attestation && python3 -m unittest -v)
           python3 -m unittest discover -s tests

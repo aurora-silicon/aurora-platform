@@ -66,7 +66,7 @@ def _picture_unseen(result: dict) -> bool:
 
 
 def _failure_note(result: dict) -> str:
-    for phase in ("boot1", "boot2"):
+    for phase in ("stage2_device_trees", "boot1", "boot2"):
         failures = result.get("phases", {}).get(phase, {}).get("failures") or []
         if failures:
             return str(failures[0])
