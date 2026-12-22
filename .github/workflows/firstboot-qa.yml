@@ -104,6 +104,14 @@ jobs:
           repository: aurora-silicon/aurora-platform
           ref: ${{ github.repository == 'aurora-silicon/aurora-platform' && github.sha || 'main' }}
 
+      # GitHub's Arm runners come with different processors, and emulation
+      # problems can depend on which one a job gets.
+      - name: Show the runner's processor and memory
+        run: |
+          lscpu
+          free -m
+          uname -r
+
       - name: Install filesystem tools and QEMU build dependencies
         run: |
           sudo apt-get update
