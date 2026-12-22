@@ -775,6 +775,12 @@ if [ "$WATCHDOG_MODE" = 0 ] && [ "$LOGIN" = 1 ] && [ "$BOOT_NUM" = 1 ]; then
   topbar_scan
   TOPBAR_GREETER_SHELLS=$TOPBAR_SHELLS
   LOGIN_RESULT=refused
+  # A person takes longer than the first speaker upgrade run; a login during that
+  # run is a known race (speakerguardd#470) and would hide everything else.
+  n=0
+  while [ "$n" -lt 200 ] && [ "$(systemctl is-active aurora-speaker-upgrade.service 2>/dev/null)" = activating ]; do
+    n=$((n + 1)); sleep 1
+  done
   if qa_add_login && qa_autologin; then
     LOGIN_RESULT=no-session
     n=0
