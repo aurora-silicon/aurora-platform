@@ -309,7 +309,13 @@ ln -sf ../aurora-qa-watchdog.timer /run/systemd/system/timers.target.wants/auror
 
 COLLECTOR_SH = r'''#!/bin/sh
 set -u
-export PATH=/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH=/run/aurora-qa/bin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+if ! command -v python3 >/dev/null 2>&1; then
+  # NixOS has Python in its store only, not on the path.
+  for f in /nix/store/*-python3-3*/bin/python3; do
+    [ ! -x "$f" ] || { mkdir -p /run/aurora-qa/bin && ln -sf "$f" /run/aurora-qa/bin/python3; }
+  done
+fi
 
 WATCHDOG_MODE=0
 if [ "${1:-}" = "--watchdog" ]; then
