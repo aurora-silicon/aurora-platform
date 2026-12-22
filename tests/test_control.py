@@ -193,6 +193,7 @@ class PrivacyTest(FakeMac):
         self.system = self.root / 'system'
         self.helper.ROOT = str(self.system)
         self.ran = []
+        self.broken = []  # exit codes of the next commands that set the start option
 
     def there(self, *paths):
         for path in paths:
@@ -203,6 +204,9 @@ class PrivacyTest(FakeMac):
     def privacy(self, *args, **kwargs):
         def run(command, **options):
             self.ran.append(command)
+            code = self.broken.pop(0) if self.broken else 0
+            if code:
+                raise subprocess.CalledProcessError(code, command)
             return subprocess.CompletedProcess(command, 0)
         # Both programs share the subprocess module: the command's fake wins inside control().
         real = self.helper.subprocess
@@ -251,6 +255,39 @@ class PrivacyTest(FakeMac):
         self.assertFalse(drop_in.exists())
         self.assertEqual(self.ran, [['/usr/sbin/update-grub']] * 2)
 
+    def test_failed_off_leaves_nothing_behind(self):
+        self.there('etc/default/grub.d/x', 'usr/sbin/update-grub')
+        drop_in = self.system / self.helper.GRUB_FILE.lstrip('/')
+        self.broken = [1]
+        code, out, err = self.privacy('off')
+        self.assertEqual(code, 1)
+        self.assertNotIn('restart', out)
+        self.assertIn('Could not change the start options', err)
+        self.assertEqual(self.ran, [['/usr/sbin/update-grub']] * 2)
+        self.assertFalse(drop_in.exists())
+        self.assertFalse(self.next_start.exists())
+
+    def test_failed_off_with_grubby(self):
+        self.there('usr/bin/grubby')
+        self.broken = [1]
+        self.assertEqual(self.privacy('off')[0], 1)
+        self.assertIn('--remove-args=capture_privacy.mode=0', self.ran[1])
+        self.assertFalse(self.next_start.exists())
+
+    def test_on_finishes_what_a_failed_off_could_not_undo(self):
+        self.there('etc/default/grub.d/x', 'usr/sbin/update-grub')
+        self.broken = [1, 1]
+        code, _, err = self.privacy('off')
+        self.assertEqual(code, 1)
+        self.assertIn("'aurora-control privacy on' removes it", err)
+        self.assertIn('off after the next restart', self.privacy('status')[1])
+        self.broken = [1]
+        self.assertEqual(self.privacy('on')[0], 1)
+        self.assertEqual(self.next_start.read_text(), 'off\n')
+        self.assertEqual(self.privacy('on')[0], 0)
+        self.assertEqual(len(self.ran), 4)  # the last 'on' ran it again
+        self.assertEqual(self.next_start.read_text(), 'on\n')
+
     def test_boot_commands_of_arch_and_omarchy(self):
         self.there('etc/default/grub.d/x', 'usr/lib/aurora/aurora-limine-update', 'boot/grub/grub.cfg',
                    'usr/bin/grub-mkconfig')
@@ -295,6 +332,10 @@ class PrivacyTest(FakeMac):
         self.assertEqual(self.commands, [])
         self.assertEqual(self.run_main(self.helper, 'privacy-off')[0], 3)
         self.assertEqual(self.run_main(self.helper, 'privacy-on')[0], 3)
+        self.saved.parent.mkdir()
+        self.next_start.write_text('on\n')
+        (self.root / 'state/privacy-style').write_text('dot\n')
+        self.assertEqual(self.run_main(self.helper, 'restore'), (0, '', ''))
 
 
 class InstallTest(unittest.TestCase):

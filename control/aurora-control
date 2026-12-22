@@ -42,14 +42,13 @@ NOTCH_TEXT = {
     'hidden': 'Notch: off. The desktop stays below the notch.',
 }
 
-
 STYLES = {
-    'auto': 'the best fit for this screen',
+    'auto': 'a dot next to a notch, otherwise an outline',
     'dot': 'a small dot next to the camera',
     'outline': 'a line around the camera area, or along the top edge',
 }
-PRIVACY_WARNING = ('Without the indicator, the screen does not tell you when a program uses '
-                   'the camera or microphone.')
+PRIVACY_WARNING = ('Without the indicator, a program can use the camera or microphone '
+                   'without the screen showing it.')
 
 
 def fail(message, code):

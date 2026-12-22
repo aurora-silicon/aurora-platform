@@ -8,7 +8,7 @@
   aurora-control-helper privacy-off             set for the next start
 Each first argument has a polkit action of its own; privacy-off always asks
 for an administrator.
-  aurora-control-helper restore        apply the saved choices, at boot
+  aurora-control-helper restore                 apply the saved choices, at boot
 """
 import glob
 import os
@@ -112,41 +112,60 @@ def boot_commands(off):
     return commands or None
 
 
-def set_boot_option(off):
-    commands = boot_commands(off)
-    if commands is None:
-        verb = 'Add' if off else 'Remove'
-        return fail(f"{verb} the kernel option '{OPTION}' yourself on this system, then restart. On NixOS: "
-                    f'boot.kernelParams = [ "{OPTION}" ];', FAILED)
+def set_boot_option(off, commands):
+    """Raises OSError or CalledProcessError."""
     path = ROOT + GRUB_FILE
-    drop_in = commands[0][0] != 'grubby'
-    try:
-        if drop_in and off:
+    if commands[0][0] != 'grubby':
+        if off:
             with open(path, 'w', encoding='ascii') as file:
                 file.write(GRUB_TEXT)
-        elif drop_in:
-            if not os.path.exists(path):
-                return OK
+        elif os.path.exists(path):
             os.unlink(path)
-        for command in commands:
-            subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
-    except (OSError, subprocess.CalledProcessError) as error:
-        return fail(f'Could not change the start options: {error}', FAILED)
-    return OK
+    for command in commands:
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+
+
+def by_hand(verb):
+    return fail(f"{verb} the kernel option '{OPTION}' yourself on this system, then restart. On NixOS: "
+                f'boot.kernelParams = [ "{OPTION}" ];', FAILED)
 
 
 def privacy_off():
     if not os.path.exists(os.path.join(PRIVACY, 'mode')):
         return fail('This system has no on-screen privacy indicator.', NO_HARDWARE)
-    code = set_boot_option(True) or save('privacy', 'off')
+    commands = boot_commands(True)
+    if commands is None:
+        return by_hand('Add')
+    try:
+        set_boot_option(True, commands)
+        code = save('privacy', 'off')
+    except (OSError, subprocess.CalledProcessError) as error:
+        code = fail(f'Could not change the start options: {error}', FAILED)
     if code == OK:
         print('Takes effect after a restart.')
+        return OK
+    # A failed 'off' must not hide the indicator at some later start.
+    try:
+        set_boot_option(False, boot_commands(False))
+    except (OSError, subprocess.CalledProcessError):
+        save('privacy', 'off')  # so that 'on' tries again
+        fail(f"The start options may still contain '{OPTION}'. "
+             "'aurora-control privacy on' removes it.", FAILED)
     return code
 
 
 def privacy_on():
-    # The option first: on 'off', only it brings the indicator back for good.
-    code = set_boot_option(False) if saved('privacy') == 'off' else OK
+    code = OK
+    # The option first: after 'off', only this brings the indicator back for good.
+    if saved('privacy') == 'off' or os.path.exists(ROOT + GRUB_FILE):
+        commands = boot_commands(False)
+        if commands is None:
+            code = by_hand('Remove')
+        else:
+            try:
+                set_boot_option(False, commands)
+            except (OSError, subprocess.CalledProcessError) as error:
+                code = fail(f'Could not change the start options: {error}', FAILED)
     return raise_mode() or code or save('privacy', 'on')
 
 
@@ -163,11 +182,12 @@ def saved(name):
 
 def restore():
     code = OK
-    if saved('privacy') == 'on':
-        code = raise_mode()
-    style = saved('privacy-style')
-    if style in STYLES:
-        code = set_privacy('style', style) or code
+    if os.path.isdir(PRIVACY):  # not with a kernel that has no indicator
+        if saved('privacy') == 'on':
+            code = raise_mode()
+        style = saved('privacy-style')
+        if style in STYLES:
+            code = set_privacy('style', style) or code
     return restore_notch() or code
 
 
