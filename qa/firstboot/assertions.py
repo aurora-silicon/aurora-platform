@@ -209,6 +209,10 @@ def evaluate_boot_report(
     if require_topbar:
         failures.extend(_topbar_failures(report, boot_num))
 
+    if (report.get("pointer_refused_frames") or 0) > 0:
+        failures.append(f"boot {boot_num}: {report['pointer_refused_frames']} frames refused while the pointer moved "
+                        "(the pointer is missing on that screen)")
+
     if require_silent and report.get("audio_silent") != "yes":
         failures.append(f"boot {boot_num}: silence not proven (audio_silent="
                         f"{report.get('audio_silent') or 'not recorded'}); do not run more rows")

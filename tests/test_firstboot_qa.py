@@ -376,6 +376,16 @@ class QaLoginTests(unittest.TestCase):
         with mock.patch.dict(os.environ, clear=True):
             self.assertFalse(_qa_login("fedora-gnome") or _require_speakers() or _silent("fedora-gnome"))
 
+    def test_refused_pointer_frames_fail_the_boot(self) -> None:
+        from qa.firstboot.overlay import POINTER_PY
+
+        compile(POINTER_PY, "pointer.py", "exec")
+        for count, bad in ((None, False), (0, False), (7, True)):
+            res = evaluate_boot_report(dict(HardwareReportTests.REPORT, pointer_refused_frames=count),
+                                       expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E",
+                                       boot_num=2, budget_seconds=100)
+            self.assertEqual(any("frames refused" in f for f in res.failures), bad)
+
     def test_silence_must_be_proven(self) -> None:
         for state, ok in (("yes", True), ("no", False), ("", False)):
             res = evaluate_boot_report(dict(HardwareReportTests.REPORT, audio_silent=state), expect_root_uuid="r",

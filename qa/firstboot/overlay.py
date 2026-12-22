@@ -393,6 +393,31 @@ if __name__ == "__main__":
 '''
 
 
+# A virtual mouse that sweeps across every screen. It never clicks.
+POINTER_PY = r'''import fcntl, os, struct, sys, time
+UI_SET_EVBIT, UI_SET_KEYBIT, UI_SET_RELBIT = 0x40045564, 0x40045565, 0x40045566
+UI_DEV_CREATE, UI_DEV_DESTROY, UI_DEV_SETUP = 0x5501, 0x5502, 0x405C5503
+EV_SYN, EV_KEY, EV_REL, BTN_LEFT = 0, 1, 2, 0x110
+fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+for ev in (EV_KEY, EV_REL):
+    fcntl.ioctl(fd, UI_SET_EVBIT, ev)
+fcntl.ioctl(fd, UI_SET_KEYBIT, BTN_LEFT)  # without a button this is not a mouse
+for axis in (0, 1):
+    fcntl.ioctl(fd, UI_SET_RELBIT, axis)
+fcntl.ioctl(fd, UI_DEV_SETUP, struct.pack("HHHH80sI", 3, 0x1209, 0x0001, 1, b"Aurora QA pointer", 0))
+fcntl.ioctl(fd, UI_DEV_CREATE)
+time.sleep(1.5)
+end, side = time.monotonic() + float(sys.argv[1]), 1
+while time.monotonic() < end:
+    for step in range(120):
+        for event in ((EV_REL, 0, side * 40), (EV_REL, 1, 8 if step % 40 < 20 else -8), (EV_SYN, 0, 0)):
+            os.write(fd, struct.pack("llHHi", 0, 0, *event))
+        time.sleep(0.01)
+    side = -side
+fcntl.ioctl(fd, UI_DEV_DESTROY)
+'''
+
+
 INITRD_STAGE_SH = r'''#!/bin/sh
 set -eu
 export PATH=/usr/lib/aurora-qa/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -440,6 +465,7 @@ fi
 # never modifies a single byte of root.img).
 cp /usr/lib/aurora-qa/collector.sh /run/aurora-qa/collector.sh
 chmod 0755 /run/aurora-qa/collector.sh
+cp /usr/lib/aurora-qa/pointer.py /run/aurora-qa/pointer.py
 
 budget=$(get_arg aurora.qa.budget || echo 300)
 watchdog=$((budget + 60))
@@ -863,6 +889,20 @@ if [ "$(get_arg aurora.qa.silent || echo 0)" = 1 ]; then
   AUDIO_SILENT=no
   qa_silent && AUDIO_SILENT=yes
 fi
+# Move the pointer on a real screen: a display engine that refuses the pointer
+# layer refuses the whole frame, and nothing but the kernel log shows it.
+POINTER_REFUSED=""
+refused_frames() { journalctl -k -b --no-pager 2>/dev/null | grep -c 'swap failed'; }
+if [ "$WATCHDOG_MODE" = 0 ] && [ -z "$PCUT" ] && [ "$DM_ACTIVE" = 1 ] && get_arg aurora.qa.backing_uuid >/dev/null &&
+  grep -qx connected /sys/class/drm/card*-*/status 2>/dev/null && command -v python3 >/dev/null; then
+  modprobe uinput 2>/dev/null || true
+  before=$(refused_frames)
+  if python3 -I /run/aurora-qa/pointer.py 8; then
+    sleep 1
+    POINTER_REFUSED=$(($(refused_frames) - before))
+  fi
+fi
+
 FAILED_UNITS=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | paste -sd, - || true)
 SG_UNIT="speakerguardd-v2.service"
 if ! systemctl cat speakerguardd-v2.service >/dev/null 2>&1; then
@@ -945,7 +985,7 @@ export ROOT_SRC BOOT_SRC ESP_SRC ROOT_UUID BOOT_UUID ESP_SERIAL ROOT_BYTES ORIG_
 export EXPECT_ROOT EXPECT_BOOT EXPECT_ESP
 export FB_RESULT FB_SUB GROWFS_RESULT DM_UNIT DM_STATE G_STATE FAILED_UNITS DRM_ENABLED DM_PROCS
 export OOBE_MODE OOBE_READY
-export AUDIO_SILENT LOGIN_RESULT TOPBAR_DIR TOPBAR_SHELLS TOPBAR_FIRST_MODE TOPBAR_FIRST_ENABLED TOPBAR_FIRST_DISABLE_USER
+export AUDIO_SILENT POINTER_REFUSED LOGIN_RESULT TOPBAR_DIR TOPBAR_SHELLS TOPBAR_FIRST_MODE TOPBAR_FIRST_ENABLED TOPBAR_FIRST_DISABLE_USER
 export TOPBAR_USER_ENABLED TOPBAR_USER_DISABLE_USER
 export SG_STATE SG_RESULT SG_SUB SG_LOG SG_WAIT SG_WAIT_SECS SG_UPGRADE_RC SG_INTERFACE
 export NET_ROUTE NET_ADDRS NET_MANAGER NET_NM_STATE NET_IFACES
@@ -1007,6 +1047,7 @@ report = {
     "display_manager_procs": [x for x in e.get("DM_PROCS", "").split(",") if x],
     "login": e.get("LOGIN_RESULT", ""),
     "audio_silent": e.get("AUDIO_SILENT", ""),
+    "pointer_refused_frames": int(e["POINTER_REFUSED"]) if e.get("POINTER_REFUSED") else None,
     "topbar": {
         "installed": bool(e.get("TOPBAR_DIR")),
         "shells": [x for x in e.get("TOPBAR_SHELLS", "").split(",") if x],
@@ -1229,6 +1270,7 @@ def build_qa_overlay_cpio(
         ("usr/lib/aurora-qa/initrd-attach.sh", INITRD_ATTACH_SH, file_exec),
         ("usr/lib/aurora-qa/initrd-stage.sh", INITRD_STAGE_SH, file_exec),
         ("usr/lib/aurora-qa/collector.sh", COLLECTOR_SH, file_exec),
+        ("usr/lib/aurora-qa/pointer.py", POINTER_PY, file_ro),
         ("usr/lib/aurora-qa/silence.sh", SILENCE_SH, file_exec),
         ("usr/lib/aurora-qa/silence.lua", SILENCE_LUA, file_ro),
         ("usr/lib/aurora-qa/silence.conf", SILENCE_CONF, file_ro),
