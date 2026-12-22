@@ -452,89 +452,6 @@ DM_UNIT=$(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null ||
 DM_STATE=$(systemctl is-active display-manager.service 2>/dev/null || echo inactive)
 G_STATE=$(systemctl is-active graphical.target 2>/dev/null || echo inactive)
 
-# Network: wait (bounded) for a default route with a global address, then record
-# who manages it. Lab Macs may have no configured network; the VM always has a NIC.
-NET_ROUTE=""
-NET_ADDRS=""
-for _ in $(seq 1 30); do
-  NET_ROUTE=$(ip -o route show default 2>/dev/null | head -n 1 || true)
-  NET_ADDRS=$(ip -o addr show scope global 2>/dev/null | awk '{print $2"="$4}' | paste -sd, - || true)
-  [ -n "$NET_ROUTE" ] && [ -n "$NET_ADDRS" ] && break
-  [ "$WATCHDOG_MODE" = "1" ] && break
-  sleep 2
-done
-NET_MANAGER=none
-for u in NetworkManager.service systemd-networkd.service iwd.service connman.service; do
-  if [ "$(systemctl is-active "$u" 2>/dev/null)" = "active" ]; then
-    NET_MANAGER="${u%.service}"
-    break
-  fi
-done
-NET_NM_STATE=$(nmcli -t -f STATE general 2>/dev/null | head -n 1 || true)
-NET_IFACES=$(ls /sys/class/net 2>/dev/null | grep -v '^lo$' | paste -sd, - || true)
-
-# The greeter can appear while the transient ID rebuild is still writing
-# /boot. Keep BOOT_SECS at readiness, then let the writer finish within the
-# original budget. An absent or failed unit must not stall other profiles.
-wait_for_id_rebuild() {
-  [ "$WATCHDOG_MODE" = 0 ] && [ -z "$PCUT" ] || return 0
-  while [ -e "$1" ]; do
-    now=$(cut -d. -f1 /proc/uptime) || return 0
-    [ "$now" -lt "$BUDGET" ] || return 0
-    case "$(systemctl is-active aurora-initrd-ids.service 2>/dev/null)" in
-      active|activating|reloading) sleep 1 ;;
-      *) return 0 ;;
-    esac
-  done
-}
-wait_for_id_rebuild /var/lib/aurora/firstboot/ids-changed
-
-# aurora.qa.speakers=1: a fresh image fetches this Mac's speaker tuning after
-# login is up, which takes minutes. Stay up until that unit has finished, then
-# give speakerguardd up to 60 s to start. BOOT_SECS is already taken. Stop 90 s
-# before the budget so that the report is written before the watchdog fires.
-SG_WAIT=off
-SG_WAIT_SECS=0
-wait_for_speakers() {
-  [ "$WATCHDOG_MODE" = 0 ] && [ -z "$PCUT" ] || return 0
-  [ "$(get_arg aurora.qa.speakers || echo 0)" = 1 ] || return 0
-  up=$(systemctl show aurora-speaker-upgrade.service -p LoadState --value 2>/dev/null || true)
-  [ "$up" = loaded ] || { SG_WAIT=no-unit; return 0; }
-  t0=$(cut -d. -f1 /proc/uptime)
-  SG_WAIT=timeout
-  done_at=""
-  while :; do
-    now=$(cut -d. -f1 /proc/uptime)
-    SG_WAIT_SECS=$((now - t0))
-    if [ -z "$done_at" ]; then
-      # The exit time stays 0 until the unit has run in this boot.
-      x=$(systemctl show aurora-speaker-upgrade.service -p ExecMainExitTimestampMonotonic --value 2>/dev/null || true)
-      [ "${x:-0}" = 0 ] || { done_at=$now; SG_WAIT=finished; }
-    fi
-    if [ -n "$done_at" ]; then
-      [ "$(systemctl is-active speakerguardd-v2.service 2>/dev/null)" != active ] || return 0
-      [ $((now - done_at)) -lt 60 ] || return 0
-    fi
-    [ "$now" -lt $((BUDGET - 90)) ] || return 0
-    sleep 2
-  done
-}
-wait_for_speakers
-SG_UPGRADE_RC=$(systemctl show aurora-speaker-upgrade.service -p ExecMainStatus --value 2>/dev/null || true)
-SG_INTERFACE=$(head -c 40 /var/lib/aurora-speaker-upgrade/interface 2>/dev/null | tr -d '\n' || true)
-
-FAILED_UNITS=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | paste -sd, - || true)
-SG_UNIT="speakerguardd-v2.service"
-if ! systemctl cat speakerguardd-v2.service >/dev/null 2>&1; then
-  SG_UNIT="speakerguardd.service"
-fi
-SG_STATE=$(systemctl is-active "$SG_UNIT" 2>/dev/null) || SG_STATE="${SG_STATE:-inactive}"
-SG_RESULT=$(systemctl show "$SG_UNIT" -p Result --value 2>/dev/null || echo unknown)
-SG_SUB=$(systemctl show "$SG_UNIT" -p SubState --value 2>/dev/null || echo unknown)
-SG_LOG=$(journalctl -b -u speakerguardd-v2.service -u speakerguardd-v2-provision.service -u aurora-speaker-upgrade.service -u speakerguardd.service --no-pager -n 20 2>/dev/null | tr '\n' ' ' | cut -c1-1200 || true)
-DRM_ENABLED=$(grep -l '^enabled$' /sys/class/drm/card*-*/enabled 2>/dev/null | paste -sd, - || true)
-DM_PROCS=$(ps -eo comm= 2>/dev/null | grep -E '^(sddm|plasmalogin|plasma-login|gdm|gdm3|gdm-wayland|greetd|kwin_wayland|gnome-shell|Hyprland|plasma-setup|gnome-initial-setup)$' | sort -u | paste -sd, - || true)
-
 # GNOME images ship aurora-topbar on in every shell a new install shows (GDM
 # greeter, GNOME Initial Setup, the user session) and for new users. Record
 # what each running gnome-shell reports and what dconf gives a new user; the
@@ -582,8 +499,8 @@ topbar_state() {
     --object-path /org/gnome/Shell --method org.gnome.Shell.Extensions.GetExtensionInfo "$TOPBAR_UUID" \
     | sed -n "s/.*'state': <\([0-9.]*\)>.*/\1/p" | head -n 1 | cut -d. -f1
 }
-first=""
-if [ -n "$(pgrep -x gnome-shell 2>/dev/null)" ]; then
+# Every running gnome-shell as mode:user:state in TOPBAR_SHELLS.
+topbar_scan() {
   # A shell enables extensions a moment after it maps; give them 20 s.
   n=0
   while :; do
@@ -599,6 +516,127 @@ if [ -n "$(pgrep -x gnome-shell 2>/dev/null)" ]; then
     n=$((n + 1)); [ "$n" -ge 20 ] && break
     sleep 1
   done
+}
+
+# aurora.qa.login=1 (GNOME): boot 1 ends by adding a throwaway user with a GDM
+# timed login; the next boot shows the real greeter, then that user's session.
+QA_USER=fbqa
+LOGIN=$(get_arg aurora.qa.login || echo 0)
+LOGIN_RESULT=off
+TOPBAR_GREETER_SHELLS=""
+qa_add_login() {
+  conf=""
+  for f in /etc/gdm/custom.conf /etc/gdm3/custom.conf /etc/gdm3/daemon.conf; do
+    [ -f "$f" ] && { conf=$f; break; }
+  done
+  [ -n "$conf" ] && grep -q '^\[daemon\]' "$conf" || return 1
+  useradd -m "$QA_USER" || return 1
+  sed '/^\[daemon\]/a InitialSetupEnable=false\nTimedLoginEnable=true\nTimedLogin='"$QA_USER"'\nTimedLoginDelay=45' \
+    "$conf" > /run/aurora-qa/gdm.conf && cat /run/aurora-qa/gdm.conf > "$conf"
+}
+qa_has_session() {
+  for p in $(pgrep -u "$QA_USER" -x gnome-shell 2>/dev/null); do return 0; done
+  return 1
+}
+if [ "$WATCHDOG_MODE" = 0 ] && [ "$LOGIN" = 1 ] && [ "$BOOT_NUM" -ge 2 ]; then
+  topbar_scan
+  TOPBAR_GREETER_SHELLS=$TOPBAR_SHELLS
+  LOGIN_RESULT=no-session
+  n=0
+  while [ "$n" -lt 120 ]; do
+    qa_has_session && { LOGIN_RESULT=session; break; }
+    n=$((n + 1)); sleep 1
+  done
+fi
+
+# Network: wait (bounded) for a default route with a global address, then record
+# who manages it. Lab Macs may have no configured network; the VM always has a NIC.
+NET_ROUTE=""
+NET_ADDRS=""
+for _ in $(seq 1 30); do
+  NET_ROUTE=$(ip -o route show default 2>/dev/null | head -n 1 || true)
+  NET_ADDRS=$(ip -o addr show scope global 2>/dev/null | awk '{print $2"="$4}' | paste -sd, - || true)
+  [ -n "$NET_ROUTE" ] && [ -n "$NET_ADDRS" ] && break
+  [ "$WATCHDOG_MODE" = "1" ] && break
+  sleep 2
+done
+NET_MANAGER=none
+for u in NetworkManager.service systemd-networkd.service iwd.service connman.service; do
+  if [ "$(systemctl is-active "$u" 2>/dev/null)" = "active" ]; then
+    NET_MANAGER="${u%.service}"
+    break
+  fi
+done
+NET_NM_STATE=$(nmcli -t -f STATE general 2>/dev/null | head -n 1 || true)
+NET_IFACES=$(ls /sys/class/net 2>/dev/null | grep -v '^lo$' | paste -sd, - || true)
+
+# The greeter can appear while the transient ID rebuild is still writing
+# /boot. Keep BOOT_SECS at readiness, then let the writer finish within the
+# original budget. An absent or failed unit must not stall other profiles.
+wait_for_id_rebuild() {
+  [ "$WATCHDOG_MODE" = 0 ] && [ -z "$PCUT" ] || return 0
+  while [ -e "$1" ]; do
+    now=$(cut -d. -f1 /proc/uptime) || return 0
+    [ "$now" -lt "$BUDGET" ] || return 0
+    case "$(systemctl is-active aurora-initrd-ids.service 2>/dev/null)" in
+      active|activating|reloading) sleep 1 ;;
+      *) return 0 ;;
+    esac
+  done
+}
+wait_for_id_rebuild /var/lib/aurora/firstboot/ids-changed
+
+# aurora.qa.speakers=1: a fresh image fetches this Mac's speaker tuning after
+# login is up, which takes minutes. Stay up until that unit has finished, then
+# give speakerguardd up to 120 s to start. BOOT_SECS is already taken. Stop 90 s
+# before the budget so that the report is written before the watchdog fires.
+SG_WAIT=off
+SG_WAIT_SECS=0
+wait_for_speakers() {
+  [ "$WATCHDOG_MODE" = 0 ] && [ -z "$PCUT" ] || return 0
+  [ "$(get_arg aurora.qa.speakers || echo 0)" = 1 ] || return 0
+  up=$(systemctl show aurora-speaker-upgrade.service -p LoadState --value 2>/dev/null || true)
+  [ "$up" = loaded ] || { SG_WAIT=no-unit; return 0; }
+  t0=$(cut -d. -f1 /proc/uptime)
+  SG_WAIT=timeout
+  done_at=""
+  while :; do
+    now=$(cut -d. -f1 /proc/uptime)
+    SG_WAIT_SECS=$((now - t0))
+    if [ -z "$done_at" ]; then
+      # The exit time stays 0 until the unit has run in this boot.
+      x=$(systemctl show aurora-speaker-upgrade.service -p ExecMainExitTimestampMonotonic --value 2>/dev/null || true)
+      [ "${x:-0}" = 0 ] || { done_at=$now; SG_WAIT=finished; }
+    fi
+    if [ -n "$done_at" ]; then
+      [ "$(systemctl is-active speakerguardd-v2.service 2>/dev/null)" != active ] || return 0
+      [ $((now - done_at)) -lt 120 ] || return 0
+    fi
+    [ "$now" -lt $((BUDGET - 90)) ] || return 0
+    sleep 2
+  done
+}
+wait_for_speakers
+SG_UPGRADE_RC=$(systemctl show aurora-speaker-upgrade.service -p ExecMainStatus --value 2>/dev/null || true)
+SG_INTERFACE=$(head -c 40 /var/lib/aurora-speaker-upgrade/interface 2>/dev/null | tr -d '\n' || true)
+
+FAILED_UNITS=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | paste -sd, - || true)
+SG_UNIT="speakerguardd-v2.service"
+if ! systemctl cat speakerguardd-v2.service >/dev/null 2>&1; then
+  SG_UNIT="speakerguardd.service"
+fi
+SG_STATE=$(systemctl is-active "$SG_UNIT" 2>/dev/null) || SG_STATE="${SG_STATE:-inactive}"
+SG_RESULT=$(systemctl show "$SG_UNIT" -p Result --value 2>/dev/null || echo unknown)
+SG_SUB=$(systemctl show "$SG_UNIT" -p SubState --value 2>/dev/null || echo unknown)
+SG_LOG=$(journalctl -b -u speakerguardd-v2.service -u speakerguardd-v2-provision.service -u aurora-speaker-upgrade.service -u speakerguardd.service --no-pager -n 20 2>/dev/null | tr '\n' ' ' | cut -c1-1200 || true)
+DRM_ENABLED=$(grep -l '^enabled$' /sys/class/drm/card*-*/enabled 2>/dev/null | paste -sd, - || true)
+DM_PROCS=$(ps -eo comm= 2>/dev/null | grep -E '^(sddm|plasmalogin|plasma-login|gdm|gdm3|gdm-wayland|greetd|kwin_wayland|gnome-shell|Hyprland|plasma-setup|gnome-initial-setup)$' | sort -u | paste -sd, - || true)
+
+# Top bar: helpers are above, next to the login step.
+first=""
+if [ -n "$(pgrep -x gnome-shell 2>/dev/null)" ]; then
+  topbar_scan
+  [ -z "$TOPBAR_GREETER_SHELLS" ] || TOPBAR_SHELLS="$TOPBAR_GREETER_SHELLS,$TOPBAR_SHELLS"
   [ -n "$first" ] || first=$(pgrep -x gnome-shell 2>/dev/null | head -n 1)
   if [ -n "$first" ]; then
     TOPBAR_FIRST_ENABLED=$(topbar_as_shell "$first" gsettings get org.gnome.shell enabled-extensions | tr -d '\n' || true)
@@ -663,7 +701,7 @@ export ROOT_SRC BOOT_SRC ESP_SRC ROOT_UUID BOOT_UUID ESP_SERIAL ROOT_BYTES ORIG_
 export EXPECT_ROOT EXPECT_BOOT EXPECT_ESP
 export FB_RESULT FB_SUB GROWFS_RESULT DM_UNIT DM_STATE G_STATE FAILED_UNITS DRM_ENABLED DM_PROCS
 export OOBE_MODE OOBE_READY
-export TOPBAR_DIR TOPBAR_SHELLS TOPBAR_FIRST_MODE TOPBAR_FIRST_ENABLED TOPBAR_FIRST_DISABLE_USER
+export LOGIN_RESULT TOPBAR_DIR TOPBAR_SHELLS TOPBAR_FIRST_MODE TOPBAR_FIRST_ENABLED TOPBAR_FIRST_DISABLE_USER
 export TOPBAR_USER_ENABLED TOPBAR_USER_DISABLE_USER
 export SG_STATE SG_RESULT SG_SUB SG_LOG SG_WAIT SG_WAIT_SECS SG_UPGRADE_RC SG_INTERFACE
 export NET_ROUTE NET_ADDRS NET_MANAGER NET_NM_STATE NET_IFACES
@@ -723,6 +761,7 @@ report = {
     "display_manager_unit": e.get("DM_UNIT", ""),
     "display_manager_active": e.get("DM_STATE") == "active",
     "display_manager_procs": [x for x in e.get("DM_PROCS", "").split(",") if x],
+    "login": e.get("LOGIN_RESULT", ""),
     "topbar": {
         "installed": bool(e.get("TOPBAR_DIR")),
         "shells": [x for x in e.get("TOPBAR_SHELLS", "").split(",") if x],
@@ -785,6 +824,11 @@ for cons in /dev/ttyAMA0 /dev/console; do
     break
   fi
 done
+
+# After the report: a failure here shows as a missing session on the next boot.
+if [ "$WATCHDOG_MODE" = 0 ] && [ "$LOGIN" = 1 ] && [ "$BOOT_NUM" = 1 ]; then
+  qa_add_login || echo "aurora-qa: could not add the QA login" > /dev/kmsg 2>/dev/null || true
+fi
 
 sync
 sleep 1

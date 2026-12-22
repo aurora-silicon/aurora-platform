@@ -343,9 +343,50 @@ echo "$SG_WAIT $T"
 
     def test_wait_ends_on_active_on_refusal_and_before_the_watchdog(self) -> None:
         self.assertEqual(self._wait(exit_after=20, active_after=24), ["finished", "24"])
-        self.assertEqual(self._wait(exit_after=20, active_after=9999), ["finished", "80"])
+        self.assertEqual(self._wait(exit_after=20, active_after=9999, budget=400), ["finished", "140"])
         self.assertEqual(self._wait(exit_after=9999, active_after=9999), ["timeout", "110"])
         self.assertEqual(self._wait(exit_after=9999, active_after=9999, cmdline=0), ["off", "0"])
+
+
+class QaLoginTests(unittest.TestCase):
+    """AURORA_QA_LOGIN=1: boot 2 of a GNOME row shows the greeter, then a logged-in session."""
+
+    def _boot(self, shells, login="session"):
+        report = dict(HardwareReportTests.REPORT, login=login, topbar={"shells": shells})
+        return evaluate_boot_report(report, expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E",
+                                    boot_num=2, budget_seconds=100, require_login=True).failures
+
+    def test_needs_the_greeter_and_a_session(self) -> None:
+        self.assertEqual(self._boot(["gdm:gdm-greeter:1", "user:fbqa:1"]), [])
+        self.assertEqual(self._boot(["gdm:gdm-greeter:1", "ubuntu:fbqa:1"]), [])
+        self.assertIn("greeter was not seen", self._boot(["user:fbqa:1"])[0])
+        self.assertIn("no gnome-shell", self._boot(["gdm:gdm-greeter:1"])[0])
+        self.assertIn("did not start", self._boot(["gdm:gdm:1", "user:fbqa:1"], login="no-session")[0])
+
+    def test_switches_per_profile_and_boot(self) -> None:
+        from unittest import mock
+        from qa.firstboot.hw_runner import _qa_login, _require_speakers
+
+        with mock.patch.dict(os.environ, {"AURORA_QA_LOGIN": "1", "AURORA_QA_REQUIRE_SPEAKERS": "1"}):
+            self.assertTrue(_qa_login("fedora-gnome"))
+            self.assertFalse(_qa_login("fedora-kde"))
+            self.assertEqual([_require_speakers("fedora-gnome", b) for b in (1, 2)], [False, True])
+            self.assertEqual([_require_speakers("fedora-kde", b) for b in (1, 2)], [True, True])
+        with mock.patch.dict(os.environ, clear=True):
+            self.assertFalse(_qa_login("fedora-gnome") or _require_speakers("fedora-gnome", 2))
+
+    def test_gdm_config_edit_keeps_the_file_and_adds_a_timed_login(self) -> None:
+        body = COLLECTOR_SH[COLLECTOR_SH.index("qa_add_login() {"):COLLECTOR_SH.index("qa_has_session() {")]
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "custom.conf"
+            conf.write_text("# keep\n[daemon]\nWaylandEnable=true\n\n[security]\n")
+            body = body.replace("/etc/gdm/custom.conf", str(conf)).replace("/run/aurora-qa", tmp)
+            subprocess.run(["sh", "-c", f"QA_USER=fbqa\nuseradd() {{ :; }}\n{body}\nqa_add_login"], check=True)
+            text = conf.read_text()
+        self.assertIn("[daemon]\nInitialSetupEnable=false\nTimedLoginEnable=true\nTimedLogin=fbqa\n"
+                      "TimedLoginDelay=45\nWaylandEnable=true\n", text)
+        self.assertTrue(text.startswith("# keep\n"))
+        self.assertIn("[security]", text)
 
 
 class DefaultBootEntryTests(unittest.TestCase):

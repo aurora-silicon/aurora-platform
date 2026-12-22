@@ -403,9 +403,19 @@ def _wait_return_to_production(host: str, prev_boot_id: str, expect_uname: str, 
     )
 
 
-def _require_speakers() -> bool:
-    """AURORA_QA_REQUIRE_SPEAKERS=1: hold each boot for the speaker upgrade and fail without speakerguardd."""
-    return os.environ.get("AURORA_QA_REQUIRE_SPEAKERS", "0") == "1"
+def _qa_login(profile: str) -> bool:
+    """AURORA_QA_LOGIN=1 (GNOME): boot 1 adds a user on the disposable disk, boot 2 logs it in."""
+    return os.environ.get("AURORA_QA_LOGIN", "0") == "1" and "gnome" in profile
+
+
+def _require_speakers(profile: str, boot_num: int) -> bool:
+    """AURORA_QA_REQUIRE_SPEAKERS=1: hold the boot for the speaker upgrade and fail without speakerguardd.
+
+    speakerguardd only starts after the first login, so with a QA login this applies from boot 2.
+    """
+    if os.environ.get("AURORA_QA_REQUIRE_SPEAKERS", "0") != "1":
+        return False
+    return boot_num >= 2 or not _qa_login(profile)
 
 
 def _build_hw_cmdline(
@@ -417,8 +427,8 @@ def _build_hw_cmdline(
     budget: int,
     ram_copy: bool = False,
     allow_host_esp_writers: bool = False,
+    profile: str = "",
 ) -> str:
-    speakers = _require_speakers()
     tokens = [
         t
         for t in base_cmdline.split()
@@ -454,7 +464,9 @@ def _build_hw_cmdline(
         "ftrace=function",
         "ftrace_filter=drm_mode_dirtyfb_ioctl",
     ]
-    if speakers:
+    if _qa_login(profile):
+        extra.append("aurora.qa.login=1")
+    if _require_speakers(profile, boot_num):
         extra.append("aurora.qa.speakers=1")
     if not allow_host_esp_writers:
         extra.extend(f"systemd.mask={unit}" for unit in HOST_ESP_WRITERS)
@@ -801,6 +813,7 @@ def run_hw_qa(
             budget=budget,
             ram_copy=ram_copy,
             allow_host_esp_writers=allow_host_esp_writers,
+            profile=info.profile,
         )
         prod_after_b1, b1_wall = _stage_and_oneshot_boot(
             host=host,
@@ -832,7 +845,7 @@ def run_hw_qa(
             require_16k=True,
             require_graphical=not info.profile.endswith("-minimal"),
             require_topbar="gnome" in info.profile,
-            require_speakers=_require_speakers(),
+            require_speakers=_require_speakers(info.profile, 1),
             require_plymouth_animation=_shows_spinner(info.profile),
             spinner=b1_spinner,
             display_connected=_display_connected(pre, b1_out_dir),
@@ -880,6 +893,7 @@ def run_hw_qa(
                 budget=budget,
                 ram_copy=False,
                 allow_host_esp_writers=allow_host_esp_writers,
+                profile=info.profile,
             )
             prod_after_b2, b2_wall = _stage_and_oneshot_boot(
                 host=host,
@@ -915,7 +929,8 @@ def run_hw_qa(
                 require_16k=True,
                 require_graphical=not info.profile.endswith("-minimal"),
                 require_topbar="gnome" in info.profile,
-                require_speakers=_require_speakers(),
+                require_speakers=_require_speakers(info.profile, 2),
+                require_login=_qa_login(info.profile),
                 require_plymouth_animation=_shows_spinner(info.profile),
                 spinner=b2_spinner,
                 display_connected=_display_connected(pre, b2_out_dir),

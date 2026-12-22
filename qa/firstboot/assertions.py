@@ -165,6 +165,7 @@ def evaluate_boot_report(
     require_ids_applied: bool = True,
     require_topbar: bool = False,
     require_speakers: bool = False,
+    require_login: bool = False,
 ) -> AssertionResult:
     """Evaluate a single boot's qa-report.json against hard QA invariants."""
     failures: list[str] = []
@@ -206,6 +207,16 @@ def evaluate_boot_report(
 
     if require_topbar:
         failures.extend(_topbar_failures(report, boot_num))
+
+    if require_login:
+        if report.get("login") != "session":
+            failures.append(f"boot {boot_num}: the QA user's session did not start "
+                            f"(login={report.get('login') or 'not recorded'})")
+        modes = {str(x).split(":")[0] for x in (report.get("topbar") or {}).get("shells") or []}
+        if "gdm" not in modes:
+            failures.append(f"boot {boot_num}: the GDM greeter was not seen before the login")
+        if not modes - {"gdm", "initial-setup"}:
+            failures.append(f"boot {boot_num}: no gnome-shell in the QA user's session")
 
     speakers = str(report.get("speakerguardd_state") or "not recorded")
     if speakers != "active":
