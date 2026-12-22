@@ -514,11 +514,28 @@ omarchy_mac_encrypt_require_key() {
     BOOT_KEY=$key
 }
 
+omarchy_mac_encrypt_reencrypt_pending() {
+    local meta
+    meta=$(cryptsetup luksDump --dump-json-metadata "$ROOT_DEV") ||
+        omarchy_mac_encrypt_fail "could not inspect LUKS2 metadata on $ROOT_DEV"
+    [[ -n $meta ]] ||
+        omarchy_mac_encrypt_fail "empty LUKS2 metadata on $ROOT_DEV"
+    if grep -Eq '"online-reencrypt|"type":[[:space:]]*"reencrypt"|"type":[[:space:]]*"linear"|"in-reencryption"' <<<"$meta"; then
+        return 0
+    fi
+    return 1
+}
+
 omarchy_mac_encrypt_reencrypt() {
     local mode=${1:-encrypt} start now elapsed error_file backup temp saved_uuid current_uuid
     omarchy_mac_encrypt_ensure_key
     omarchy_mac_encrypt_progress 0 "Encrypting your drive..."
     if [[ $mode == resume ]]; then
+        if ! omarchy_mac_encrypt_reencrypt_pending; then
+            omarchy_mac_encrypt_say "LUKS2 reencryption already completed; continuing"
+            LUKS_UUID=$(cryptsetup luksUUID "$ROOT_DEV")
+            return
+        fi
         omarchy_mac_encrypt_say "resuming interrupted LUKS2 reencrypt"
         start=$(date +%s)
         error_file=/run/aurora-root/reencrypt-resume.stderr
@@ -556,10 +573,14 @@ omarchy_mac_encrypt_reencrypt() {
             cryptsetup repair --batch-mode --key-file "$BOOT_KEY" \
                 --keyfile-size "$KEY_BYTES" "$ROOT_DEV" ||
                 omarchy_mac_encrypt_fail "cryptsetup reencryption recovery failed"
-            cryptsetup reencrypt --batch-mode --resume-only --key-file "$BOOT_KEY" \
-                --keyfile-size "$KEY_BYTES" --progress-frequency 1 --progress-json "$ROOT_DEV" \
-                | omarchy_mac_encrypt_follow_reencrypt ||
-                omarchy_mac_encrypt_fail "cryptsetup reencrypt --resume-only failed after recovery"
+            if omarchy_mac_encrypt_reencrypt_pending; then
+                cryptsetup reencrypt --batch-mode --resume-only --key-file "$BOOT_KEY" \
+                    --keyfile-size "$KEY_BYTES" --progress-frequency 1 --progress-json "$ROOT_DEV" \
+                    | omarchy_mac_encrypt_follow_reencrypt ||
+                    omarchy_mac_encrypt_fail "cryptsetup reencrypt --resume-only failed after recovery"
+            else
+                omarchy_mac_encrypt_say "recovery completed the final LUKS2 hotzone"
+            fi
         fi
         now=$(date +%s)
         elapsed=$((now - start))

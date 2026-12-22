@@ -725,5 +725,150 @@ class PerInstallIDTests(unittest.TestCase):
                 self.assertNotIn('handoff main', ' '.join(result.log))
 
 
-if __name__ == '__main__':
-    unittest.main()
+
+
+class ReencryptResumeTests(unittest.TestCase):
+    COMPLETED_META = '{"keyslots":{"0":{"type":"luks2"}},"segments":{"0":{"type":"crypt"}},"config":{"json_size":"12288"}}'
+    ACTIVE_HOTZONE_META = '{"keyslots":{"0":{"type":"luks2"},"1":{"type":"reencrypt"}},"segments":{"0":{"type":"crypt"},"1":{"type":"crypt","flags":["in-reencryption"]},"2":{"type":"linear"}},"config":{"requirements":{"mandatory":["online-reencrypt-v2"]}}}'
+    REMAINING_AFTER_REPAIR_META = '{"keyslots":{"0":{"type":"luks2"},"1":{"type":"reencrypt"}},"segments":{"0":{"type":"crypt"},"1":{"type":"linear"}},"config":{"requirements":{"mandatory":["online-reencrypt-v2"]}}}'
+
+    def run_resume(self, initial_meta, after_repair_meta=None, dump_rc=0, first_resume_err=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            boot_omarchy = base / "boot/omarchy"
+            boot_omarchy.mkdir(parents=True)
+            (boot_omarchy / "luks-key").write_bytes(b"k" * 64)
+            (base / "meta").write_text(initial_meta)
+            if after_repair_meta is not None:
+                (base / "meta-after-repair").write_text(after_repair_meta)
+            (base / "calls").write_text("")
+            (base / "resume-count").write_text("0")
+
+            patched = (ROOT / "vendor/omarchy-mac-encrypt").read_text().replace(
+                "/run/aurora-root", str(base / "run")
+            )
+            lib = base / "omarchy-mac-encrypt"
+            lib.write_text(patched)
+
+            script = (
+                "set -euo pipefail\n"
+                f'source "{lib}"\n'
+                f'BOOT_MNT="{base}/boot"\n'
+                'ROOT_DEV="/dev/fake-root"\n'
+                f'PROGRESS_FILE="{base}/progress"\n'
+                f'FAILURE_FILE="{base}/failure"\n'
+                f'CONSOLE_DEV="{base}/console"\n'
+                'touch "$CONSOLE_DEV"\n'
+                'sync() { :; }\n'
+                'omarchy_mac_encrypt_splash() { return 1; }\n'
+                'cryptsetup() {\n'
+                f'    printf "%s\\n" "$*" >> "{base}/calls"\n'
+                '    case "$1" in\n'
+                '        luksDump)\n'
+                '            if [[ "$*" == *"--dump-json-metadata"* ]]; then\n'
+                f'                [[ {dump_rc} == 0 ]] || return {dump_rc}\n'
+                f'                cat "{base}/meta"\n'
+                '                return 0\n'
+                '            fi\n'
+                '            return 0\n'
+                '            ;;\n'
+                '        luksUUID)\n'
+                '            echo "11111111-2222-3333-4444-555555555555"\n'
+                '            return 0\n'
+                '            ;;\n'
+                '        luksHeaderBackup)\n'
+                '            local out=""\n'
+                '            while (( $# )); do\n'
+                '                if [[ $1 == --header-backup-file ]]; then out=$2; shift 2; continue; fi\n'
+                '                shift\n'
+                '            done\n'
+                '            truncate -s 16777216 "$out"\n'
+                '            return 0\n'
+                '            ;;\n'
+                '        repair)\n'
+                f'            if [[ -f "{base}/meta-after-repair" ]]; then\n'
+                f'                cp "{base}/meta-after-repair" "{base}/meta"\n'
+                '            fi\n'
+                '            return 0\n'
+                '            ;;\n'
+                '        reencrypt)\n'
+                '            local n\n'
+                f'            n=$(cat "{base}/resume-count")\n'
+                '            n=$((n + 1))\n'
+                f'            echo "$n" > "{base}/resume-count"\n'
+                '            if [[ $n == 1 && -n "${FIRST_RESUME_ERR:-}" ]]; then\n'
+                '                printf "%s\\n" "$FIRST_RESUME_ERR" >&2\n'
+                '                return 1\n'
+                '            fi\n'
+                '            return 0\n'
+                '            ;;\n'
+                '    esac\n'
+                '    return 0\n'
+                '}\n'
+                'omarchy_mac_encrypt_reencrypt resume\n'
+                'printf "UUID=%s\\n" "$LUKS_UUID"\n'
+            )
+            env = dict(os.environ)
+            if first_resume_err is not None:
+                env["FIRST_RESUME_ERR"] = first_resume_err
+            res = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, timeout=15)
+            calls = (base / "calls").read_text().splitlines()
+            return res, calls
+
+    def test_resume_skips_when_reencrypt_already_completed(self):
+        res, calls = self.run_resume(self.COMPLETED_META)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("UUID=11111111-2222-3333-4444-555555555555", res.stdout)
+        self.assertFalse(any(c.startswith("reencrypt ") for c in calls), calls)
+        self.assertFalse(any(c.startswith("repair ") for c in calls), calls)
+
+    def test_resume_skips_second_resume_when_repair_completes_final_hotzone(self):
+        res, calls = self.run_resume(
+            self.ACTIVE_HOTZONE_META,
+            after_repair_meta=self.COMPLETED_META,
+            first_resume_err="Device requires reencryption recovery. Run repair first.",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("UUID=11111111-2222-3333-4444-555555555555", res.stdout)
+        self.assertEqual(sum(1 for c in calls if c.startswith("reencrypt ")), 1, calls)
+        self.assertEqual(sum(1 for c in calls if c.startswith("repair ")), 1, calls)
+
+    def test_resume_continues_after_repair_when_hotzones_remain(self):
+        res, calls = self.run_resume(
+            self.ACTIVE_HOTZONE_META,
+            after_repair_meta=self.REMAINING_AFTER_REPAIR_META,
+            first_resume_err="Device requires reencryption recovery. Run repair first.",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("UUID=11111111-2222-3333-4444-555555555555", res.stdout)
+        self.assertEqual(sum(1 for c in calls if c.startswith("reencrypt ")), 2, calls)
+        self.assertEqual(sum(1 for c in calls if c.startswith("repair ")), 1, calls)
+
+    def test_resume_fails_closed_when_metadata_dump_fails_or_is_empty(self):
+        res_err, calls_err = self.run_resume(self.COMPLETED_META, dump_rc=1)
+        self.assertNotEqual(res_err.returncode, 0)
+        self.assertIn("could not inspect LUKS2 metadata", res_err.stderr)
+        self.assertFalse(any(c.startswith("reencrypt ") for c in calls_err))
+
+        res_empty, calls_empty = self.run_resume("")
+        self.assertNotEqual(res_empty.returncode, 0)
+        self.assertIn("empty LUKS2 metadata", res_empty.stderr)
+        self.assertFalse(any(c.startswith("reencrypt ") for c in calls_empty))
+
+
+    def test_pending_check_handles_large_metadata_under_pipefail(self):
+        # Exceed the 64 KiB Linux pipe buffer so a pipe into grep -q under
+        # set -o pipefail would hit SIGPIPE (exit 141) on an early match.
+        large_meta = (
+            '{"config":{"requirements":{"mandatory":["online-reencrypt-v2"]}},'
+            '"segments":{"0":{"type":"crypt","flags":["in-reencryption"]}},'
+            f'"pad":"{"x" * 131072}"}}'
+        )
+        res, calls = self.run_resume(
+            large_meta,
+            after_repair_meta=self.COMPLETED_META,
+            first_resume_err="Device requires reencryption recovery. Run repair first.",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sum(1 for c in calls if c.startswith("reencrypt ")), 1, calls)
+        self.assertEqual(sum(1 for c in calls if c.startswith("repair ")), 1, calls)
