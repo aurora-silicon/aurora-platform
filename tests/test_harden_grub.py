@@ -50,7 +50,7 @@ class CoreReplacement(unittest.TestCase):
 
     def test_new_core_is_on_disk_before_and_after_the_rename(self):
         calls, changed = self.harden()
-        self.assertEqual(calls, ['sync NEW', 'rename', 'sync NEW', 'sync directory'])
+        self.assertEqual(calls, ['sync NEW', 'rename', 'sync directory', 'sync NEW'])
         self.assertIn(self.core, changed)
         self.assertEqual(self.core.read_bytes(), b'NEW')
         self.assertFalse(self.core.with_name('BOOTAA64.EFI.new').exists())

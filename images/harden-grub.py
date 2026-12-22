@@ -151,18 +151,18 @@ def replace_loader(built, core):
         os.fsync(staged.fileno())
         # Keep the old file allocated until the new directory entry is on disk:
         # on VFAT that entry could otherwise still point at freed clusters.
-        # Same sequence as replace_loader in secboot/aurora-secboot.
+        # The directory goes first, so that built's old name is gone from the
+        # disk before core points at its clusters; two names for one file would
+        # let the next run overwrite the live core.
         previous = os.open(core, os.O_PATH | os.O_NOFOLLOW)
+        directory = os.open(core.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.replace(built, core)
+            os.fsync(directory)
             os.fsync(staged.fileno())
         finally:
+            os.close(directory)
             os.close(previous)
-    directory = os.open(core.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
 
 
 def harden(root, flavor, boot_uuid, efi_uuid, boot_is_root=False, mkimage=None, modules_dir=None):
