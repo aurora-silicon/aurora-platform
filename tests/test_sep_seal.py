@@ -1432,5 +1432,72 @@ class HeaderAndUnlockTests(unittest.TestCase):
         self.assertLess(rekey.index('disarm_password_hooks'), rekey.index('retire_declared_hooks'))
 
 
-if __name__ == '__main__':
-    unittest.main()
+
+class SepPipefailRegressionTests(unittest.TestCase):
+    @staticmethod
+    def _extract_fn(path: Path, name: str) -> str:
+        lines = path.read_text().splitlines()
+        out = []
+        capturing = False
+        for line in lines:
+            if line.startswith(f'{name}()'):
+                capturing = True
+            if capturing:
+                out.append(line)
+                if line == '}':
+                    break
+        assert out, f'function {name} not found in {path}'
+        return '\n'.join(out)
+
+    def test_aurora_sep_sealed_handles_large_luks_dump_under_pipefail(self):
+        # Exceed the 64 KiB Linux pipe buffer so a pipe into grep -Eq under
+        # set -euo pipefail would risk SIGPIPE (exit 141) on an early match.
+        fn = self._extract_fn(ROOT / 'libexec/aurora-initrd-root', 'aurora_sep_sealed')
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / 'cryptsetup'
+            stub.write_text(
+                '#!/bin/bash\n'
+                'printf "Tokens:\n  0: aurora-sep\n"\n'
+                'python3 -c "print(\'pad \' * 32768)"\n'
+            )
+            stub.chmod(0o755)
+            env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}")
+            run_script = f"set -euo pipefail\n{fn}\nROOT_DEV=/dev/fake-root\naurora_sep_sealed\n"
+            res = subprocess.run(['bash', '-c', run_script], env=env, text=True, capture_output=True, timeout=15)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_sep_modinfo_check_handles_large_output_under_pipefail(self):
+        fb = ROOT / 'libexec/aurora-firstboot'
+        ks_fn = self._extract_fn(fb, 'sep_keystore_state')
+        fn_name = None
+        for line in fb.read_text().splitlines():
+            if line.endswith('() {') and 'sep_' in line:
+                fn_name = line.split('()', 1)[0]
+            if 'sep_modinfo' in line and 'keystore_only' in line:
+                break
+        self.assertIsNotNone(fn_name)
+        check_fn = self._extract_fn(fb, fn_name)
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = Path(tmp)
+            sep_fde = base_dir / 'aurora-sep-fde'
+            sep_fde.write_text('#!/bin/bash\nexit 0\n')
+            sep_fde.chmod(0o755)
+            diag = base_dir / 'sep' / '0000.sep' / 'diag'
+            diag.mkdir(parents=True)
+            (diag / 'keystore').write_text('open\n')
+            (diag / 'policy').write_text('trusted_keys=1 xart_writes=1 xart_guard=0\n')
+            script = (
+                f"set -euo pipefail\n{ks_fn}\n{check_fn}\n"
+                'log() { :; }\n'
+                f'sep_fde="{sep_fde}"\n'
+                f'sep_devices="{base_dir}/sep"\n'
+                f'nixos_marker="{base_dir}/no-nixos"\n'
+                f'declared_sep_initrd="{base_dir}/no-declared"\n'
+                'sep_modinfo() {\n'
+                '  printf "keystore_only:per-user key bags (bool)\n"\n'
+                '  python3 -c "print(\'extra_parm: \' + \'x\' * 131072)"\n'
+                '}\n'
+                f'{fn_name}\n'
+            )
+            res = subprocess.run(['bash', '-c', script], text=True, capture_output=True, timeout=15)
+            self.assertEqual(res.returncode, 0, res.stderr)

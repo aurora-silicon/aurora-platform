@@ -567,7 +567,7 @@ print(state)' "$1" 2>/dev/null || printf 'gone\n'
 #   with a guard the initrd cannot unlock a user's bag (the driver refuses);
 # - the driver has the initrd phase that unlocks per-user key bags.
 sep_root_capable() {
-  local diag='' candidate keystore policy
+  local diag='' candidate keystore policy modinfo_out=''
   [[ -x $sep_fde ]] || { log 'disk password: aurora-sep-fde is not installed'; return 1; }
   # NixOS builds its initrd declaratively; refuse sealing unless the running
   # configuration already declares Secure Enclave initrd unlock support.
@@ -581,8 +581,10 @@ sep_root_capable() {
   [[ -n $diag ]] || { log 'disk password: no Secure Enclave driver'; return 1; }
   # The driver's fixed capabilities first: a driver without the per-user
   # phase is never used, so nothing waits on it.
-  sep_modinfo | grep -q '^keystore_only:.*per-user key bags' ||
-    { log 'disk password: apple_sep cannot unlock a user key bag in the initrd'; return 1; }
+  if ! modinfo_out=$(sep_modinfo) || ! grep -q '^keystore_only:.*per-user key bags' <<<"$modinfo_out"; then
+    log 'disk password: apple_sep cannot unlock a user key bag in the initrd'
+    return 1
+  fi
   keystore=$(sep_keystore_state "$diag/keystore")
   [[ $keystore == open ]] || { log "disk password: Secure Enclave key store is $keystore"; return 1; }
   policy=" $(<"$diag/policy") "
