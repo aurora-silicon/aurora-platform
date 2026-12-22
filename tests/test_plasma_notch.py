@@ -1,4 +1,5 @@
 """Plasma Login starts on the notch-free picture, on Macs that have a notch."""
+import os
 import re
 import shlex
 import subprocess
@@ -35,13 +36,24 @@ class PlasmaNotch(unittest.TestCase):
             sysfs, saved = Path(directory) / 'drm', Path(directory) / 'saved'
             (sysfs / 'card1-eDP-1').mkdir(parents=True)
             notch = sysfs / 'card1-eDP-1/notch'
-            for choice, expected in (('shown\n', 'as it was\n'), ('hidden\n', 'hidden\n'),
+            for choice, expected in (('shown\n', 'shown\n'), ('hidden\n', 'hidden\n'),
                                      ('rubbish\n', 'hidden\n'), ('', 'hidden\n')):
-                notch.write_text('as it was\n')
+                notch.write_text('shown\n')
                 saved.write_text(choice)
                 result = self.run_hook(sysfs, saved)
                 self.assertEqual((result.returncode, result.stderr), (0, ''))
                 self.assertEqual(notch.read_text(), expected)
+
+    def test_a_hidden_notch_is_not_written_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sysfs = Path(directory)
+            (sysfs / 'card1-eDP-1').mkdir()
+            notch = sysfs / 'card1-eDP-1/notch'
+            notch.write_text('hidden\n')
+            os.utime(notch, (0, 0))
+            result = self.run_hook(sysfs)
+            self.assertEqual((result.returncode, result.stderr), (0, ''))
+            self.assertEqual(notch.stat().st_mtime, 0)
 
     def test_nothing_happens_without_a_notch(self):
         with tempfile.TemporaryDirectory() as directory:
