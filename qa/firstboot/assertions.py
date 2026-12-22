@@ -164,6 +164,7 @@ def evaluate_boot_report(
     require_network: bool = False,
     require_ids_applied: bool = True,
     require_topbar: bool = False,
+    require_speakers: bool = False,
 ) -> AssertionResult:
     """Evaluate a single boot's qa-report.json against hard QA invariants."""
     failures: list[str] = []
@@ -205,6 +206,18 @@ def evaluate_boot_report(
 
     if require_topbar:
         failures.extend(_topbar_failures(report, boot_num))
+
+    speakers = str(report.get("speakerguardd_state") or "not recorded")
+    if speakers != "active":
+        detail = (f"boot {boot_num}: speakerguardd not active (state={speakers}, "
+                  f"speaker upgrade={report.get('speaker_upgrade_wait') or 'not recorded'}, "
+                  f"exit={report.get('speaker_upgrade_exit_status') or '?'}, "
+                  f"interface={report.get('speaker_interface') or 'none'})")
+        if require_speakers:
+            failures.append(detail)
+        elif "speakerguardd_state" in report:
+            # The boot ends before a fresh image has fetched its tuning: say so, never imply a pass.
+            not_tested.append(f"boot {boot_num}: speaker protection (speakerguardd {speakers} when the boot ended)")
 
     # The shell collector used without Python writes comma-separated names.
     units = report.get("failed_units") or (report.get("failed_units_raw") or "").split(",")

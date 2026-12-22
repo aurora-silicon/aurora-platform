@@ -297,6 +297,57 @@ class TopbarTests(unittest.TestCase):
             self.assertIn(needle, COLLECTOR_SH)
 
 
+class SpeakerTests(unittest.TestCase):
+    """A row that ends before the speaker upgrade must never read as proof of speaker protection."""
+
+    def _boot(self, required: bool, **fields):
+        return evaluate_boot_report(dict(HardwareReportTests.REPORT, **fields), expect_root_uuid="r",
+                                    expect_boot_uuid="b", expect_esp_serial="E", boot_num=1, budget_seconds=100,
+                                    require_speakers=required)
+
+    def test_inactive_fails_when_required_and_is_not_tested_otherwise(self) -> None:
+        fields = {"speakerguardd_state": "inactive", "speaker_upgrade_wait": "finished",
+                  "speaker_upgrade_exit_status": "1"}
+        res = self._boot(True, **fields)
+        self.assertEqual(len(res.failures), 1, res.failures)
+        self.assertIn("exit=1", res.failures[0])
+        res = self._boot(False, **fields)
+        self.assertTrue(res.passed)
+        self.assertIn("speaker protection", res.not_tested[0])
+
+    def test_active_passes_and_a_missing_record_fails_when_required(self) -> None:
+        res = self._boot(True, speakerguardd_state="active")
+        self.assertTrue(res.passed)
+        self.assertEqual(res.not_tested, [])
+        self.assertFalse(self._boot(True).passed)
+
+    def _wait(self, *, exit_after: int, active_after: int, budget: int = 200, cmdline: int = 1) -> list[str]:
+        """Run the collector's own wait with a fake clock that moves 2 s per sleep."""
+        body = COLLECTOR_SH[COLLECTOR_SH.index("SG_WAIT=off"):COLLECTOR_SH.index("SG_UPGRADE_RC=$(")]
+        script = f"""T=0
+get_arg() {{ echo {cmdline}; }}
+sleep() {{ T=$((T + $1)); }}
+cut() {{ echo "$T"; }}
+systemctl() {{
+  case "$*" in
+    *LoadState*) echo loaded ;;
+    *ExecMainExit*) if [ "$T" -ge {exit_after} ]; then echo 99; else echo 0; fi ;;
+    is-active*) if [ "$T" -ge {active_after} ]; then echo active; else echo inactive; fi ;;
+  esac
+}}
+WATCHDOG_MODE=0; PCUT=""; BUDGET={budget}
+{body}
+echo "$SG_WAIT $T"
+"""
+        return subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True).stdout.split()
+
+    def test_wait_ends_on_active_on_refusal_and_before_the_watchdog(self) -> None:
+        self.assertEqual(self._wait(exit_after=20, active_after=24), ["finished", "24"])
+        self.assertEqual(self._wait(exit_after=20, active_after=9999), ["finished", "80"])
+        self.assertEqual(self._wait(exit_after=9999, active_after=9999), ["timeout", "110"])
+        self.assertEqual(self._wait(exit_after=9999, active_after=9999, cmdline=0), ["off", "0"])
+
+
 class DefaultBootEntryTests(unittest.TestCase):
     def test_follows_grub_not_the_alphabet(self) -> None:
         from qa.firstboot.payload import default_bls_entry

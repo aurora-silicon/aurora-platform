@@ -403,6 +403,11 @@ def _wait_return_to_production(host: str, prev_boot_id: str, expect_uname: str, 
     )
 
 
+def _require_speakers() -> bool:
+    """AURORA_QA_REQUIRE_SPEAKERS=1: hold each boot for the speaker upgrade and fail without speakerguardd."""
+    return os.environ.get("AURORA_QA_REQUIRE_SPEAKERS", "0") == "1"
+
+
 def _build_hw_cmdline(
     base_cmdline: str,
     disk: TestDisk,
@@ -413,6 +418,7 @@ def _build_hw_cmdline(
     ram_copy: bool = False,
     allow_host_esp_writers: bool = False,
 ) -> str:
+    speakers = _require_speakers()
     tokens = [
         t
         for t in base_cmdline.split()
@@ -448,6 +454,8 @@ def _build_hw_cmdline(
         "ftrace=function",
         "ftrace_filter=drm_mode_dirtyfb_ioctl",
     ]
+    if speakers:
+        extra.append("aurora.qa.speakers=1")
     if not allow_host_esp_writers:
         extra.extend(f"systemd.mask={unit}" for unit in HOST_ESP_WRITERS)
     if backing.get("opts"):
@@ -824,6 +832,7 @@ def run_hw_qa(
             require_16k=True,
             require_graphical=not info.profile.endswith("-minimal"),
             require_topbar="gnome" in info.profile,
+            require_speakers=_require_speakers(),
             require_plymouth_animation=_shows_spinner(info.profile),
             spinner=b1_spinner,
             display_connected=_display_connected(pre, b1_out_dir),
@@ -906,6 +915,7 @@ def run_hw_qa(
                 require_16k=True,
                 require_graphical=not info.profile.endswith("-minimal"),
                 require_topbar="gnome" in info.profile,
+                require_speakers=_require_speakers(),
                 require_plymouth_animation=_shows_spinner(info.profile),
                 spinner=b2_spinner,
                 display_connected=_display_connected(pre, b2_out_dir),

@@ -489,6 +489,40 @@ wait_for_id_rebuild() {
 }
 wait_for_id_rebuild /var/lib/aurora/firstboot/ids-changed
 
+# aurora.qa.speakers=1: a fresh image fetches this Mac's speaker tuning after
+# login is up, which takes minutes. Stay up until that unit has finished, then
+# give speakerguardd up to 60 s to start. BOOT_SECS is already taken. Stop 90 s
+# before the budget so that the report is written before the watchdog fires.
+SG_WAIT=off
+SG_WAIT_SECS=0
+wait_for_speakers() {
+  [ "$WATCHDOG_MODE" = 0 ] && [ -z "$PCUT" ] || return 0
+  [ "$(get_arg aurora.qa.speakers || echo 0)" = 1 ] || return 0
+  up=$(systemctl show aurora-speaker-upgrade.service -p LoadState --value 2>/dev/null || true)
+  [ "$up" = loaded ] || { SG_WAIT=no-unit; return 0; }
+  t0=$(cut -d. -f1 /proc/uptime)
+  SG_WAIT=timeout
+  done_at=""
+  while :; do
+    now=$(cut -d. -f1 /proc/uptime)
+    SG_WAIT_SECS=$((now - t0))
+    if [ -z "$done_at" ]; then
+      # The exit time stays 0 until the unit has run in this boot.
+      x=$(systemctl show aurora-speaker-upgrade.service -p ExecMainExitTimestampMonotonic --value 2>/dev/null || true)
+      [ "${x:-0}" = 0 ] || { done_at=$now; SG_WAIT=finished; }
+    fi
+    if [ -n "$done_at" ]; then
+      [ "$(systemctl is-active speakerguardd-v2.service 2>/dev/null)" != active ] || return 0
+      [ $((now - done_at)) -lt 60 ] || return 0
+    fi
+    [ "$now" -lt $((BUDGET - 90)) ] || return 0
+    sleep 2
+  done
+}
+wait_for_speakers
+SG_UPGRADE_RC=$(systemctl show aurora-speaker-upgrade.service -p ExecMainStatus --value 2>/dev/null || true)
+SG_INTERFACE=$(head -c 40 /var/lib/aurora-speaker-upgrade/interface 2>/dev/null | tr -d '\n' || true)
+
 FAILED_UNITS=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | paste -sd, - || true)
 SG_UNIT="speakerguardd-v2.service"
 if ! systemctl cat speakerguardd-v2.service >/dev/null 2>&1; then
@@ -631,7 +665,7 @@ export FB_RESULT FB_SUB GROWFS_RESULT DM_UNIT DM_STATE G_STATE FAILED_UNITS DRM_
 export OOBE_MODE OOBE_READY
 export TOPBAR_DIR TOPBAR_SHELLS TOPBAR_FIRST_MODE TOPBAR_FIRST_ENABLED TOPBAR_FIRST_DISABLE_USER
 export TOPBAR_USER_ENABLED TOPBAR_USER_DISABLE_USER
-export SG_STATE SG_RESULT SG_SUB SG_LOG
+export SG_STATE SG_RESULT SG_SUB SG_LOG SG_WAIT SG_WAIT_SECS SG_UPGRADE_RC SG_INTERFACE
 export NET_ROUTE NET_ADDRS NET_MANAGER NET_NM_STATE NET_IFACES
 export IDS_APPLIED IDS_CHANGED_EXISTS PLYMOUTH_SEEN PLY_SAMPLES
 export INITRD_ROOT_RESULT="${INITRD_ROOT_RESULT:-unknown}"
@@ -708,6 +742,10 @@ report = {
     "speakerguardd_result": e.get("SG_RESULT", ""),
     "speakerguardd_substate": e.get("SG_SUB", ""),
     "speakerguardd_log_excerpt": e.get("SG_LOG", ""),
+    "speaker_upgrade_wait": e.get("SG_WAIT", ""),
+    "speaker_upgrade_wait_seconds": int(e.get("SG_WAIT_SECS") or 0),
+    "speaker_upgrade_exit_status": e.get("SG_UPGRADE_RC", ""),
+    "speaker_interface": e.get("SG_INTERFACE", ""),
     "failed_units": failed,
     "net_interfaces": [x for x in e.get("NET_IFACES", "").split(",") if x],
     "net_default_route": e.get("NET_ROUTE", ""),
