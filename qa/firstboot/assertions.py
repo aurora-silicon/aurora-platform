@@ -162,6 +162,7 @@ def evaluate_boot_report(
     screen_attached: bool = True,
     allow_failed_units: set[str] | None = None,
     require_network: bool = False,
+    require_bluetooth: bool = False,
     require_ids_applied: bool = True,
     require_topbar: bool = False,
     require_speakers: bool = False,
@@ -299,6 +300,9 @@ def evaluate_boot_report(
             failures.append(f"boot {boot_num}: not idempotent (aurora-initrd-root re-changed UUIDs)")
         if report.get("ids_changed_pending"):
             warnings.append(f"boot {boot_num}: /var/lib/aurora/firstboot/ids-changed still exists")
+
+    if require_bluetooth and "bluetooth_adapters" in report and not report["bluetooth_adapters"]:
+        failures.append(f"boot {boot_num}: no Bluetooth adapter")
 
     if require_network:
         if "network_up" not in report:

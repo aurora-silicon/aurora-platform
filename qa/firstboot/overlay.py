@@ -857,10 +857,10 @@ if [ "$WATCHDOG_MODE" = 0 ] && [ "$LOGIN" = 1 ] && [ "$BOOT_NUM" = 1 ]; then
 fi
 
 # Network: wait (bounded) for a default route with a global address, then record
-# who manages it. Lab Macs may have no configured network; the VM always has a NIC.
+# who manages it. Wi-Fi gets 90 s to join a network saved in macOS; the VM always has a NIC.
 NET_ROUTE=""
 NET_ADDRS=""
-for _ in $(seq 1 30); do
+for _ in $(seq 1 45); do
   NET_ROUTE=$(ip -o route show default 2>/dev/null | head -n 1 || true)
   NET_ADDRS=$(ip -o addr show scope global 2>/dev/null | awk '{print $2"="$4}' | paste -sd, - || true)
   [ -n "$NET_ROUTE" ] && [ -n "$NET_ADDRS" ] && break
@@ -875,6 +875,7 @@ for u in NetworkManager.service systemd-networkd.service iwd.service connman.ser
   fi
 done
 NET_NM_STATE=$(nmcli -t -f STATE general 2>/dev/null | head -n 1 || true)
+BT_ADAPTERS=$(ls /sys/class/bluetooth 2>/dev/null | grep -E '^hci[0-9]+$' | paste -sd, - || true)
 NET_IFACES=$(ls /sys/class/net 2>/dev/null | grep -v '^lo$' | paste -sd, - || true)
 
 # The greeter can appear while the transient ID rebuild is still writing
@@ -1031,7 +1032,7 @@ export OOBE_MODE OOBE_READY
 export AUDIO_SILENT POINTER_REFUSED LOGIN_RESULT TOPBAR_DIR TOPBAR_SHELLS TOPBAR_FIRST_MODE TOPBAR_FIRST_ENABLED TOPBAR_FIRST_DISABLE_USER
 export TOPBAR_USER_ENABLED TOPBAR_USER_DISABLE_USER
 export SG_STATE SG_RESULT SG_SUB SG_LOG SG_WAIT SG_WAIT_SECS SG_UPGRADE_RC SG_INTERFACE
-export NET_ROUTE NET_ADDRS NET_MANAGER NET_NM_STATE NET_IFACES
+export NET_ROUTE NET_ADDRS NET_MANAGER NET_NM_STATE NET_IFACES BT_ADAPTERS
 export IDS_APPLIED IDS_CHANGED_EXISTS PLYMOUTH_SEEN PLY_SAMPLES
 export INITRD_ROOT_RESULT="${INITRD_ROOT_RESULT:-unknown}"
 export INITRD_PLYMOUTH_PING="${INITRD_PLYMOUTH_PING:-no}"
@@ -1118,6 +1119,7 @@ report = {
     "net_interfaces": [x for x in e.get("NET_IFACES", "").split(",") if x],
     "net_default_route": e.get("NET_ROUTE", ""),
     "net_global_addrs": [x for x in e.get("NET_ADDRS", "").split(",") if x],
+    "bluetooth_adapters": [x for x in e.get("BT_ADAPTERS", "").split(",") if x],
     "net_manager": e.get("NET_MANAGER", "none"),
     "net_nm_state": e.get("NET_NM_STATE", ""),
     "network_up": bool(e.get("NET_ROUTE")) and bool(e.get("NET_ADDRS")),

@@ -771,6 +771,15 @@ class ReceiptTests(unittest.TestCase):
         note = build_receipt([spun], lab="ryan-lab", gap_issue=issue, evidence="e")["profiles"]["nixos-kde"]["families"]["M1"]["release_note"]
         self.assertIn("TCG-only; hardware check pending", note)
 
+    def test_mac_boot_requires_a_bluetooth_adapter(self) -> None:
+        from qa.firstboot.assertions import evaluate_boot_report
+
+        for found, bad in (([], True), (["hci0"], False), (None, False)):
+            report = {"boot_seconds": 10} if found is None else {"boot_seconds": 10, "bluetooth_adapters": found}
+            res = evaluate_boot_report(report, expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E",
+                                       boot_num=1, budget_seconds=100, require_bluetooth=True)
+            self.assertEqual("boot 1: no Bluetooth adapter" in res.failures, bad)
+
     def test_vm_boot_requires_network_when_asked(self) -> None:
         from qa.firstboot.assertions import evaluate_boot_report
 

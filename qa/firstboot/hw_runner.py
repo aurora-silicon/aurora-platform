@@ -848,7 +848,8 @@ def run_hw_qa(
             require_graphical=not info.profile.endswith("-minimal"),
             require_topbar="gnome" in info.profile,
             require_speakers=_require_speakers(),
-            require_network=_require_speakers(),  # the speaker upgrade reads its tuning online
+            require_network=True,
+            require_bluetooth=True,
             require_login=_qa_login(info.profile),
             require_silent=_silent(info.profile),
             require_plymouth_animation=_shows_spinner(info.profile),
@@ -935,7 +936,8 @@ def run_hw_qa(
                 require_graphical=not info.profile.endswith("-minimal"),
                 require_topbar="gnome" in info.profile,
                 require_speakers=_require_speakers(),
-                require_network=_require_speakers(),  # the speaker upgrade reads its tuning online
+                require_network=True,
+                require_bluetooth=True,
                 require_silent=_silent(info.profile),
                 require_login=_qa_login(info.profile),
                 require_plymouth_animation=_shows_spinner(info.profile),
