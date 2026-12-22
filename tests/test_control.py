@@ -150,6 +150,17 @@ class ControlTest(unittest.TestCase):
         self.assertEqual(self.run_main(self.helper, 'restore'), (0, '', ''))
         self.assertEqual(self.notch.read_text(), 'hidden\n')
 
+    def test_restore_writes_only_a_change(self):
+        self.saved.parent.mkdir()
+        self.saved.write_text('hidden\n')
+        with mock.patch.object(self.helper, 'apply_notch', return_value=0) as apply:
+            self.notch.write_text('hidden\n')
+            self.assertEqual(self.run_main(self.helper, 'restore'), (0, '', ''))
+            apply.assert_not_called()
+            self.notch.write_text('shown\n')
+            self.assertEqual(self.run_main(self.helper, 'restore'), (0, '', ''))
+            apply.assert_called_once_with('hidden')
+
     def test_restore_ignores_rubbish_and_other_macs(self):
         self.saved.parent.mkdir()
         for rubbish in (b'', b'on\n', b'hidden\nshown\n', b'\xff'):

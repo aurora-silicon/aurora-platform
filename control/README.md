@@ -25,8 +25,8 @@ Exit codes: 0 done, 1 failed, 2 wrong arguments, 3 no notch, 4 no permission.
   `aurora-control-restore.service` applies it before the login screen. Without
   that file the service does not run. Delete the file to go back to the default
   at the next restart.
-- Plasma Login hides the notch at every start. A drop-in applies the saved
-  choice after that.
+- Plasma Login hides the notch at every start, unless `on` is saved, so the panel
+  is switched at most once at a start.
 
 ## Another setting
 

@@ -10,11 +10,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PlasmaNotch(unittest.TestCase):
-    def run_hook(self, sysfs):
+    def run_hook(self, sysfs, saved='/nonexistent'):
         text = (ROOT / 'systemd/aurora-plasmalogin-notch.conf').read_text()
         command = re.search(r'^ExecStartPre=-\+(.*)$', text, re.M).group(1)
         self.assertNotIn('$$', command)
         command = command.replace('/sys/class/drm', str(sysfs))
+        self.assertIn('/var/lib/aurora/control/notch', command)
+        command = command.replace('/var/lib/aurora/control/notch', str(saved))
         return subprocess.run(shlex.split(command), capture_output=True, text=True)
 
     def test_hides_only_the_built_in_notch(self):
@@ -27,6 +29,19 @@ class PlasmaNotch(unittest.TestCase):
             self.assertEqual((result.returncode, result.stderr), (0, ''))
             self.assertEqual((sysfs / 'card1-eDP-1/notch').read_text(), 'hidden\n')
             self.assertEqual((sysfs / 'card1-HDMI-A-1/notch').read_text(), 'shown\n')
+
+    def test_a_saved_on_is_not_switched_off_first(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sysfs, saved = Path(directory) / 'drm', Path(directory) / 'saved'
+            (sysfs / 'card1-eDP-1').mkdir(parents=True)
+            notch = sysfs / 'card1-eDP-1/notch'
+            for choice, expected in (('shown\n', 'as it was\n'), ('hidden\n', 'hidden\n'),
+                                     ('rubbish\n', 'hidden\n'), ('', 'hidden\n')):
+                notch.write_text('as it was\n')
+                saved.write_text(choice)
+                result = self.run_hook(sysfs, saved)
+                self.assertEqual((result.returncode, result.stderr), (0, ''))
+                self.assertEqual(notch.read_text(), expected)
 
     def test_nothing_happens_without_a_notch(self):
         with tempfile.TemporaryDirectory() as directory:
