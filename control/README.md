@@ -41,6 +41,11 @@ The kernel draws it (`Documentation/ABI/testing/sysfs-module-capture-privacy`).
 `style` and `on` write its parameters and are applied again before the login
 screen.
 
+Aurora's kernels start with the indicator off, because desktops show an icon of
+their own. After `privacy on` it is turned on again at every start. The kernel
+then refuses the camera and the microphone while the screen is dark, because it
+could not show the indicator.
+
 A running kernel only lets its protection be raised, so that no program can hide
 the indicator. `privacy off` keeps that rule: it asks for an administrator
 password every time and sets the kernel option `capture_privacy.mode=0` for the

@@ -113,7 +113,9 @@ def privacy(value, style=None):
         mode = read(f'{PRIVACY}/mode')
     state = 'off' if mode == '0' else 'on'
     print(f"Privacy indicator: {state}, style {read(f'{PRIVACY}/style')}.")
-    if read(NEXT_START) == 'off' and state == 'on':
+    if state == 'off':
+        print('Your desktop may show an icon of its own.')
+    elif read(NEXT_START) == 'off':
         print('It is off after the next restart.')
     return OK
 

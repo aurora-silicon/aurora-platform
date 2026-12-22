@@ -138,7 +138,8 @@ def by_hand(verb):
 
 
 def privacy_off():
-    if not os.path.exists(os.path.join(PRIVACY, 'mode')):
+    mode = current(os.path.join(PRIVACY, 'mode'))
+    if not mode:
         return fail('This system has no on-screen privacy indicator.', NO_HARDWARE)
     commands = boot_commands(True)
     if commands is None:
@@ -149,7 +150,8 @@ def privacy_off():
     except (OSError, subprocess.CalledProcessError) as error:
         code = fail(f'Could not change the start options: {error}', FAILED)
     if code == OK:
-        print('Takes effect after a restart.')
+        if mode != '0':
+            print('Takes effect after a restart.')
         return OK
     # A failed 'off' must not hide the indicator at some later start.
     try:

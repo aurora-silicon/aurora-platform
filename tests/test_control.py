@@ -257,6 +257,16 @@ class PrivacyTest(FakeMac):
         self.assertFalse(drop_in.exists())
         self.assertEqual(self.ran, [['/usr/sbin/update-grub']] * 2)
 
+    def test_kernel_that_starts_with_the_indicator_off(self):
+        self.there('usr/bin/grubby')
+        (self.kernel / 'mode').write_text('0\n')
+        self.assertIn('Your desktop may show an icon of its own.', self.privacy('status')[1])
+        code, out, _ = self.privacy('off')
+        self.assertEqual(code, 0)
+        self.assertNotIn('Takes effect after a restart.', out)
+        self.assertEqual(self.privacy('on')[0], 0)
+        self.assertEqual((self.kernel / 'mode').read_text(), '1\n')
+
     def test_failed_off_leaves_nothing_behind(self):
         self.there('etc/debian_version', 'etc/default/grub.d/x', 'usr/sbin/update-grub')
         drop_in = self.system / self.helper.GRUB_FILE.lstrip('/')
