@@ -141,8 +141,8 @@ install-control:
 	install -Dm755 control/aurora-control-helper $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-control-helper
 	install -Dm644 control/org.aurorasilicon.control.policy $(DESTDIR)$(PREFIX)/share/polkit-1/actions/org.aurorasilicon.control.policy
 	install -Dm644 control/aurora-control-restore.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-control-restore.service
-	install -dm755 $(DESTDIR)$(LIBDIR)/systemd/system/graphical.target.wants
-	ln -sfn ../aurora-control-restore.service $(DESTDIR)$(LIBDIR)/systemd/system/graphical.target.wants/aurora-control-restore.service
+	install -dm755 $(DESTDIR)$(LIBDIR)/systemd/system/multi-user.target.wants
+	ln -sfn ../aurora-control-restore.service $(DESTDIR)$(LIBDIR)/systemd/system/multi-user.target.wants/aurora-control-restore.service
 	install -Dm644 control/aurora-control-plasmalogin.conf $(DESTDIR)$(LIBDIR)/systemd/system/plasmalogin.service.d/zz-aurora-control.conf
 	install -Dm644 control/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-control/README.md
 	sed -i 's|/usr/libexec/aurora|$(PREFIX)/libexec/aurora|g' $(DESTDIR)$(PREFIX)/bin/aurora-control \
