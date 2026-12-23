@@ -243,6 +243,8 @@ class ReportTests(unittest.TestCase):
     def test_versions_never_carry_a_private_build(self):
         for text, expected in (('1.0.0b23', '1.0.0b23'), ('1.0.0', '1.0.0'), ('', 'unknown'),
                                ('1.0.0b20-179-gb8c198bd', '1.0.0b20+179'), ('dev-8785b07e4bf4', 'custom'),
+                               ('1.0.0b23.1', '1.0.0b23.1'), ('1.0.0b23.1-1-g839d6986', '1.0.0b23.1+1'),
+                               ('1.0.0b23.100', 'custom'), ('1.0.0b23.1-1-g839d6986-dirty', 'custom'),
                                ('1.0.0b20-179-gb8c198bd-dirty', 'custom'), ('sam', 'custom')):
             self.assertEqual(self.r.aura_version(text), expected)
         for text, expected in (('aura x / U-Boot 2026.07', '2026.07'), ('aura x', 'unknown'),
