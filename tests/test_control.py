@@ -1,6 +1,5 @@
 """aurora-control against a fake sysfs tree and a fake pkexec."""
 import contextlib
-import fcntl
 import importlib.machinery
 import importlib.util
 import io
@@ -9,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -41,6 +41,7 @@ class FakeMac(unittest.TestCase):
         self.helper = load('aurora-control-helper')
         self.cli.NOTCH = self.helper.NOTCH = str(self.drm / 'card*-eDP-*/notch')
         self.helper.STATE = str(self.root / 'state')
+        self.helper.LOCK = str(self.root / 'lock')
         self.helper.RESTORE_WAIT = 0
         self.commands = []
 
@@ -281,19 +282,6 @@ class PrivacyTest(FakeMac):
         self.assertFalse(drop_in.exists())
         self.assertFalse(self.next_start.exists())
 
-    def test_failed_off_is_undone_when_nobody_reads_the_messages(self):
-        self.there('usr/bin/grubby')
-        self.broken = [1]
-        with mock.patch('builtins.print', side_effect=BrokenPipeError):
-            real, self.helper.subprocess = self.helper.subprocess, mock.Mock(
-                run=lambda command, **_: (self.ran.append(command), subprocess.CompletedProcess(
-                    command, self.broken.pop() if self.broken else 0, stderr='broken'))[1],
-                CalledProcessError=subprocess.CalledProcessError)
-            self.addCleanup(setattr, self.helper, 'subprocess', real)
-            self.assertEqual(self.helper.main(['privacy-off']), 1)
-        self.assertIn('--remove-args=capture_privacy.mode=0', self.ran[1])
-        self.assertFalse(self.next_start.exists())
-
     def test_failed_off_when_the_boot_partition_went_away(self):
         state = 'boot/efi/Aurora/limine/state'
         self.there('etc/default/grub.d/x', 'usr/lib/aurora/aurora-limine-update', state)
@@ -392,23 +380,33 @@ class PrivacyTest(FakeMac):
 
     def test_overlapping_calls_wait_for_each_other(self):
         self.saved.parent.mkdir()
-        self.next_start.write_text('on\n')
-        unfinished = self.root / 'state/privacy.new'
-        unfinished.write_text('on\n')  # another call is about to rename it
-        directory = os.open(self.root / 'state', os.O_RDONLY)
-        self.addCleanup(os.close, directory)
-        fcntl.flock(directory, fcntl.LOCK_EX)
-        other = threading.Thread(target=self.helper.main, args=(['privacy-on'],), daemon=True)
+        (self.kernel / 'mode').write_text('0\n')
+        self.next_start.write_text('off\n')
+        held = self.helper.lock()
+        self.assertEqual(os.stat(self.helper.LOCK).st_mode & 0o777, 0o600)  # nobody but root may hold it
+        other = threading.Thread(target=self.helper.main, args=(['privacy-style', 'dot'],), daemon=True)
         other.start()
         other.join(0.3)
         self.assertTrue(other.is_alive())
-        self.assertEqual(unfinished.read_text(), 'on\n')
-        fcntl.flock(directory, fcntl.LOCK_UN)
+        self.helper.LOCK_WAIT = 0.1
+        code, _, err = self.run_main(self.helper, 'privacy-on')
+        self.assertEqual((code, err), (1, 'Another change is still running. Try again later.\n'))
+        self.assertEqual((self.kernel / 'mode').read_text(), '1\n')  # but the indicator is on already
+        self.assertEqual(self.next_start.read_text(), 'off\n')
+        self.assertEqual((self.kernel / 'style').read_text(), 'auto\n')
+        os.close(held)
         other.join(10)
         self.assertFalse(other.is_alive())
-        self.assertEqual(self.next_start.read_text(), 'on\n')
+        self.assertEqual((self.kernel / 'style').read_text(), 'dot\n')
 
-    def test_limits_and_signals_of_the_caller_do_not_count(self):
+    def test_the_helper_without_rights(self):
+        with mock.patch.object(self.helper.os, 'open', side_effect=PermissionError(13, 'Permission denied')):
+            code, _, err = self.run_main(self.helper, 'privacy-style', 'dot')
+        self.assertEqual((code, err), (4, 'No permission. Try again with sudo.\n'))
+        self.assertEqual((self.kernel / 'style').read_text(), 'auto\n')
+
+    def helper_process(self, before, *args, **options):
+        """The real program with the caller's settings in 'before'."""
         script = f"""
 import importlib.machinery, importlib.util, os, resource, signal, sys
 sys.dont_write_bytecode = True
@@ -416,17 +414,45 @@ loader = importlib.machinery.SourceFileLoader('helper', {str(CONTROL / 'aurora-c
 helper = importlib.util.module_from_spec(importlib.util.spec_from_loader('helper', loader))
 loader.exec_module(helper)
 helper.PRIVACY, helper.STATE, helper.ROOT = {str(self.kernel)!r}, {str(self.root / 'state')!r}, {str(self.system)!r}
+helper.LOCK = {self.helper.LOCK!r}
+{before}
+sys.exit(helper.main({list(args)!r}))
+"""
+        return subprocess.Popen([sys.executable, '-c', script], stdout=subprocess.PIPE, text=True, **options)
+
+    def test_limits_and_signals_of_the_caller_do_not_count(self):
+        process = self.helper_process("""
 resource.setrlimit(resource.RLIMIT_FSIZE, (0, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
 signal.signal(signal.SIGCHLD, signal.SIG_IGN)
 helper.drop_what_the_caller_set()
-for name in ('SIGINT', 'SIGHUP', 'SIGQUIT', 'SIGTSTP'):
+for name in ('SIGINT', 'SIGHUP', 'SIGQUIT', 'SIGTSTP', 'SIGTTIN', 'SIGTTOU'):
     os.kill(os.getpid(), getattr(signal, name))
 assert helper.subprocess.run(['false']).returncode == 1
-sys.exit(helper.main(['privacy-on']))
-"""
-        done = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=30)
-        self.assertEqual((done.returncode, done.stderr), (0, ''))
+""", 'privacy-on', stderr=subprocess.PIPE)
+        _, err = process.communicate(timeout=30)
+        self.assertEqual((process.returncode, err), (0, ''))
         self.assertEqual(self.next_start.read_text(), 'on\n')
+
+    def test_a_caller_that_does_not_read_cannot_keep_the_lock(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        os.set_blocking(writer, False)
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                os.write(writer, b'x' * 4096)
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                os.write(writer, b'x')
+        os.set_blocking(writer, True)
+        process = self.helper_process("print('ready', flush=True)", 'privacy-style', 'nonsense', stderr=writer)
+        os.close(writer)
+        self.addCleanup(process.communicate)
+        self.addCleanup(process.kill)
+        self.assertEqual(process.stdout.readline(), 'ready\n')
+        time.sleep(0.5)
+        self.assertIsNone(process.poll())  # it still wants to print
+        self.helper.LOCK_WAIT = 0
+        self.assertEqual(self.run_main(self.helper, 'privacy-on')[0], 0)
 
     def test_no_indicator_in_this_kernel(self):
         self.cli.PRIVACY = self.helper.PRIVACY = str(self.root / 'absent')

@@ -13,6 +13,7 @@ for an administrator.
 import contextlib
 import fcntl
 import glob
+import io
 import os
 import resource
 import signal
@@ -23,6 +24,8 @@ import time
 NOTCH = '/sys/class/drm/card*-eDP-*/notch'
 PRIVACY = '/sys/module/capture_privacy/parameters'
 STATE = '/var/lib/aurora/control'
+LOCK = '/run/aurora-control.lock'
+LOCK_WAIT = 120  # seconds; a boot loader update can take one minute
 VALUES = {'on': 'shown', 'off': 'hidden'}
 STYLES = ('auto', 'dot', 'outline')
 OPTION = 'capture_privacy.mode=0'
@@ -37,8 +40,7 @@ OK, FAILED, USAGE, NO_HARDWARE, NO_RIGHTS = range(5)
 
 
 def fail(message, code):
-    with contextlib.suppress(OSError):  # nobody may be reading, and what follows must still run
-        print(message, file=sys.stderr, flush=True)
+    print(message, file=sys.stderr)
     return code
 
 
@@ -49,25 +51,25 @@ def drop_what_the_caller_set():
             resource.setrlimit(getattr(resource, f'RLIMIT_{name}'), (resource.RLIM_INFINITY,) * 2)
     with contextlib.suppress(ValueError, OSError):
         resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 524288))
-    for name in ('SIGINT', 'SIGQUIT', 'SIGHUP', 'SIGTSTP'):
+    for name in ('SIGINT', 'SIGQUIT', 'SIGHUP', 'SIGTSTP', 'SIGTTIN', 'SIGTTOU'):
         signal.signal(getattr(signal, name), signal.SIG_IGN)
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)  # or the exit codes of the boot tools are lost
 
 
-@contextlib.contextmanager
-def one_at_a_time():
-    """Calls that overlap must not share the files that they write."""
-    try:
-        os.makedirs(STATE, exist_ok=True)
-        directory = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY)
-    except OSError:
-        yield  # nothing can be saved either, and save() says so
-        return
-    try:
-        fcntl.flock(directory, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(directory)
+def lock():
+    """Calls that overlap must not share the files that they write. Held until closed."""
+    # Only root can open the file, so nobody else can hold the lock.
+    descriptor = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    deadline = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return descriptor
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                os.close(descriptor)
+                raise
+            time.sleep(0.05)
 
 
 def apply_notch(state):
@@ -159,7 +161,8 @@ def set_boot_option(off, commands):
         elif os.path.exists(path):
             os.unlink(path)
     for command in commands:
-        done = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors='replace')
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              text=True, errors='replace')
         if done.returncode:
             print(done.stderr, end='', file=sys.stderr)
             raise subprocess.CalledProcessError(done.returncode, command)
@@ -265,8 +268,30 @@ def main(args):
     os.umask(0o022)
     if args == ['restore']:
         return restore()
-    with one_at_a_time():
+    # The caller may not be reading, so print only when the lock is free again.
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = change_alone(args)
+    for text, stream in ((err, sys.stderr), (out, sys.stdout)):
+        with contextlib.suppress(OSError):
+            print(text.getvalue(), end='', file=stream, flush=True)
+    return code
+
+
+def change_alone(args):
+    if args == ['privacy-on']:  # at once, whoever holds the lock; privacy_on() reports problems
+        with contextlib.redirect_stderr(io.StringIO()):
+            raise_mode()
+    try:
+        held = lock()
+    except BlockingIOError:
+        return fail('Another change is still running. Try again later.', FAILED)
+    except PermissionError:
+        return fail('No permission. Try again with sudo.', NO_RIGHTS)
+    try:
         return change(args)
+    finally:
+        os.close(held)
 
 
 def change(args):
