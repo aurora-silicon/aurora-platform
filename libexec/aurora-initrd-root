@@ -184,6 +184,7 @@ aurora_splash_clear() {
 # Every first-boot step that can take a while says so, under the spinner, so
 # nobody mistakes it for a hang and turns the Mac off in the middle of it.
 AURORA_KEEP_ON='Don'"'"'t turn off your Mac.'
+AURORA_ONCE='This takes a few minutes and happens only once.'
 AURORA_SETUP_MESSAGE="Finishing first-time setup... This can take a few minutes. $AURORA_KEEP_ON"
 
 omarchy_mac_encrypt_progress() {
@@ -193,7 +194,7 @@ omarchy_mac_encrypt_progress() {
   omarchy_mac_encrypt_splash || return 0
   plymouth system-update --progress="$percent" 2>/dev/null || true
   [[ -z ${AURORA_PROGRESS_LABEL:-} ]] ||
-    aurora_splash_message "$AURORA_PROGRESS_LABEL... $percent%. $AURORA_KEEP_ON"
+    aurora_splash_message "$AURORA_PROGRESS_LABEL... $percent%. $AURORA_ONCE $AURORA_KEEP_ON"
 }
 
 # cryptsetup --progress-json prints a JSON line about once a second. Never stop
