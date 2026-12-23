@@ -84,6 +84,8 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
 - `cmdline [--lab]`: the secure-path command line. It starts from `/etc/kernel/cmdline` (else `/proc/cmdline` without
   `BOOT_IMAGE=` and `initrd=`), removes the tokens below with one warning each, and adds `aurora.vendorfw=` and
   `lockdown=<LOCKDOWN>`.
+  Without an SELinux setup (`/etc/selinux/config`) it also adds `security=apparmor`, unless the line already has `security=`
+  or `lsm=`. The shared kernel would otherwise start SELinux without a policy.
   dm-verity hashes (`usrhash=`, `roothash=`) pass, but `systemd.verity=` / `rd.systemd.verity=` set off and
   `*verity_*_options=` with `ignore-corruption` or `ignore-zero-blocks` are removed.
   `aurora.vendorfw=` binds this Mac's vendor firmware archive (`ESP/vendorfw/firmware.cpio`), which stays on the ESP and

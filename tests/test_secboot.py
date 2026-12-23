@@ -109,6 +109,8 @@ class Fixture:
         (self.root / 'etc/machine-id').write_text(MID + '\n')
         (self.root / 'etc/os-release').write_text('NAME="Fedora Linux"\nID=fedora\nVERSION_ID=44\n')
         (self.root / 'etc/kernel/cmdline').write_text('root=UUID=x ro rhgb quiet systemd.debug_shell=1 panic=10\n')
+        (self.root / 'etc/selinux').mkdir()
+        (self.root / 'etc/selinux/config').write_text('SELINUX=enforcing\nSELINUXTYPE=targeted\n')
         (self.root / 'proc/sys/kernel/osrelease').write_text(KVER + '\n')
         (self.root / 'usr/lib/systemd/boot/efi/linuxaa64.efi.stub').write_bytes(fake_pe(['.text']))
         for k in (KVER, OLD):
@@ -223,8 +225,9 @@ class CmdlineTests(TempCase):
 
         class Sys:
             def read(self, path):
-                return ('root=UUID=x iommu.passthrough=1 sysctl.kernel.kexec_load_disabled=0 ro\n'
-                        if path == '/etc/kernel/cmdline' else None)
+                return {'/etc/kernel/cmdline': 'root=UUID=x iommu.passthrough=1 '
+                                               'sysctl.kernel.kexec_load_disabled=0 ro\n',
+                        '/etc/selinux/config': 'SELINUX=enforcing\n'}.get(path)
         line, warnings = sb.secure_cmdline(Sys(), cfg)
         self.assertEqual(line, 'root=UUID=x ro lockdown=integrity' + SECURE)
         self.assertEqual(len(warnings), 2, warnings)
@@ -251,6 +254,33 @@ class CmdlineTests(TempCase):
         r = fx.run('cmdline')
         self.assertEqual(r.stdout, 'root=UUID=x ro aurora.vendorfw=none lockdown=confidentiality' + SECURE + '\n')
         self.assertEqual(r.stderr.count('removed'), 1)
+
+    def test_apparmor_is_selected_where_selinux_is_not_set_up(self):
+        fx = self.fixture()
+        cmdline, proc = fx.root / 'etc/kernel/cmdline', fx.root / 'proc/cmdline'
+
+        def security():
+            r = fx.run('cmdline')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return [t for t in r.stdout.split() if t.startswith(('security=', 'lsm='))]
+        self.assertEqual(security(), [], 'Fedora keeps the kernel default')
+        (fx.root / 'etc/selinux/config').unlink()
+        self.assertEqual(security(), ['security=apparmor'])
+        for own in ('security=selinux', 'security=apparmor', 'lsm=landlock,yama,bpf'):
+            with self.subTest(own=own):
+                cmdline.write_text(f'root=UUID=x ro {own}\n')
+                self.assertEqual(security(), [own])
+        cmdline.unlink()
+        proc.write_text('BOOT_IMAGE=/vmlinuz-7.3.0 root=UUID=x ro quiet\n')
+        self.assertEqual(security(), ['security=apparmor'], 'an update from a kernel that needed no option')
+        # An image builder's own command line is signed as given.
+        given = fx.base / 'given'
+        given.write_text('root=UUID=x ro\n')
+
+        class Sys:
+            def read(self, path):
+                return None
+        self.assertNotIn('security=', sb.secure_cmdline(Sys(), {'LOCKDOWN': 'integrity'}, source=str(given))[0])
 
     def test_bad_config_value_is_refused(self):
         fx = self.fixture(extra_conf='LOCKDOWN=none\n')
