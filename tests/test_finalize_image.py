@@ -89,7 +89,8 @@ class ImageRecordTests(unittest.TestCase):
         for profile, distribution, layout in (('fedora-kde', 'fedora', 'fedora-btrfs-v1'),
                                               ('arch-gnome', 'arch', 'alarm-btrfs-v1'),
                                               ('debian-minimal', 'debian', 'debian-btrfs-v1'),
-                                              ('ubuntu-gnome', 'ubuntu', 'ubuntu-btrfs-v1')):
+                                              ('ubuntu-gnome', 'ubuntu', 'ubuntu-btrfs-v1'),
+                                              ('gentoo-gnome', 'gentoo', 'gentoo-btrfs-v1')):
             record = self.write_record(profile, distribution)
             self.assertEqual(record['layout_kind'], layout)
             self.assertEqual(record['installation_profile'], profile)
@@ -116,7 +117,7 @@ class ImageRecordTests(unittest.TestCase):
                         ''.join(f'usr/bin/{tool}\n' for tool in tools if tool != missing))
                     result = subprocess.run(
                         ['bash', '-eu', '-o', 'pipefail', '-c',
-                         'loop=/dev/test; features=$2; rc=$3\n'
+                         'distribution=debian; loop=/dev/test; features=$2; rc=$3\n'
                          'tune2fs() { [[ $* == "-l /dev/testp2" ]] || return 1; '
                          'echo "Filesystem features: $features"; return "$rc"; }\n'
                          'scratch=$1; output=$1; id_inventories=("$1/initramfs-inventory.txt")\n'
@@ -182,7 +183,8 @@ class StepTests(unittest.TestCase):
     def test_profiles_select_their_distribution_and_initrd_tool(self):
         for profile, expected in (('fedora-kde', 'fedora dracut'), ('arch-minimal', 'arch mkinitcpio'),
                                   ('debian-gnome', 'debian dracut'), ('ubuntu-gnome', 'ubuntu dracut'),
-                                  ('ubuntu-minimal', 'ubuntu dracut'), ('nixos-kde', None)):
+                                  ('ubuntu-minimal', 'ubuntu dracut'), ('gentoo-gnome', 'gentoo dracut'),
+                                  ('gentoo-hyprland', None), ('nixos-kde', None)):
             with self.subTest(profile=profile):
                 script = f'profile={profile}\n' + block('profile') + 'echo "$distribution $backend"\n'
                 result = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
@@ -193,7 +195,7 @@ class StepTests(unittest.TestCase):
 
     def test_only_fedora_uses_fedora_grub(self):
         for profile, flavor in (('fedora-gnome', 'fedora'), ('arch-kde', 'arch'),
-                                ('debian-kde', 'arch'), ('ubuntu-gnome', 'arch')):
+                                ('debian-kde', 'arch'), ('ubuntu-gnome', 'arch'), ('gentoo-gnome', 'arch')):
             with self.subTest(profile=profile):
                 result, log, _ = self.run_step('grub', profile)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -233,7 +235,7 @@ class StepTests(unittest.TestCase):
                     inventories.append(''.join(path + '\n' for path in files))
                     (boot / f'initramfs-{i}.img').write_text(inventories[-1])
                 script = ('scratch=$1; output=$1\n'
-                          'loop=/dev/test; tune2fs() { echo "Filesystem features: metadata_csum_seed"; }\n'
+                          'distribution=arch; loop=/dev/test; tune2fs() { echo "Filesystem features: metadata_csum_seed"; }\n'
                           'chroot() { if [[ $2 == lsinitcpio ]]; then cat "$1$3"; fi; }\n'
                           + block('mkinitcpio') + block('per-install IDs') + 'echo "$install_ids"\n')
                 result = subprocess.run(['bash', '-euc', script, 'inventory', temporary],
@@ -241,6 +243,37 @@ class StepTests(unittest.TestCase):
                 self.assertEqual(result.stdout.strip(), str(expected))
                 if inputs:
                     self.assertEqual((root / 'initramfs-inventory.txt').read_text(), ''.join(inventories))
+
+    def test_only_gentoo_may_have_find_as_a_link_in_the_initramfs(self):
+        # lsinitrd lists a link as ls -l does. Ubuntu's rm is a link to gnurm.
+        file = '-rwxr-xr-x   1 root     root       264936 Jan  1  1970 usr/bin/'
+        link = 'lrwxrwxrwx   1 root     root            5 Jan  1  1970 usr/bin/'
+        tools = ['usr/lib/aurora/aurora-initrd-root', file + 'tune2fs', file + 'e2fsck', file + 'btrfstune']
+        find, rm, gfind = file + 'find', file + 'rm', file + 'gfind'
+        linked_find, linked_rm = link + 'find -> gfind', link + 'rm -> gnurm'
+        cases = (
+            ('gentoo', [find, rm], '1'),
+            ('gentoo', [linked_find, gfind, rm], '1'),
+            ('gentoo', [linked_find, rm], '0'),
+            ('gentoo', [gfind, rm], '0'),
+            ('gentoo', [find, linked_rm, file + 'gnurm'], '0'),
+            ('ubuntu', [find, rm], '1'),
+            ('ubuntu', [find, linked_rm, file + 'gnurm'], '0'),
+            ('ubuntu', [linked_find, gfind, rm], '0'),
+        )
+        for distribution, listed, expected in cases:
+            with self.subTest(distribution, listed=listed), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                adapter = root / 'root/usr/lib/aurora/aurora-initrd-root'
+                adapter.parent.mkdir(parents=True)
+                adapter.write_text('# BEGIN Aurora per-install IDs\n')
+                (root / 'inventory').write_text('\n'.join(tools + listed) + '\n')
+                script = ('scratch=$1; distribution=$2; loop=/dev/test; id_inventories=("$1/inventory")\n'
+                          'tune2fs() { echo "Filesystem features: metadata_csum_seed"; }\n'
+                          + block('per-install IDs') + 'echo "$install_ids"\n')
+                result = subprocess.run(['bash', '-euc', script, 'inventory', temporary, distribution],
+                                        check=True, text=True, capture_output=True)
+                self.assertEqual(result.stdout.strip(), expected)
 
     def test_mkinitcpio_refreshes_limine_esp_copies_after_initramfs_rebuild(self):
         result, log, _ = self.run_step(
@@ -262,6 +295,14 @@ class StepTests(unittest.TestCase):
         # Anaconda's initial setup and SELinux labelling are Fedora's alone.
         self.assertFalse([line for line in log if 'initial-setup' in line or line.startswith('/bin/bash')])
 
+    def test_gentoo_checks_presets_as_its_first_boot_and_keeps_the_dracut_name(self):
+        result, log, _ = self.run_step('dracut', 'gentoo-gnome')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('systemctl preset-all --preset-mode=enable-only', log)
+        self.assertIn('dracut --force --no-hostonly --add aurora-root systemd-ask-password '
+                      '/boot/initramfs-7.3.0-1-aurora.img 7.3.0-1-aurora', log)
+        self.assertFalse([line for line in log if 'initial-setup' in line or line.startswith('/bin/bash')])
+
     def test_fedora_checks_presets_in_full_and_labels_its_root(self):
         result, log, _ = self.run_step('dracut', 'fedora-kde')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -272,7 +313,8 @@ class StepTests(unittest.TestCase):
         self.assertIn('/bin/bash -s -- /', log)
 
     def test_a_unit_the_first_boot_would_change_fails_the_image(self):
-        for profile, mode in (('debian-kde', 'enable-only'), ('fedora-minimal', 'full')):
+        for profile, mode in (('debian-kde', 'enable-only'), ('gentoo-gnome', 'enable-only'),
+                              ('fedora-minimal', 'full')):
             with self.subTest(profile=profile):
                 change = "Created symlink '/etc/systemd/system/timers.target.wants/fstrim.timer'.\n"
                 result, log, _ = self.run_step('dracut', profile, {'wheel': '', 'unit-files': '',
@@ -327,6 +369,15 @@ class StepTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('${db:Status-Abbrev}', log[0])
         self.assertEqual(packages, 'bash 5.3 arm64\nzstd 1.5 arm64\n')
+
+
+    def test_gentoo_lists_installed_packages_from_the_portage_database(self):
+        database = 'scratch/root/var/db/pkg/'
+        result, _, packages = self.run_step('package list', 'gentoo-gnome', {
+            database + 'sys-apps/systemd-259/SLOT': '0\n', database + 'app-shells/bash-5.3_p9/SLOT': '0\n',
+            database + 'sys-apps/-MERGING-dbus-1.16/SLOT': '0\n'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(packages, 'app-shells/bash-5.3_p9\nsys-apps/systemd-259\n')
 
 
 class Stage2AuraTests(unittest.TestCase):
