@@ -360,6 +360,9 @@ class QaLoginTests(unittest.TestCase):
         setup = "initial-setup:gnome-initial-setup:1"
         self.assertNotIn("session", self._boot(1, [setup, "ubuntu:fbqa:1"], "session"))
         self.assertIn("no gnome-shell", self._boot(1, [setup], "session"))
+        self.assertNotIn("Initial Setup", self._boot(1, [setup, "user:fbqa:1"], "session"))
+        for shells in (["user:fbqa:1"], ["gdm:gdm-greeter:1", "user:fbqa:1"]):
+            self.assertIn("Initial Setup did not appear", self._boot(1, shells, "session"))
         self.assertIn("did not start", self._boot(1, [setup, "user:fbqa:1"], "no-session"))
         self.assertNotIn("greeter", self._boot(2, ["gdm:gdm-greeter:1"]))
         self.assertIn("greeter was not seen", self._boot(2, ["user:fbqa:1"]))
@@ -382,6 +385,31 @@ class QaLoginTests(unittest.TestCase):
                                        expect_boot_uuid="b", expect_esp_serial="E", boot_num=2, budget_seconds=100,
                                        require_silent=True)
             self.assertEqual(any("silence not proven" in f for f in res.failures), not ok)
+
+    def test_an_alarm_in_the_audio_log_fails_a_silent_row(self) -> None:
+        from qa.firstboot.assertions import read_audio_alarms
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp, "audio-watch.txt")
+            self.assertEqual(read_audio_alarms(log), [])
+            log.write_text("6.97 /run/x Audio/Sink UNMUTED state=suspended mute=False vol=None\n")
+            self.assertEqual(read_audio_alarms(log), [])
+            for alarm in ("9.10 UNMUTED /run/x sink played by app", "9.10 NETWORK OUTPUT /run/x raop_sink.a"):
+                log.write_text(f"6.97 follow /run/x\n{alarm}\n")
+                res = evaluate_boot_report(dict(HardwareReportTests.REPORT, audio_silent="yes"), expect_root_uuid="r",
+                                           expect_boot_uuid="b", expect_esp_serial="E", boot_num=1,
+                                           budget_seconds=100, require_silent=True,
+                                           audio_alarms=read_audio_alarms(log))
+                self.assertTrue(any("not muted" in f and alarm in f for f in res.failures), res.failures)
+
+    def test_silence_is_read_after_every_other_check(self) -> None:
+        from qa.firstboot.overlay import COLLECTOR_SH
+
+        read = COLLECTOR_SH.index("qa_silent && AUDIO_SILENT=yes")
+        for earlier in ("\n  topbar_scan\n", 'journalctl -b --no-pager > "$OUT_DIR/journal.log"',
+                        "cp /run/aurora-qa/audio-watch.txt"):
+            self.assertGreater(read, COLLECTOR_SH.rindex(earlier))
+        self.assertLess(read, COLLECTOR_SH.index("export AUDIO_SILENT"))
 
     def test_audio_watch_flags_only_a_stream_into_an_unmuted_output(self) -> None:
         from unittest import mock

@@ -10,7 +10,7 @@ import shlex
 import subprocess
 import time
 
-from .assertions import count_plymouth_redraws, evaluate_boot_report, evaluate_spinner
+from .assertions import count_plymouth_redraws, evaluate_boot_report, evaluate_spinner, read_audio_alarms
 from .overlay import build_qa_overlay_cpio, build_spinner_sampler, concat_initrd
 from .payload import (
     BootArtifacts,
@@ -850,6 +850,7 @@ def run_hw_qa(
             require_speakers=_require_speakers(),
             require_login=_qa_login(info.profile),
             require_silent=_silent(info.profile),
+            audio_alarms=read_audio_alarms(b1_out_dir / "audio-watch.txt"),
             require_plymouth_animation=_shows_spinner(info.profile),
             spinner=b1_spinner,
             display_connected=_display_connected(pre, b1_out_dir),
@@ -935,6 +936,7 @@ def run_hw_qa(
                 require_topbar="gnome" in info.profile,
                 require_speakers=_require_speakers(),
                 require_silent=_silent(info.profile),
+                audio_alarms=read_audio_alarms(b2_out_dir / "audio-watch.txt"),
                 require_login=_qa_login(info.profile),
                 require_plymouth_animation=_shows_spinner(info.profile),
                 spinner=b2_spinner,

@@ -858,11 +858,6 @@ wait_for_speakers
 SG_UPGRADE_RC=$(systemctl show aurora-speaker-upgrade.service -p ExecMainStatus --value 2>/dev/null || true)
 SG_INTERFACE=$(head -c 40 /var/lib/aurora-speaker-upgrade/interface 2>/dev/null | tr -d '\n' || true)
 
-AUDIO_SILENT=off
-if [ "$(get_arg aurora.qa.silent || echo 0)" = 1 ]; then
-  AUDIO_SILENT=no
-  qa_silent && AUDIO_SILENT=yes
-fi
 FAILED_UNITS=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | paste -sd, - || true)
 SG_UNIT="speakerguardd-v2.service"
 if ! systemctl cat speakerguardd-v2.service >/dev/null 2>&1; then
@@ -928,7 +923,6 @@ blkid > "$OUT_DIR/blkid.txt" 2>/dev/null || true
 systemd-analyze time > "$OUT_DIR/systemd-analyze.txt" 2>/dev/null || true
 systemd-analyze blame --no-pager | head -n 40 >> "$OUT_DIR/systemd-analyze.txt" 2>/dev/null || true
 [ -r /run/aurora-qa/initrd-root.journal ] && cp /run/aurora-qa/initrd-root.journal "$OUT_DIR/initrd-root.journal" || true
-[ -r /run/aurora-qa/audio-watch.txt ] && cp /run/aurora-qa/audio-watch.txt "$OUT_DIR/audio-watch.txt" || true
 [ -r /run/aurora-qa/spinner.txt ] && cp /run/aurora-qa/spinner.txt "$OUT_DIR/spinner.txt" || true
 for s in /sys/class/drm/*/status; do
   [ -r "$s" ] && echo "$s $(cat "$s")"
@@ -937,6 +931,14 @@ if grep -q 'ftrace=function' /proc/cmdline 2>/dev/null; then
   for t in /sys/kernel/tracing/trace /sys/kernel/debug/tracing/trace; do
     [ -r "$t" ] && { cp "$t" "$OUT_DIR/ftrace.txt" || true; break; }
   done
+fi
+
+# Last, so that a stream during the checks above still counts. The host reads the log too.
+[ -r /run/aurora-qa/audio-watch.txt ] && cp /run/aurora-qa/audio-watch.txt "$OUT_DIR/audio-watch.txt" || true
+AUDIO_SILENT=off
+if [ "$(get_arg aurora.qa.silent || echo 0)" = 1 ]; then
+  AUDIO_SILENT=no
+  qa_silent && AUDIO_SILENT=yes
 fi
 
 # Serialize structured JSON using python3 if available, else minimal safe JSON.

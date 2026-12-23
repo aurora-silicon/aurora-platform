@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import re
 from pathlib import Path
 
 
@@ -144,6 +145,14 @@ def _topbar_failures(report: dict, boot_num: int) -> list[str]:
     return out
 
 
+def read_audio_alarms(path: Path) -> list[str]:
+    """The audio watcher's lines about sound that reached an unmuted or a network output."""
+    if not path.is_file():
+        return []
+    return [line.strip() for line in path.read_text(errors="replace").splitlines()
+            if re.match(r"[0-9.]+ (UNMUTED|NETWORK OUTPUT) ", line)]
+
+
 def evaluate_boot_report(
     report: dict | None,
     *,
@@ -167,6 +176,7 @@ def evaluate_boot_report(
     require_speakers: bool = False,
     require_login: bool = False,
     require_silent: bool = False,
+    audio_alarms: list[str] | None = None,
 ) -> AssertionResult:
     """Evaluate a single boot's qa-report.json against hard QA invariants."""
     failures: list[str] = []
@@ -212,6 +222,9 @@ def evaluate_boot_report(
     if require_silent and report.get("audio_silent") != "yes":
         failures.append(f"boot {boot_num}: silence not proven (audio_silent="
                         f"{report.get('audio_silent') or 'not recorded'}); do not run more rows")
+    if require_silent and audio_alarms:
+        failures.append(f"boot {boot_num}: sound reached an output that was not muted "
+                        f"({audio_alarms[0]}); do not run more rows")
 
     if require_login:
         modes = {str(x).split(":")[0] for x in (report.get("topbar") or {}).get("shells") or []}
@@ -219,6 +232,9 @@ def evaluate_boot_report(
             if report.get("login") != "session":
                 failures.append(f"boot {boot_num}: the QA user's session did not start "
                                 f"(login={report.get('login') or 'not recorded'})")
+            if "initial-setup" not in modes:
+                failures.append(f"boot {boot_num}: GNOME Initial Setup did not appear, "
+                                "a new user could not create an account")
             if not modes - {"gdm", "initial-setup"}:
                 failures.append(f"boot {boot_num}: no gnome-shell in the QA user's session")
         elif "gdm" not in modes:
