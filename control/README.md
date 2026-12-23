@@ -52,7 +52,10 @@ password every time and sets the kernel option `capture_privacy.mode=0` for the
 next start, with `grubby` on Fedora and with
 `/etc/default/grub.d/60-aurora-control.cfg` on Arch, Omarchy, Debian and Ubuntu.
 On NixOS, and wherever it does not know the way, it prints what to add. If a step
-fails, it takes the option out again. `privacy on` removes the option. A desktop
+fails, it takes the option out again. `privacy on` removes the option. Only a
+saved `off` leaves the indicator off at a start: with a damaged file it is on.
+The helper runs once at a time and drops the limits of the calling program, so
+that no program can spoil the saved choice or the boot files. A desktop
 may still show an icon of its own while the indicator is off. Camera lights that
 the hardware controls are never touched.
 

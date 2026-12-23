@@ -1,5 +1,6 @@
 """aurora-control against a fake sysfs tree and a fake pkexec."""
 import contextlib
+import fcntl
 import importlib.machinery
 import importlib.util
 import io
@@ -7,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -279,6 +281,19 @@ class PrivacyTest(FakeMac):
         self.assertFalse(drop_in.exists())
         self.assertFalse(self.next_start.exists())
 
+    def test_failed_off_is_undone_when_nobody_reads_the_messages(self):
+        self.there('usr/bin/grubby')
+        self.broken = [1]
+        with mock.patch('builtins.print', side_effect=BrokenPipeError):
+            real, self.helper.subprocess = self.helper.subprocess, mock.Mock(
+                run=lambda command, **_: (self.ran.append(command), subprocess.CompletedProcess(
+                    command, self.broken.pop() if self.broken else 0, stderr='broken'))[1],
+                CalledProcessError=subprocess.CalledProcessError)
+            self.addCleanup(setattr, self.helper, 'subprocess', real)
+            self.assertEqual(self.helper.main(['privacy-off']), 1)
+        self.assertIn('--remove-args=capture_privacy.mode=0', self.ran[1])
+        self.assertFalse(self.next_start.exists())
+
     def test_failed_off_when_the_boot_partition_went_away(self):
         state = 'boot/efi/Aurora/limine/state'
         self.there('etc/default/grub.d/x', 'usr/lib/aurora/aurora-limine-update', state)
@@ -362,6 +377,57 @@ class PrivacyTest(FakeMac):
         self.assertEqual(self.run_main(self.helper, 'restore')[0], 0)
         self.assertEqual((self.kernel / 'mode').read_text(), '1\n')
 
+    def test_a_damaged_choice_shows_the_indicator(self):
+        self.saved.parent.mkdir()
+        self.there('usr/bin/grubby')
+        for rubbish in (b'', b'\n', b'of\n', b'\xff'):
+            (self.kernel / 'mode').write_text('0\n')
+            self.next_start.write_bytes(rubbish)
+            code, _, err = self.run_main(self.helper, 'restore')
+            self.assertEqual((code, err), (1, 'The saved privacy setting is not valid; the indicator is on.\n'))
+            self.assertEqual((self.kernel / 'mode').read_text(), '1\n')
+        self.assertEqual(self.privacy('on')[0], 0)  # it may have been 'off', so the option goes too
+        self.assertIn('--remove-args=capture_privacy.mode=0', self.ran[0])
+        self.assertEqual(self.next_start.read_text(), 'on\n')
+
+    def test_overlapping_calls_wait_for_each_other(self):
+        self.saved.parent.mkdir()
+        self.next_start.write_text('on\n')
+        unfinished = self.root / 'state/privacy.new'
+        unfinished.write_text('on\n')  # another call is about to rename it
+        directory = os.open(self.root / 'state', os.O_RDONLY)
+        self.addCleanup(os.close, directory)
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        other = threading.Thread(target=self.helper.main, args=(['privacy-on'],), daemon=True)
+        other.start()
+        other.join(0.3)
+        self.assertTrue(other.is_alive())
+        self.assertEqual(unfinished.read_text(), 'on\n')
+        fcntl.flock(directory, fcntl.LOCK_UN)
+        other.join(10)
+        self.assertFalse(other.is_alive())
+        self.assertEqual(self.next_start.read_text(), 'on\n')
+
+    def test_limits_and_signals_of_the_caller_do_not_count(self):
+        script = f"""
+import importlib.machinery, importlib.util, os, resource, signal, sys
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader('helper', {str(CONTROL / 'aurora-control-helper')!r})
+helper = importlib.util.module_from_spec(importlib.util.spec_from_loader('helper', loader))
+loader.exec_module(helper)
+helper.PRIVACY, helper.STATE, helper.ROOT = {str(self.kernel)!r}, {str(self.root / 'state')!r}, {str(self.system)!r}
+resource.setrlimit(resource.RLIMIT_FSIZE, (0, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+helper.drop_what_the_caller_set()
+for name in ('SIGINT', 'SIGHUP', 'SIGQUIT', 'SIGTSTP'):
+    os.kill(os.getpid(), getattr(signal, name))
+assert helper.subprocess.run(['false']).returncode == 1
+sys.exit(helper.main(['privacy-on']))
+"""
+        done = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=30)
+        self.assertEqual((done.returncode, done.stderr), (0, ''))
+        self.assertEqual(self.next_start.read_text(), 'on\n')
+
     def test_no_indicator_in_this_kernel(self):
         self.cli.PRIVACY = self.helper.PRIVACY = str(self.root / 'absent')
         for args in (['status'], ['on'], ['off'], ['style', 'dot'], ['style', 'list']):
@@ -369,7 +435,7 @@ class PrivacyTest(FakeMac):
         self.assertEqual(self.commands, [])
         self.assertEqual(self.run_main(self.helper, 'privacy-off')[0], 3)
         self.assertEqual(self.run_main(self.helper, 'privacy-on')[0], 3)
-        self.saved.parent.mkdir()
+        self.saved.parent.mkdir(exist_ok=True)
         self.next_start.write_text('on\n')
         (self.root / 'state/privacy-style').write_text('dot\n')
         self.assertEqual(self.run_main(self.helper, 'restore'), (0, '', ''))

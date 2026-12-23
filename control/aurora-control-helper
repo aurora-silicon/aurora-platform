@@ -10,8 +10,12 @@ Each first argument has a polkit action of its own; privacy-off always asks
 for an administrator.
   aurora-control-helper restore                 apply the saved choices, at boot
 """
+import contextlib
+import fcntl
 import glob
 import os
+import resource
+import signal
 import subprocess
 import sys
 import time
@@ -33,8 +37,37 @@ OK, FAILED, USAGE, NO_HARDWARE, NO_RIGHTS = range(5)
 
 
 def fail(message, code):
-    print(message, file=sys.stderr)
+    with contextlib.suppress(OSError):  # nobody may be reading, and what follows must still run
+        print(message, file=sys.stderr, flush=True)
     return code
+
+
+def drop_what_the_caller_set():
+    """pkexec keeps the caller's limits and terminal. Neither may stop a write halfway."""
+    for name in ('FSIZE', 'CPU', 'AS', 'DATA'):
+        with contextlib.suppress(ValueError, OSError):  # only root may raise a hard limit
+            resource.setrlimit(getattr(resource, f'RLIMIT_{name}'), (resource.RLIM_INFINITY,) * 2)
+    with contextlib.suppress(ValueError, OSError):
+        resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 524288))
+    for name in ('SIGINT', 'SIGQUIT', 'SIGHUP', 'SIGTSTP'):
+        signal.signal(getattr(signal, name), signal.SIG_IGN)
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)  # or the exit codes of the boot tools are lost
+
+
+@contextlib.contextmanager
+def one_at_a_time():
+    """Calls that overlap must not share the files that they write."""
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        directory = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        yield  # nothing can be saved either, and save() says so
+        return
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(directory)
 
 
 def apply_notch(state):
@@ -166,7 +199,7 @@ def privacy_off():
 def privacy_on():
     code = OK
     # The option first: after 'off', only this brings the indicator back for good.
-    if saved('privacy') == 'off' or os.path.exists(ROOT + GRUB_FILE):
+    if saved('privacy') not in (None, 'on') or os.path.exists(ROOT + GRUB_FILE):
         commands = boot_commands(False)
         if commands is None:
             code = by_hand('Remove')
@@ -192,8 +225,11 @@ def saved(name):
 def restore():
     code = OK
     if os.path.isdir(PRIVACY):  # not with a kernel that has no indicator
-        if saved('privacy') == 'on':
+        privacy = saved('privacy')
+        if privacy not in (None, 'off'):  # a damaged choice must not hide the indicator
             code = raise_mode()
+            if privacy != 'on':
+                code = fail('The saved privacy setting is not valid; the indicator is on.', FAILED)
         style = saved('privacy-style')
         if style in STYLES:
             code = set_privacy('style', style) or code
@@ -229,6 +265,11 @@ def main(args):
     os.umask(0o022)
     if args == ['restore']:
         return restore()
+    with one_at_a_time():
+        return change(args)
+
+
+def change(args):
     if len(args) == 2 and args[0] == 'notch' and args[1] in VALUES:
         state = VALUES[args[1]]
         return apply_notch(state) or save('notch', state)
@@ -242,4 +283,5 @@ def main(args):
 
 
 if __name__ == '__main__':
+    drop_what_the_caller_set()
     sys.exit(main(sys.argv[1:]))
