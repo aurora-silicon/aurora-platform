@@ -6,25 +6,34 @@ import os
 import subprocess
 import sys
 
-VERSION = '1.0'
+VERSION = '1.1'
 HELPER = '/usr/libexec/aurora/aurora-control-helper'
 NOTCH = '/sys/class/drm/card*-eDP-*/notch'
+PRIVACY = '/sys/module/capture_privacy/parameters'
+NEXT_START = '/var/lib/aurora/control/privacy'
 
 OK, FAILED, USAGE, NO_HARDWARE, NO_RIGHTS = range(5)
 
 HELP = """\
 Usage: aurora-control notch on|off|status
+       aurora-control privacy on|off|status
+       aurora-control privacy style NAME|list
 
   notch on      use the whole screen, including the area beside the notch
   notch off     keep the desktop below the notch
   notch status  show the current setting
 
-The change is immediate and is kept after a restart.
+  privacy on      show on the screen when the camera or microphone is in use
+  privacy off     stop showing it; needs an administrator and a restart
+  privacy status  show the current setting
+  privacy style   choose how it looks; 'list' names the styles
+
+Changes are kept after a restart, and all but 'privacy off' are immediate.
 
   --help        show this help
   --version     show the version
 
-Exit codes: 0 done, 1 failed, 2 wrong arguments, 3 this Mac has no notch,
+Exit codes: 0 done, 1 failed, 2 wrong arguments, 3 this Mac does not have it,
 4 no permission.
 """
 
@@ -32,6 +41,14 @@ NOTCH_TEXT = {
     'shown': 'Notch: on. The desktop uses the whole screen.',
     'hidden': 'Notch: off. The desktop stays below the notch.',
 }
+
+STYLES = {
+    'auto': 'a dot next to a notch, otherwise an outline',
+    'dot': 'a small dot next to the camera',
+    'outline': 'a line around the camera area, or along the top edge',
+}
+PRIVACY_WARNING = ('Without the indicator, a program can use the camera or microphone '
+                   'without the screen showing it.')
 
 
 def fail(message, code):
@@ -70,9 +87,43 @@ def notch(value):
     return OK
 
 
-# setting: (function, the values it takes)
+def read(path):
+    try:
+        with open(path, encoding='ascii') as file:
+            return file.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def privacy(value, style=None):
+    mode = read(f'{PRIVACY}/mode')
+    if mode is None:
+        return fail('This system has no on-screen privacy indicator.', NO_HARDWARE)
+    if style == 'list':
+        current = read(f'{PRIVACY}/style')
+        for name, text in STYLES.items():
+            print(f"{'*' if name == current else ' '} {name:8} {text}")
+        return OK
+    if value == 'off':
+        print(PRIVACY_WARNING, flush=True)
+    if value != 'status':
+        code = as_root(f'privacy-{value}', *([style] if style else []))
+        if code != OK:
+            return code
+        mode = read(f'{PRIVACY}/mode')
+    state = 'off' if mode == '0' else 'on'
+    print(f"Privacy indicator: {state}, style {read(f'{PRIVACY}/style')}.")
+    if state == 'off':
+        print('Your desktop may show an icon of its own.')
+    elif read(NEXT_START) == 'off':
+        print('It is off after the next restart.')
+    return OK
+
+
+# setting: (function, the arguments it takes)
 SETTINGS = {
-    'notch': (notch, ('on', 'off', 'status')),
+    'notch': (notch, [['on'], ['off'], ['status']]),
+    'privacy': (privacy, [['on'], ['off'], ['status'], *(['style', s] for s in ('list', *STYLES))]),
 }
 
 
@@ -88,10 +139,11 @@ def main(args):
         return USAGE
     if args[0] not in SETTINGS:
         return fail(f"Unknown setting '{args[0]}'. See aurora-control --help.", USAGE)
-    function, values = SETTINGS[args[0]]
-    if len(args) != 2 or args[1] not in values:
-        return fail(f"Use 'aurora-control {args[0]} {'|'.join(values)}'.", USAGE)
-    return function(args[1])
+    function, forms = SETTINGS[args[0]]
+    if args[1:] not in forms:
+        choices = ', '.join(' '.join(form) for form in forms)
+        return fail(f"After 'aurora-control {args[0]}', use one of: {choices}.", USAGE)
+    return function(*args[1:])
 
 
 if __name__ == '__main__':
