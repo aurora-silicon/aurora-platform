@@ -6,11 +6,13 @@ import os
 import subprocess
 import sys
 
-VERSION = '1.1'
+VERSION = '1.2'
 HELPER = '/usr/libexec/aurora/aurora-control-helper'
 NOTCH = '/sys/class/drm/card*-eDP-*/notch'
 PRIVACY = '/sys/module/capture_privacy/parameters'
 NEXT_START = '/var/lib/aurora/control/privacy'
+DESKTOP = ('/usr/share/wayland-sessions/*.desktop', '/usr/share/xsessions/*.desktop',
+           '/etc/systemd/system/display-manager.service')
 
 OK, FAILED, USAGE, NO_HARDWARE, NO_RIGHTS = range(5)
 
@@ -22,6 +24,7 @@ Usage: aurora-control notch on|off|status
   notch on      use the whole screen, including the area beside the notch
   notch off     keep the desktop below the notch
   notch status  show the current setting
+                (text consoles always stay below the notch)
 
   privacy on      show on the screen when the camera or microphone is in use
   privacy off     stop showing it; needs an administrator and a restart
@@ -40,6 +43,10 @@ Exit codes: 0 done, 1 failed, 2 wrong arguments, 3 this Mac does not have it,
 NOTCH_TEXT = {
     'shown': 'Notch: on. The desktop uses the whole screen.',
     'hidden': 'Notch: off. The desktop stays below the notch.',
+}
+CONSOLE_TEXT = {
+    'shown': 'Notch: on, for a desktop. The text console always stays below the notch.',
+    'hidden': 'Notch: off. The text console always stays below the notch.',
 }
 
 STYLES = {
@@ -83,7 +90,8 @@ def notch(value):
             state = file.read().strip()
     except OSError as error:
         return fail(f'Cannot read the notch setting: {error.strerror}.', FAILED)
-    print(NOTCH_TEXT.get(state, f'Notch: {state}'))
+    text = NOTCH_TEXT if any(map(glob.glob, DESKTOP)) else CONSOLE_TEXT
+    print(text.get(state, f'Notch: {state}'))
     return OK
 
 

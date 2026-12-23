@@ -40,6 +40,9 @@ class FakeMac(unittest.TestCase):
         self.cli = load('aurora-control')
         self.helper = load('aurora-control-helper')
         self.cli.NOTCH = self.helper.NOTCH = str(self.drm / 'card*-eDP-*/notch')
+        self.session = self.root / 'gnome.desktop'
+        self.session.touch()
+        self.cli.DESKTOP = (str(self.root / '*.desktop'),)
         self.helper.STATE = str(self.root / 'state')
         self.helper.LOCK = str(self.root / 'lock')
         self.helper.RESTORE_WAIT = 0
@@ -92,6 +95,14 @@ class NotchTest(FakeMac):
             self.assertTrue(out.startswith(text), out)
         self.assertEqual(self.commands, [])
         self.assertFalse(self.saved.exists())
+
+    def test_without_a_desktop_the_text_is_about_the_console(self):
+        self.assertIn('The desktop', self.control('notch', 'off')[1])
+        self.session.unlink()
+        for value, state in (('on', 'on, for a desktop'), ('off', 'off'), ('status', 'off')):
+            code, out, _ = self.control('notch', value)
+            self.assertEqual((code, out), (0, f'Notch: {state}. The text console always stays '
+                                              'below the notch.\n'))
 
     def test_no_notch(self):
         self.notch.unlink()
@@ -485,7 +496,7 @@ class InstallTest(unittest.TestCase):
             self.assertIn(f'ExecStart={helper} restore', (units / 'aurora-control-restore.service').read_text())
             self.assertIn(f'ExecStartPre=-+{helper} restore',
                           (units / 'plasmalogin.service.d/zz-aurora-control.conf').read_text())
-            self.assertTrue((units / 'graphical.target.wants/aurora-control-restore.service').is_file())
+            self.assertTrue((units / 'multi-user.target.wants/aurora-control-restore.service').is_file())
             policy = ET.parse(root / 'share/polkit-1/actions/org.aurorasilicon.control.policy')
             for action in policy.iter('action'):
                 notes = {n.get('key').rsplit('.', 1)[1]: n.text for n in action.iter('annotate')}

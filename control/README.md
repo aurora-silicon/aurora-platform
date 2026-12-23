@@ -13,7 +13,8 @@ One command for Aurora settings of this Mac:
     aurora-control privacy style list
 
 Changes are kept after a restart. All but `privacy off` are immediate, without
-logging out. Macs without a notch say `This Mac has no notch.`
+logging out. Text consoles always stay below the notch, whatever the setting.
+Without a desktop the command says so. Macs without a notch say `This Mac has no notch.`
 
 Exit codes: 0 done, 1 failed, 2 wrong arguments, 3 this Mac does not have it,
 4 no permission.
@@ -29,9 +30,13 @@ Exit codes: 0 done, 1 failed, 2 wrong arguments, 3 this Mac does not have it,
   needed. The action covers only `aurora-control-helper notch`, and the helper
   takes only `on` and `off`. Every other setting has an action of its own.
 - The choice is saved in `/var/lib/aurora/control/notch`.
-  `aurora-control-restore.service` applies it before the login screen. Without
+  `aurora-control-restore.service` applies it before the login screen, and also
+  on a system that starts without a desktop. Without
   a saved choice the service does not run. Delete the file to go back to the default
   at the next restart.
+- The kernel's own console never uses the area beside the notch. Fedora's text
+  consoles are kmscon, which takes the screen over like a desktop; Aurora's build
+  leaves that area out by itself.
 - Plasma Login hides the notch at every start, unless `on` is saved, so the panel
   is switched at most once at a start.
 
