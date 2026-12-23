@@ -172,7 +172,9 @@ class KernelHandlerTests(unittest.TestCase):
         self.assertEqual(pb.platform_value('power-saver', ['cool', 'quiet', 'balanced']), 'quiet')
         self.assertIsNone(pb.platform_value('power-saver', ['cool', 'balanced']))
         self.assertIsNone(pb.platform_value('power-saver', ['balanced', 'performance']))
-        self.assertIsNone(pb.platform_value('performance', ['low-power', 'balanced']))
+        # A Mac without High Power mode: balanced is the handler's fastest.
+        self.assertEqual(pb.platform_value('performance', ['low-power', 'balanced']), 'balanced')
+        self.assertIsNone(pb.platform_value('performance', ['low-power']))
         self.assertIsNone(pb.platform_value(None, apple))
 
     def test_each_profile_reaches_the_handler(self):
@@ -184,6 +186,14 @@ class KernelHandlerTests(unittest.TestCase):
         self.assertEqual(profile.read_text(), 'performance')
         self.assertEqual(kernel.hand_over('balanced'), ({'platform-profile-0': 'balanced'}, None))
         self.assertEqual(profile.read_text(), 'balanced')
+
+    def test_performance_lifts_the_ceiling_without_high_power_mode(self):
+        profile = handler(self.root, choices='low-power balanced')
+        kernel = pb.KernelHandlers(str(self.root))
+        self.assertEqual(kernel.hand_over('power-saver'), ({'platform-profile-0': 'low-power'}, 'apple-clpc'))
+        self.assertEqual(kernel.hand_over('performance'), ({'platform-profile-0': 'balanced'}, None))
+        self.assertEqual(profile.read_text(), 'balanced')
+        self.assertEqual(self.logged[-1], 'apple-clpc (platform-profile-0): balanced for performance')
 
     def test_a_handler_that_holds_the_value_is_not_written(self):
         # power-profiles-daemon writes the class before it announces the profile.

@@ -57,10 +57,13 @@ KERNEL_HANDLERS = ('apple-clpc',)
 # power-profiles-daemon 0.30's order of preference: a handler gets the first
 # one its choices file lists, and nothing when it lists none (where
 # power-profiles-daemon writes balanced, the CPU budget here applies instead).
+# apple-clpc lists performance only on a Mac with High Power mode.  Elsewhere
+# balanced is its fastest profile, and performance has to select it, or the
+# low-power ceiling would stay when the user leaves power-saver that way.
 PLATFORM_NAMES = {
     'power-saver': ('low-power', 'quiet'),
     'balanced': ('balanced',),
-    'performance': ('performance',),
+    'performance': ('performance', 'balanced'),
 }
 UNBOUNDED = 2147483647  # kHz: removes the user maximum request
 PERIOD = 0.1            # seconds: macOS's Low Power Mode budget window

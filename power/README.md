@@ -92,22 +92,25 @@ says so in the journal and stays idle.
 
 ### When the kernel budgets Power Saver itself
 
-On the M5 Pro and Max (T6050) and the M4 Max (T6041) the kernel's CLPC driver
-registers a platform profile: `/sys/class/platform-profile/*/name` reads
-`apple-clpc` and `choices` reads `low-power balanced performance`. Its
-low-power profile caps the CPU itself: on the T6050 at 2808 MHz and macOS Low
-Power Mode's measured package power, on the T6041 at 2808 MHz only. On the
-14-inch M5 Pro its performance profile sends macOS's High Power mode record
-to the SMC.
+Where the kernel's CLPC driver knows a CPU ceiling for low power, it registers
+a platform profile that applies it: `/sys/class/platform-profile/*/name` reads
+`apple-clpc`. The ceiling comes from the boot loader's device tree
+(`apple,low-power-frequency-max-mhz`) or from the driver's own value for the
+M4 Max (T6041), the M5 (T8142) and the M5 Pro and Max (T6050). On the T6050
+low-power means 2808 MHz and macOS Low Power Mode's measured package power, on
+the T6041 2808 MHz only. `choices` reads `low-power balanced`. Only a Mac with
+High Power mode (`apple,high-power-mode` in its device tree) lists
+`performance` too, which sends macOS's High Power mode record to the SMC.
 
 The daemon hands that handler every profile, by the name its `choices` file
 lists (power-saver: `low-power`, else `quiet`, as power-profiles-daemon 0.30
-picks them). tuned-ppd, on Fedora, drives only ACPI's
-`/sys/firmware/acpi/platform_profile`, which a device tree boot never has, so
-without this the handler would stay at `balanced`. power-profiles-daemon,
-with Aurora's class-device patch on Arch Linux ARM and NixOS, writes the
-handler before it announces a profile; the daemon then finds the value there
-and writes nothing.
+picks them; performance: `performance`, else `balanced`, so that the low-power
+ceiling goes away on a Mac without High Power mode too). tuned-ppd, on Fedora,
+drives only ACPI's `/sys/firmware/acpi/platform_profile`, which a device tree
+boot never has, so without this the handler would stay at `balanced`.
+power-profiles-daemon, with Aurora's class-device patch on Arch Linux ARM and
+NixOS, writes the handler before it announces a profile; the daemon then finds
+the value there and writes nothing.
 
 In Power Saver the daemon does not cap the CPU while the handler reads back
 its power-saver value, since a second budget would cap the CPU twice. If the
