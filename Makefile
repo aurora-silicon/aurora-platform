@@ -134,7 +134,7 @@ install-cec:
 	install -Dm644 cec/70-aurora-cec.rules $(DESTDIR)$(LIBDIR)/udev/rules.d/70-aurora-cec.rules
 	install -Dm644 cec/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-cec/README.md
 
-# aurora-control: settings of this Mac, today the notch (control/README.md).
+# aurora-control: settings of this Mac (control/README.md).
 # Nothing to enable: the restore unit runs only after a choice was made.
 install-control:
 	install -Dm755 control/aurora-control $(DESTDIR)$(PREFIX)/bin/aurora-control

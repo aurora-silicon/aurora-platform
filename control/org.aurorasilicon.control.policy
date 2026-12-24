@@ -18,6 +18,29 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/aurora/aurora-control-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">notch</annotate>
   </action>
+  <!-- The same for the rounded bottom corners, and for both at once. -->
+  <action id="org.aurorasilicon.control.bottom">
+    <description>Show or hide the rounded bottom corners of the built-in screen</description>
+    <message>Authentication is required to change the setting for the bottom corners</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/aurora/aurora-control-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">bottom</annotate>
+  </action>
+  <action id="org.aurorasilicon.control.rectangle">
+    <description>Show or hide the notch area and the rounded bottom corners of the built-in screen</description>
+    <message>Authentication is required to change the shape of the picture</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/aurora/aurora-control-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">rectangle</annotate>
+  </action>
   <!-- Turning the indicator on, or choosing its style, never hides it. -->
   <action id="org.aurorasilicon.control.privacy-on">
     <description>Turn on the on-screen camera and microphone indicator</description>
