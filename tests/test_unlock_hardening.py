@@ -225,6 +225,26 @@ class KeyboardTests(unittest.TestCase):
                 log = Path(temporary) / 'log'
                 self.assertEqual('dracut' in (log.read_text() if log.exists() else ''), rebuilt)
 
+    def test_the_prompt_names_a_keyboard_other_than_us(self):
+        script = (ROOT / 'libexec/aurora-initrd-root').read_text()
+        prompt = script[script.index('aurora_unlock_prompt() {'):script.index('omarchy_mac_encrypt_open_continue() {')]
+        self.assertIn('--id=aurora-root "$(aurora_unlock_prompt)"', script)
+        plain = 'Unlock Aurora root:\n'
+        for keyboard, vconsole, expected in (
+                ('XKBLAYOUT="de"\n', 'KEYMAP=us\n', 'Unlock Aurora root (de keyboard):\n'),
+                ('XKBLAYOUT="us"\n', None, plain), (None, 'KEYMAP=de\nXKBLAYOUT=de,us\n', 'Unlock Aurora root (de keyboard):\n'),
+                (None, 'KEYMAP=us\n', plain), (None, None, plain), ('XKBLAYOUT="$(reboot)"\n', None, plain)):
+            with self.subTest(keyboard=keyboard, vconsole=vconsole), tempfile.TemporaryDirectory() as temporary:
+                for name, text in (('keyboard', keyboard), ('vconsole.conf', vconsole)):
+                    if text is not None:
+                        (Path(temporary) / name).write_text(text)
+                result = subprocess.run(['bash', '-c', f"""
+                    set -euo pipefail
+                    AURORA_DEBIAN_KEYBOARD={temporary}/keyboard; AURORA_VCONSOLE_CONF={temporary}/vconsole.conf
+                    {prompt}
+                    aurora_unlock_prompt"""], capture_output=True, text=True)
+                self.assertEqual((result.stdout, result.returncode), (expected, 0), result.stderr)
+
     def test_debian_does_not_ask_localed(self):
         with tempfile.TemporaryDirectory() as temporary:
             (Path(temporary) / 'default-keyboard').write_text('XKBLAYOUT="de"\n')
