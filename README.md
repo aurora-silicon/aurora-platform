@@ -68,7 +68,7 @@ The interactive initrd prompt publishes the passphrase only after cryptsetup unl
 
 The unit never takes tty1: systemd's terminal reset and hangup cut Plymouth off its keyboard, so a splash prompt would never see a keystroke. The text wizard opens tty1 itself after asking Plymouth to quit with a time bound, and stops a splash that does not answer, so the wizard can never stay hidden behind it; the console is cleared, and systemd status lines and kernel messages are muted while the prompts are on screen. Input mistakes are asked again in place. Any other failure shows its cause (on desktops the splash is released to show it) and offers a retry in the same boot; the owner and encryption journals make every attempt resumable, including an account created without its password. In the text wizard the disk is rekeyed before the account password is set, so the two never diverge. While setup is pending the greeter and login prompts are skipped rather than failed.
 
-The initrd wrapper keeps the converter byte-preserved and overrides only its presentation: the splash message carries the percentage (`Encrypting your drive... 37%`), because many Plymouth themes ignore system-update progress, and the message is replaced, not stacked, ending with `Your drive is encrypted. Starting Aurora...`.
+The initrd wrapper keeps the converter byte-preserved and overrides only its presentation: the splash message carries the percentage (`Encrypting your drive... 37%. This takes a few minutes and happens only once. Don't turn off your Mac.`), because many Plymouth themes ignore system-update progress, and the message is replaced, not stacked, ending with `Your drive is encrypted. Starting Aurora...`.
 
 ## SELinux (Fedora)
 
