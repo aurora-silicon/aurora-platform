@@ -1086,13 +1086,15 @@ note_boot_keymap() {
 # "certain", initrds that can't be read are rebuilt too.
 prompt_follows_keyboard() {
   local wanted status=0
+  exec 8> "$run_dir/aurora-initrd-keymap.lock" || return 1
+  flock 8 || { exec 8>&-; return 1; }
   if [[ -e ${nixos_marker:-/etc/NIXOS} ]]; then
-    note_boot_keymap && return 0
+    note_boot_keymap || status=1
+    exec 8>&-
+    (( status == 0 )) && return 0
     warn 'could not leave the keyboard for the disk password prompt on Boot'
     return 1
   fi
-  exec 8> "$run_dir/aurora-initrd-keymap.lock" || return 1
-  flock 8 || { exec 8>&-; return 1; }
   wanted=$(keyboard_settings < <(cat -- "$(prompt_keyboard_file)" 2>/dev/null))
   initrds_have_keyboard "$wanted" || status=$?
   if (( status == 1 )) || { (( status == 2 )) && [[ ${1:-} == certain ]]; }; then
