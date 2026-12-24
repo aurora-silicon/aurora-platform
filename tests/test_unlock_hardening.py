@@ -248,6 +248,11 @@ class KeyboardTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn('colemak', note.read_text())
             self.assertEqual([p.name for p in note.parent.iterdir()], ['keymap'])
+            # One the initrd would not take keeps the key too.
+            result = self.run_keyboard(temporary, 'prompt_follows_keyboard certain', vconsole='XKBLAYOUT=de\n',
+                                       extra=extra + '\nckbcomp() { echo "keycode 1 = a"; head -c 1048577 /dev/zero; }')
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('colemak', note.read_text())
             # A layout from the configuration is in the initrd already.
             result = self.run_keyboard(temporary, 'prompt_follows_keyboard certain', vconsole='KEYMAP=fr\n',
                                        declared='layout=fr\nvariant=\n', extra=extra)
@@ -259,18 +264,29 @@ class KeyboardTests(unittest.TestCase):
         load = script[script.index('aurora_load_boot_keymap() {'):script.index('omarchy_mac_encrypt_open_continue() {')]
         ask = script[script.index('omarchy_mac_encrypt_open_continue() {'):]
         self.assertLess(ask.index('aurora_load_boot_keymap'), ask.index('systemd-ask-password'))
-        for noted, loaded in (('keycode 21 = z\n', True), (None, False), ('', False), ('x' * 262144, False), ('link', False)):
+        for noted, own, loaded in (
+                ('keycode 21 = z\n', 'KEYMAP=us\n', True), ('keycode 21 = z\n', 'KEYMAP="us"\n', True),
+                ('keycode 21 = z\n', None, True), ('keycode 21 = z\n', 'FONT=x\n', True),
+                # The owner's configuration names a keymap: the initrd was built with it.
+                ('keycode 21 = z\n', 'KEYMAP=fr\n', False),
+                ('keycode 21 = z\n', 'KEYMAP=/nix/store/0-xkb-console-keymap\n', False),
+                # "de e2" is 309491 bytes.
+                ('x' * 309491, 'KEYMAP=us\n', True), ('x' * 1048576, 'KEYMAP=us\n', True),
+                ('x' * 1048577, 'KEYMAP=us\n', False), (None, 'KEYMAP=us\n', False), ('', 'KEYMAP=us\n', False),
+                ('link', 'KEYMAP=us\n', False)):
             for status in (0, 1):
-                with self.subTest(noted=(noted or '')[:20], status=status), tempfile.TemporaryDirectory() as temporary:
+                with self.subTest(noted=(noted or '')[:20], own=own, status=status), tempfile.TemporaryDirectory() as temporary:
                     temporary = Path(temporary)
                     (temporary / 'omarchy').mkdir()
                     if noted == 'link':
                         (temporary / 'omarchy/keymap').symlink_to('/etc/hostname')
                     elif noted is not None:
                         (temporary / 'omarchy/keymap').write_text(noted)
+                    if own is not None:
+                        (temporary / 'vconsole.conf').write_text(own)
                     result = subprocess.run(['bash', '-c', f"""
                         set -euo pipefail
-                        BOOT_MNT={temporary}
+                        BOOT_MNT={temporary}; AURORA_VCONSOLE_CONF={temporary}/vconsole.conf
                         omarchy_mac_encrypt_say() {{ :; }}
                         loadkeys() {{ echo "$*" >> {temporary}/calls; return {status}; }}
                         {load}

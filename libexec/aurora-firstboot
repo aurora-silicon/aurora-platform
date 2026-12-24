@@ -1071,7 +1071,8 @@ note_boot_keymap() {
   fi
   options=$(setting "$vconsole_conf" XKBOPTIONS)
   "${AURORA_CKBCOMP:-ckbcomp}" -model pc105 -layout "$kb_layout" -variant "$kb_variant" \
-    ${options:+-option "$options"} > "$note.new" && grep -q '^keycode' "$note.new" || { rm -f -- "$note.new"; return 1; }
+    ${options:+-option "$options"} > "$note.new" && grep -q '^keycode' "$note.new" &&
+    (( $(stat -c %s "$note.new") <= 1048576 )) || { rm -f -- "$note.new"; return 1; }  # the initrd takes 1 MiB
   if [[ ! -L $note && -f $note ]] && cmp -s -- "$note.new" "$note"; then
     rm -f -- "$note.new"
     return 0
