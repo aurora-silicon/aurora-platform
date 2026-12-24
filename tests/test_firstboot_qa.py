@@ -13,7 +13,7 @@ import unittest
 
 from qa.firstboot.assertions import evaluate_boot_report, is_ppm_nonblank
 from qa.firstboot.cli import format_matrix_markdown
-from qa.firstboot.overlay import COLLECTOR_SH, STAGE_UNIT, build_newc_cpio, build_qa_overlay_cpio
+from qa.firstboot.overlay import COLLECTOR_SH, INITRD_ATTACH_SH, STAGE_UNIT, build_newc_cpio, build_qa_overlay_cpio
 from qa.firstboot.payload import (
     catalog_path,
     extract_uki,
@@ -909,6 +909,51 @@ class OverlayCpioTests(unittest.TestCase):
             self.assertEqual(os.readlink(want_link), "../aurora-qa-attach.service")
             # Must not touch etc/systemd/system (symlink in NixOS initrd).
             self.assertFalse((out / "etc/systemd/system").exists())
+
+    def _run_lock_step(self, *, named: bool = True, present: bool = True, lock_ok: bool = True):
+        """Run the step of the attach script that locks the Mac's own boot partition, on stand-in files."""
+        start = INITRD_ATTACH_SH.index('own=""\n')
+        end = INITRD_ATTACH_SH.index('esp_part="${loop}p1"\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "chosen").mkdir()
+            (t / "by-partuuid").mkdir()
+            if named:
+                (t / "chosen/asahi,efi-system-partition").write_bytes(b"ABCD-01\0")
+            if present:
+                (t / "nvme0n1p4").touch()
+                (t / "by-partuuid/abcd-01").symlink_to(t / "nvme0n1p4")
+            lock = t / "lock"
+            lock.write_text(f'#!/bin/sh\necho "locked $1"\nexit {0 if lock_ok else 1}\n')
+            lock.chmod(0o755)
+            step = (INITRD_ATTACH_SH[start:end]
+                    .replace("/proc/device-tree/chosen", str(t / "chosen"))
+                    .replace("/dev/disk/by-partuuid", str(t / "by-partuuid"))
+                    .replace("/usr/lib/aurora-qa/bin/aurora-qa-lock-part", str(lock))
+                    .replace("[ -b ", "[ -e ").replace("! -b ", "! -e ")
+                    .replace("/dev/kmsg", "/dev/stdout").replace("sleep 0.25", ":"))
+            proc = subprocess.run(
+                ["sh", "-c", 'set -u\nfail_safe_reboot() { echo "REBOOT: $1"; exit 1; }\nblkid() { :; }\n'
+                 + step + "echo CONTINUES\n"],
+                capture_output=True, text=True, check=False)
+            return proc.stdout.replace(str(t), "")
+
+    def test_macs_own_boot_partition_is_locked_before_the_image_starts(self) -> None:
+        out = self._run_lock_step()
+        self.assertIn("locked /nvme0n1p4", out)
+        self.assertIn("CONTINUES", out)
+
+    def test_image_does_not_start_without_the_lock(self) -> None:
+        for case in ({"named": False}, {"present": False}, {"lock_ok": False}):
+            with self.subTest(case):
+                out = self._run_lock_step(**case)
+                self.assertIn("REBOOT: ", out)
+                self.assertNotIn("CONTINUES", out)
+
+    def test_mac_run_carries_the_lock_tool(self) -> None:
+        source = (Path(__file__).resolve().parents[1] / "qa/firstboot/hw_runner.py").read_text()
+        self.assertIn('build_partition_lock(work_dir / "hw-modules" / "aurora-qa-lock-part")', source)
+        self.assertIn("(losetup_bin, spinner_bin, lock_bin)", source)
 
     def test_vm_mode_omits_hw_esp_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
