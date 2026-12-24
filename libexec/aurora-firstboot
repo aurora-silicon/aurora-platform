@@ -148,6 +148,7 @@ if [[ ${1:-} != --password-hook && ${1:-} != --rekey && ${1:-} != --sync-initrd-
   [[ ${1:-} != --attempt ]] && text_requested && ! owner_exists || exit 0
   install -d -m 0700 "$state"
   touch "$state/pending"
+  recovering_owner=true
 fi
 
 splash_up() { command -v plymouth >/dev/null 2>&1 && timeout 5 plymouth --ping 2>/dev/null; }
@@ -1663,6 +1664,59 @@ case ${1:-} in
   --rekey) rekey_from_owner_password; exit 0 ;;
   --sync-initrd-keymap) sync_initrd_keymap; exit $? ;;
 esac
+
+# The installer calls Beta "rc" on disk. Testing is a separate lane.
+# Only import the initial choice. Never replace local policy on a retry.
+install_beta_channel() {
+  local dir=$1
+  [[ -f $install_conf && ! -L $install_conf && ! -L ${install_conf%/*} ]] || return 0
+  [[ ! -L $dir && ! -e $dir/channel && ! -L $dir/channel ]] || return 0
+  python3 -I - "$install_conf" "$dir" <<'PY' || return 1
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+source, dest = map(Path, sys.argv[1:])
+with source.open('rb') as stream:
+    data = stream.read(4097)
+# Match InstallConf format 1: fixed three-line header followed by unique
+# optional key=value lines (authorized_key, keyboard, keymap, boot_mode,
+# stats, or future format-1 fields), bounded to 4096 bytes with no NUL/CR.
+if len(data) > 4096 or not data.endswith(b'\n') or b'\x00' in data or b'\r' in data:
+    sys.exit(0)
+lines = data[:-1].split(b'\n')
+if (len(lines) < 3 or lines[0] != b'format=1'
+        or lines[1] not in (b'encrypt=0', b'encrypt=1')
+        or lines[2] != b'lane=rc'):
+    sys.exit(0)
+seen = {b'format', b'encrypt', b'lane'}
+for line in lines[3:]:
+    match = re.fullmatch(rb'([a-z][a-z0-9_]*)=([^\x00\r\n]+)', line)
+    if not match or match.group(1) in seen:
+        sys.exit(0)
+    seen.add(match.group(1))
+
+if not dest.exists():
+    dest.mkdir()
+    dest.chmod(0o755)
+with tempfile.NamedTemporaryFile(dir=dest) as tmp:
+    tmp.write(b'beta\n')
+    tmp.flush()
+    os.fchmod(tmp.fileno(), 0o644)
+    os.fsync(tmp.fileno())
+    try:
+        os.link(tmp.name, dest / 'channel')
+    except FileExistsError:
+        sys.exit(0)
+PY
+  [[ ! -f $dir/channel ]] || label "$dir" "$dir/channel"
+}
+
+if [[ $# == 0 && ! -v recovering_owner ]]; then
+  install_beta_channel /etc/aurora || warn 'Could not record the installer release channel'
+fi
 
 mode=$(choose_mode)
 # The account password the desktop's setup sets also unlocks the disk, so
