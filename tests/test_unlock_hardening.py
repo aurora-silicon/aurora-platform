@@ -44,6 +44,8 @@ class KeyboardTests(unittest.TestCase):
             AURORA_KBD_MODEL_MAP={temporary}/kbd-model-map
             AURORA_INITRD_DIR={temporary}/boot
             AURORA_RUN_DIR={temporary}
+            AURORA_DEBIAN_KEYBOARD={temporary}/default-keyboard
+            AURORA_DEBIAN_MARKER={temporary}/debian_version
             journal={temporary}/encrypt.state
             {extra}
             {between('# BEGIN keyboard', '# END keyboard')}
@@ -133,8 +135,8 @@ class KeyboardTests(unittest.TestCase):
                 (boot / name).write_text(name)
             (temporary / 'encrypt.state').write_text('format=1\nphase=finished\n')
             stubs = f'''flock() {{ :; }}
-                lsinitrd() {{ [[ $1 == *7.3.0* ]] && cat {temporary}/initrd-vconsole; }}
-                dracut() {{ echo "dracut $*" >> {temporary}/log; }}'''
+                lsinitrd() {{ [[ $1 == *7.3.0* ]] || return 1; [[ ${{2:-}} == -f ]] && cat {temporary}/initrd-vconsole || echo "-rw- 1 root etc/vconsole.conf"; }}
+                dracut() {{ echo "dracut $*" >> {temporary}/log; cp {temporary}/vconsole.conf {temporary}/initrd-vconsole; }}'''
             (temporary / 'initrd-vconsole').write_text('KEYMAP="de"\n')
             result = self.run_keyboard(temporary, 'sync_initrd_keymap', vconsole='KEYMAP=de\n', extra=stubs)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -155,12 +157,97 @@ class KeyboardTests(unittest.TestCase):
             (temporary / 'boot/initrd.img-7.3.0-aurora1-ARCH').write_text('initrd')
             (temporary / 'encrypt.state').write_text('format=1\nphase=finished\n')
             stubs = f'''flock() {{ :; }}
-                lsinitrd() {{ cat {temporary}/initrd-vconsole; }}
-                dracut() {{ echo "dracut $*" >> {temporary}/log; }}'''
+                lsinitrd() {{ [[ ${{2:-}} == -f ]] && cat {temporary}/initrd-vconsole || echo "-rw- 1 root etc/vconsole.conf"; }}
+                dracut() {{ echo "dracut $*" >> {temporary}/log; cp {temporary}/vconsole.conf {temporary}/initrd-vconsole; }}'''
             (temporary / 'initrd-vconsole').write_text('KEYMAP="de"\n')
             result = self.run_keyboard(temporary, 'sync_initrd_keymap', vconsole='KEYMAP=fr\n', extra=stubs)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('dracut --regenerate-all --force', (temporary / 'log').read_text())
+
+    def rebuild_case(self, before, now, *, debian=False, carried=True, dracut='copy', action='prompt_follows_keyboard certain'):
+        """What happens to an initrd built with the settings `before` when the system has `now`."""
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary = Path(temporary)
+            (temporary / 'boot').mkdir()
+            (temporary / 'boot' / ('initrd.img-7.3.0' if debian else 'initramfs-7.3.0.img')).write_text('initrd')
+            (temporary / 'encrypt.state').write_text('format=1\nphase=encrypted\n')
+            (temporary / 'carried').write_text(before)
+            source, name = 'vconsole.conf', 'etc/vconsole.conf'
+            if debian:
+                source, name = 'default-keyboard', 'etc/default/keyboard'
+                (temporary / source).write_text(now)
+                (temporary / 'debian_version').write_text('forky/sid\n')
+            copy = f'cp {temporary}/{source} {temporary}/carried' if dracut == 'copy' else dracut
+            listing = f'echo "-rw-r--r-- 1 root root 9 Dec 24 {name}"' if carried else 'echo "usr/bin/plymouth"'
+            stubs = f'''flock() {{ :; }}
+                lsinitrd() {{ if [[ ${{2:-}} == -f ]]; then [[ $3 == {name} ]] && cat {temporary}/carried; else {listing}; fi; }}
+                dracut() {{ echo "dracut $*" >> {temporary}/log; {copy}; }}'''
+            result = self.run_keyboard(temporary, action, vconsole='KEYMAP=us\n' if debian else now, extra=stubs)
+            log = (temporary / 'log').read_text() if (temporary / 'log').exists() else ''
+            return result.returncode, 'dracut --regenerate-all --force' in log, log
+
+    def test_every_setting_the_prompt_uses_counts(self):
+        us = 'XKBMODEL="pc105"\nXKBLAYOUT="us"\nXKBVARIANT=""\nXKBOPTIONS=""\n'
+        for name, before, now, debian, rebuilt in [
+                ('Debian, German', us, us.replace('"us"', '"de"'), True, True),
+                ('Debian, unchanged', us, us, True, False),
+                ('Debian, German already there', us.replace('"us"', '"de"'), us.replace('"us"', '"de"'), True, False),
+                ('Debian, variant', us, us.replace('VARIANT=""', 'VARIANT="colemak"'), True, True),
+                # localed keeps KEYMAP where it finds no console keymap for the layout.
+                ('layout without a console keymap', 'KEYMAP=us\n', 'KEYMAP=us\nXKBLAYOUT=ara\n', False, True),
+                ('variant only the desktop has', 'KEYMAP=de\nXKBLAYOUT=de\n',
+                 'KEYMAP=de\nXKBLAYOUT=de\nXKBVARIANT=neo\n', False, True),
+                ('German', 'KEYMAP=us\n', 'KEYMAP=de\nXKBLAYOUT=de\n', False, True),
+                ('US spelled out', 'KEYMAP="us"\n', 'KEYMAP=us\nXKBLAYOUT=us\n', False, False)]:
+            with self.subTest(name):
+                status, did, log = self.rebuild_case(before, now, debian=debian)
+                self.assertEqual((status, did), (0, rebuilt), log)
+
+    def test_a_failed_rebuild_is_reported(self):
+        for dracut in ('return 1', ':'):  # it fails, or it leaves the old keyboard
+            with self.subTest(dracut):
+                status, did, log = self.rebuild_case('KEYMAP=us\n', 'KEYMAP=de\n', dracut=dracut)
+                self.assertEqual((status, did), (1, True), log)
+                self.assertIn('still uses the previous one', log)
+
+    def test_an_initrd_without_keyboard_settings_does_not_block(self):
+        status, did, log = self.rebuild_case('', 'XKBLAYOUT="de"\n', debian=True, carried=False)
+        self.assertEqual((status, did), (0, False), log)
+        self.assertIn('asks for the disk password with the US keyboard', log)
+
+    def test_unreadable_initrds_are_rebuilt_before_the_key_goes(self):
+        for action, rebuilt in (('prompt_follows_keyboard certain', True), ('sync_initrd_keymap', False)):
+            with self.subTest(action), tempfile.TemporaryDirectory() as temporary:
+                (Path(temporary) / 'encrypt.state').write_text('format=1\nphase=encrypted\n')
+                stubs = f'flock() {{ :; }}; dracut() {{ echo "dracut $*" >> {temporary}/log; }}'
+                result = self.run_keyboard(temporary, action, vconsole='KEYMAP=de\n', extra=stubs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                log = Path(temporary) / 'log'
+                self.assertEqual('dracut' in (log.read_text() if log.exists() else ''), rebuilt)
+
+    def test_debian_does_not_ask_localed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            (Path(temporary) / 'default-keyboard').write_text('XKBLAYOUT="de"\n')
+            (Path(temporary) / 'debian_version').write_text('forky/sid\n')
+            result = self.run_keyboard(temporary, 'follow_desktop_keyboard', vconsole='KEYMAP=us\n',
+                                       extra=f'localectl() {{ echo called >> {temporary}/log; }}')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((Path(temporary) / 'log').exists())
+
+    def test_the_temporary_key_waits_for_the_keyboard(self):
+        protect = between('protect_disk_for() {', "# Arch's sudoers")
+        for ready, expected in ((0, 'protect secret\n'), (1, '')):
+            with self.subTest(ready=ready):
+                result = subprocess.run(['bash', '-c', f"""
+                    set -euo pipefail
+                    disk_sealed() {{ return 1; }}; sep_root_capable() {{ return 1; }}; log() {{ :; }}
+                    fail() {{ echo "fail: $*" >&2; exit 1; }}
+                    prompt_follows_keyboard() {{ [[ $1 == certain ]]; return {ready}; }}
+                    protect_disk() {{ echo "protect $1"; }}
+                    recovery_key=/nonexistent
+                    {protect}
+                    protect_disk_for owner secret"""], capture_output=True, text=True)
+                self.assertEqual((result.stdout, result.returncode), (expected, ready), result.stderr)
 
     def test_the_initrd_follows_vconsole_conf(self):
         path = (ROOT / 'systemd/aurora-initrd-keymap.path').read_text()
