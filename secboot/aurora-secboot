@@ -1858,24 +1858,25 @@ def cmd_stage2_hook(sysobj, cfg, args):
     with open(args.input, 'rb') as f:
         data = f.read()
     key, why = (None, 'no configuration') if not cfg['_present'] else stage2_signing(sysobj, cfg)
+    skipped = False
     if key is not None and TRAILER not in data:
         # A Stage 2 older than aura#133 reads a trailer as an unknown payload when no
         # verifying Stage 1 cut it off first.
         if cfg.get('STAGE2_SIGN') == 'yes':
             raise Refusal('this Stage 2\'s aura does not know image trailers (older than aura 1.0.0b11).')
-        key, why = None, 'this Stage 2\'s aura is older than aura 1.0.0b11'
+        key, why, skipped = None, 'this Stage 2\'s aura is older than aura 1.0.0b11', True
     strand = trailer_strands(sysobj, data) if key is not None else None
     if strand:
         if cfg.get('STAGE2_SIGN') == 'yes':
             raise Refusal(strand)
-        key, why = None, strand
+        key, why, skipped = None, strand, True
     out = data if key is None else sign_stage2_bytes(sysobj, cfg, args, data, key, stage2_secver(cfg))
     check_stage2_update(sysobj, cfg, out if key is not None else None, why)
     atomic_write(args.output, out, 0o644)
-    if key is None:
-        print(f'aurora-secboot: Stage 2 left unsigned ({why})')
-    else:
+    if key is not None:
         print(f'aurora-secboot: Stage 2 signed, key id {trailer_key_id(out)}, secver {stage2_secver(cfg)}')
+    elif skipped:
+        print(f'aurora-secboot: Stage 2 left unsigned ({why})')
     return 0
 
 
