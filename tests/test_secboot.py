@@ -109,6 +109,8 @@ class Fixture:
         (self.root / 'etc/machine-id').write_text(MID + '\n')
         (self.root / 'etc/os-release').write_text('NAME="Fedora Linux"\nID=fedora\nVERSION_ID=44\n')
         (self.root / 'etc/kernel/cmdline').write_text('root=UUID=x ro rhgb quiet systemd.debug_shell=1 panic=10\n')
+        (self.root / 'etc/selinux').mkdir()
+        (self.root / 'etc/selinux/config').write_text('SELINUX=enforcing\nSELINUXTYPE=targeted\n')
         (self.root / 'proc/sys/kernel/osrelease').write_text(KVER + '\n')
         (self.root / 'usr/lib/systemd/boot/efi/linuxaa64.efi.stub').write_bytes(fake_pe(['.text']))
         for k in (KVER, OLD):
@@ -223,8 +225,9 @@ class CmdlineTests(TempCase):
 
         class Sys:
             def read(self, path):
-                return ('root=UUID=x iommu.passthrough=1 sysctl.kernel.kexec_load_disabled=0 ro\n'
-                        if path == '/etc/kernel/cmdline' else None)
+                return {'/etc/kernel/cmdline': 'root=UUID=x iommu.passthrough=1 '
+                                               'sysctl.kernel.kexec_load_disabled=0 ro\n',
+                        '/etc/selinux/config': 'SELINUX=enforcing\n'}.get(path)
         line, warnings = sb.secure_cmdline(Sys(), cfg)
         self.assertEqual(line, 'root=UUID=x ro lockdown=integrity' + SECURE)
         self.assertEqual(len(warnings), 2, warnings)
@@ -251,6 +254,33 @@ class CmdlineTests(TempCase):
         r = fx.run('cmdline')
         self.assertEqual(r.stdout, 'root=UUID=x ro aurora.vendorfw=none lockdown=confidentiality' + SECURE + '\n')
         self.assertEqual(r.stderr.count('removed'), 1)
+
+    def test_apparmor_is_selected_where_selinux_is_not_set_up(self):
+        fx = self.fixture()
+        cmdline, proc = fx.root / 'etc/kernel/cmdline', fx.root / 'proc/cmdline'
+
+        def security():
+            r = fx.run('cmdline')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return [t for t in r.stdout.split() if t.startswith(('security=', 'lsm='))]
+        self.assertEqual(security(), [], 'Fedora keeps the kernel default')
+        (fx.root / 'etc/selinux/config').unlink()
+        self.assertEqual(security(), ['security=apparmor'])
+        for own in ('security=selinux', 'security=apparmor', 'lsm=landlock,yama,bpf'):
+            with self.subTest(own=own):
+                cmdline.write_text(f'root=UUID=x ro {own}\n')
+                self.assertEqual(security(), [own])
+        cmdline.unlink()
+        proc.write_text('BOOT_IMAGE=/vmlinuz-7.3.0 root=UUID=x ro quiet\n')
+        self.assertEqual(security(), ['security=apparmor'], 'an update from a kernel that needed no option')
+        # An image builder's own command line is signed as given.
+        given = fx.base / 'given'
+        given.write_text('root=UUID=x ro\n')
+
+        class Sys:
+            def read(self, path):
+                return None
+        self.assertNotIn('security=', sb.secure_cmdline(Sys(), {'LOCKDOWN': 'integrity'}, source=str(given))[0])
 
     def test_bad_config_value_is_refused(self):
         fx = self.fixture(extra_conf='LOCKDOWN=none\n')
@@ -1041,6 +1071,23 @@ class SecurePathTests(TempCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn('no verified UKI', r.stderr)
         self.assertFalse((fx.esp / sb.SAVED_LOADER).exists())
+
+    def test_owner_signed_non_uki_is_not_a_boot_candidate(self):
+        fx = self.ready()
+        loader = fx.esp / sb.BOOT_LOADER
+        previous = loader.read_bytes()
+        subprocess.run([str(fx.bin / 'sbsign'), '--key', str(fx.keys / 'db.key'),
+                        '--cert', str(fx.keys / 'db.crt'), '--output', str(fx.uki()), str(loader)],
+                       env=fx.env, check=True)
+        r = fx.run('uki', 'verify')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f'{fx.uki()}: not-uki', r.stdout)
+        r = fx.run('enable')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('no verified UKI', r.stderr)
+        self.assertEqual(loader.read_bytes(), previous)
+        self.assertFalse((fx.esp / sb.SAVED_LOADER).exists())
+        self.assertIn('SECURE_PATH=no', fx.conf())
 
     def test_enable_installs_the_newest_and_disable_restores_shim(self):
         fx = self.ready()
@@ -1876,6 +1923,32 @@ class Stage1Tests(TempCase):
         self.assertIn(f'--keep stage1-audit.macho {audit_md5} Fedora stage1-enforce.macho', r.stdout)
         self.assertIn('REFUSES', r.stdout)
 
+    def test_enforce_requires_the_uefi_seed_on_each_signed_image(self):
+        fx = self.ready()
+        (fx.root / 'usr/share/aurora').mkdir(parents=True)
+        (fx.root / 'usr/share/aurora/stage2-sign-hook').touch()
+        fx.run('keys', 'create').check_returncode()
+        fx.run('uki', 'build', KVER).check_returncode()
+        fx.run('enable').check_returncode()
+        self.record(fx)
+        boot = fx.esp / 'm1n1/boot.bin'
+        nxt = fx.esp / 'm1n1/boot.bin.next'
+        fx.run('stage2', 'sign').check_returncode()
+        good = boot.read_bytes()
+        old = fx.root / 'legacy.bin'
+        old.write_bytes(stage2_image(old=True, uboot='none'))
+        for path in (boot, nxt):
+            with self.subTest(path=path.name):
+                boot.write_bytes(good)
+                subprocess.run([sys.executable, str(Path(AURA) / 'tools/secboot_sign.py'), 'sign-image',
+                                '--key', str(fx.keys / 'stage2.key'), '--secver', '1', str(old), str(path)],
+                               check=True, capture_output=True)
+                fx.run('stage2', 'verify').check_returncode()
+                r = fx.run('stage1', 'build', '--enforce', '--volume', 'Fedora')
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(f'{path} has no unique U-Boot Secure Boot seed region', r.stderr)
+                self.assertFalse((self.objects(fx) / 'stage1-enforce.macho').exists())
+
     def test_enable_follows_the_keys_in_the_signed_stage2(self):
         import base64
         fx = self.ready(owner='both')
@@ -1914,6 +1987,40 @@ class Stage1Tests(TempCase):
         fx = self.ready(extra='STAGE2_SECVER=0\n')
         r = fx.run('stage1', 'build', '--audit', '--min-secver', '2')
         self.assertIn('below the Stage 1 floor', r.stderr)
+
+    def test_enforce_holds_staged_next_to_secver_floor(self):
+        fx = self.ready(extra='STAGE2_SECVER=3\n')
+        (fx.root / 'usr/share/aurora').mkdir(parents=True)
+        (fx.root / 'usr/share/aurora/stage2-sign-hook').touch()
+        self.assertEqual(fx.run('keys', 'create').returncode, 0)
+        self.assertEqual(fx.run('uki', 'build', KVER).returncode, 0)
+        self.assertEqual(fx.run('enable').returncode, 0)
+        self.record(fx)
+        nxt = fx.esp / 'm1n1/boot.bin.next'
+        nxt.write_bytes(stage2_image())
+        # Active Stage 2 at secver 3, staged .next at secver 2 -> refused under --min-secver 3.
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 0)
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=2\n')
+        self.assertEqual(fx.run('stage2', 'sign', '--path', str(nxt)).returncode, 0)
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=3\n')
+        r = fx.run('stage1', 'build', '--enforce', '--min-secver', '3', '--volume', 'Fedora')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('carries security version 2, below the floor 3', r.stderr)
+        # Active Stage 2 at secver 4, staged .next at secver 3 -> accepted at floor 3.
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=4\n')
+        self.assertEqual(fx.run('stage2', 'sign', '--path', str(fx.esp / 'm1n1/boot.bin')).returncode, 0)
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=3\n')
+        self.assertEqual(fx.run('stage2', 'sign', '--path', str(nxt)).returncode, 0)
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=4\n')
+        r = fx.run('stage1', 'build', '--enforce', '--min-secver', '3', '--volume', 'Fedora')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # Corrupted signature on .next -> refused.
+        data = bytearray(nxt.read_bytes())
+        data[0] ^= 0xff
+        nxt.write_bytes(bytes(data))
+        r = fx.run('stage1', 'build', '--enforce', '--min-secver', '3', '--volume', 'Fedora')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('is not signed with key', r.stderr)
 
     def test_rollback_option_copies_next_to_the_object(self):
         fx = self.ready()
@@ -2104,6 +2211,118 @@ class Stage1Tests(TempCase):
         new_prop.write_bytes(b'1.0.0b10\0trailing-bytes')
         old_prop.unlink()
         self.assertEqual(fx.run('stage2', 'sign').returncode, 1)
+
+    def test_enforcing_stage1_refuses_unsigned_hook_fallbacks(self):
+        for case in ('no config', 'no key', 'disabled', 'old image'):
+            with self.subTest(case=case):
+                fx = self.ready()
+                self.record(fx, policy='enforce')
+                if case == 'no config':
+                    (fx.root / 'etc/aurora/secboot.conf').unlink()
+                elif case == 'no key':
+                    (fx.keys / 'stage2.key').unlink()
+                elif case == 'disabled':
+                    fx.write_conf('owner', 'STAGE2_SIGN=no\n')
+                (fx.root / 'in.bin').write_bytes(stage2_image(old=case == 'old image'))
+                dst = fx.root / 'out.bin'
+                dst.write_bytes(b'last good image')
+                r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn('unsigned', r.stderr)
+                self.assertEqual(dst.read_bytes(), b'last good image')
+
+    def test_fresh_signed_update_preserves_verified_security_version(self):
+        fx = self.ready()
+        self.record(fx, policy='enforce')
+        m = fx.root / 'proc/device-tree/chosen/aurora,boot-security/measurement@0'
+        version = m / 'security-version'
+        self.assertEqual(fx.run('keys', 'create').returncode, 0)
+        self.assertEqual(fx.run('uki', 'build', KVER).returncode, 0)
+        self.assertEqual(fx.run('enable').returncode, 0)
+        boot = fx.esp / 'm1n1/boot.bin'
+        before = boot.read_bytes()
+        src, dst = fx.root / 'in.bin', fx.root / 'out.bin'
+        src.write_bytes(stage2_image())
+        dst.write_bytes(b'last good image')
+        hook = ('stage2', 'hook', '/in.bin', '/out.bin')
+        for raw in (None, b'\x02', struct.pack('>I', 257)):
+            with self.subTest(raw=raw):
+                version.unlink(missing_ok=True)
+                if raw is not None:
+                    version.write_bytes(raw)
+                for command in (hook, ('stage2', 'sign')):
+                    r = fx.run(*command)
+                    self.assertEqual(r.returncode, 1)
+                    self.assertIn('security version', r.stderr)
+                    self.assertEqual(dst.read_bytes(), b'last good image')
+                    self.assertEqual(boot.read_bytes(), before)
+        for candidate in (257, 258):
+            fx.write_conf('owner', f'ESP=/boot/efi\nSTAGE2_SECVER={candidate}\n')
+            r = fx.run(*hook)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            rec = sb.read_trailer(dst.read_bytes())[1]
+            self.assertEqual(struct.unpack_from('<I', rec, 28)[0], candidate)
+        self.assertEqual(boot.read_bytes(), before)
+        shutil.copytree(m, m.with_name('measurement@1'))
+        self.assertIn('ambiguous Stage 1', fx.run(*hook).stderr)
+
+    def test_enforcing_stage1_requires_a_bootable_stage2_update(self):
+        fx = self.ready()
+        self.record(fx, policy='enforce')
+        boot = fx.esp / 'm1n1/boot.bin'
+        nxt = boot.with_suffix('.bin.next')
+        nxt.write_bytes(stage2_image(uboot='raw'))
+        src = fx.root / 'in.bin'
+        src.write_bytes(stage2_image())
+        dst = fx.root / 'out.bin'
+
+        def refused(why):
+            before = (boot.read_bytes(), nxt.read_bytes())
+            for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
+                with self.subTest(command=args[0], reason=why):
+                    r = fx.run('stage2', *args)
+                    self.assertEqual(r.returncode, 1, r.stderr)
+                    self.assertIn(why, r.stderr)
+                    self.assertEqual((boot.read_bytes(), nxt.read_bytes()), before)
+                    self.assertFalse(dst.exists())
+
+        refused('Secure Boot keys')
+        self.assertEqual(fx.run('keys', 'create').returncode, 0)
+        refused('BOOTAA64.EFI')
+        self.assertEqual(fx.run('uki', 'build', KVER).returncode, 0)
+        self.assertEqual(fx.run('enable').returncode, 0)
+        loader = fx.esp / sb.BOOT_LOADER
+        good = loader.read_bytes()
+        loader.write_bytes(fake_pe(['.linux']))
+        refused('BOOTAA64.EFI')
+        loader.write_bytes(good[:-1] + bytes([good[-1] ^ 1]))
+        refused('BOOTAA64.EFI')
+        loader.write_bytes(good)
+        # A bad second candidate must not leave the first one replaced.
+        before = boot.read_bytes()
+        nxt.write_bytes(stage2_image(uboot='none'))
+        r = fx.run('stage2', 'sign')
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn('0 U-Boot Secure Boot seed regions', r.stderr)
+        self.assertEqual(boot.read_bytes(), before)
+        nxt.write_bytes(stage2_image(uboot='raw'))
+        for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
+            r = fx.run('stage2', *args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(dst.read_bytes(), boot.read_bytes())
+        self.assertEqual(fx.run('stage2', 'verify').returncode, 0)
+        dst.unlink()
+        (fx.keys / 'stage2.key').write_bytes(bytes(32))
+        (fx.keys / 'stage2.pub').write_bytes(sb.ed25519_public(bytes(32)))
+        refused('key id')
+
+    def test_audit_boot_allows_staging_before_enrolment(self):
+        fx = self.ready(extra='ENFORCE=on\n')
+        self.record(fx, policy='audit')
+        (fx.root / 'in.bin').write_bytes(stage2_image())
+        r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sb.uboot_seed_state((fx.root / 'out.bin').read_bytes()), 'empty')
 
     def test_stage2_hook(self):
         fx = self.ready()

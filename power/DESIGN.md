@@ -72,5 +72,7 @@ loop is closed below Linux already, at least on fanless Macs.
 - No pinned clocks or `performance` governor for any profile.
 - No fixed frequency table posing as Low Power Mode parity: the macOS
   behaviour is a budget, so a load on one cluster can still run fast.
-- No CPU offlining or affinity changes for power saving.
+- No CPU offlining or affinity changes for power saving by default (only the
+  opt-in `secondary_clusters` leg in `aurora-power-modes`, gated on kernel
+  dynamic cluster power-down).
 - No writes to undocumented power-gating registers from userspace.

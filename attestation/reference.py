@@ -24,7 +24,6 @@ SEP_CSR_FIELDS = {"stage1-info", "secboot-policy", "dtb", "kernel", "cmdline"}
 # (TPM_GUEST) event log. The signed CoRIM still pins the exact component set, so a
 # release that lists cmdline requires it, and one that omits it rejects an added one.
 SEP_CSR_CORE_FIELDS = {"stage1-info", "secboot-policy"}
-SEP_CSR_ESP_FIELDS = {"stage1-info", "secboot-policy", "esp-dtb", "esp-kernel", "cmdline"}
 _SEP_CSR_STD_ONLY = {"dtb", "kernel", "initramfs"}
 _SEP_CSR_ESP_ONLY = {"esp-dtb", "esp-kernel", "esp-initramfs"}
 _SEP_CSR_COMMON_OPT = {"u-boot", "uki", "payloads", "cmdline"}
@@ -39,6 +38,17 @@ TAG = cbor2.CBORTag
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def json_object(raw):
+    def unique(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), "duplicate JSON member")
+        return result
+
+    obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    require(isinstance(obj, dict), "expected JSON object")
+    return obj
 
 
 def sha(data):
@@ -193,7 +203,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--signature", type=Path, help="64-byte HSM output")
     args = parser.parse_args()
-    manifest = json.loads(args.manifest.read_bytes())
+    manifest = json_object(args.manifest.read_bytes())
     signer = args.public_key.read_bytes()
     if args.signature:
         result = assemble(manifest, signer, args.signature.read_bytes())

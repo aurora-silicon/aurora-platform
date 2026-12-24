@@ -8,6 +8,7 @@ tests/loop-conversion repeats these cases on real loop devices.
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -494,10 +495,13 @@ class PerInstallIDTests(unittest.TestCase):
                 self.assertEqual(result.stdout.split(), events.split())
 
     def test_failed_config_scan_or_read_never_marks_the_rewrite_complete(self):
-        for failure in ('find', 'grep', 'directory', 'symlink', 'missing', 'resumed', 'partial', 'none'):
+        for failure in ('find', 'grep', 'directory', 'symlink', 'missing', 'resumed', 'partial', 'stale', 'none'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp)
                 (base / 'root/etc').mkdir(parents=True)
+                (base / 'esp/aurora').mkdir(parents=True)
+                if failure == 'stale':
+                    (base / f'esp/aurora/grub-{self.IMAGE_BOOT}.env').write_text('wrong installation')
                 fstab = base / 'root/etc/fstab'
                 fstab.write_text(f'UUID={self.IMAGE_BOOT} /boot ext4 defaults 0 2\n')
                 stubs = []
@@ -529,10 +533,11 @@ class PerInstallIDTests(unittest.TestCase):
                     umount() {{ :; }}
                     sync() {{ :; }}
                     omarchy_mac_encrypt_fstype() {{ echo btrfs; }}
+                    aurora_ids_new_root_uuid() {{ :; }}
                     omarchy_mac_encrypt_fail() {{ echo "$*" >&2; exit 1; }}
                     mv() {{
                         command mv "$@"
-                        if [[ $FAILURE == partial && ${{!#}} == "$FIXTURE"/esp/* ]]; then exit 73; fi
+                        if [[ $FAILURE == partial && ${{!#}} == "$FIXTURE"/esp/*/grub.cfg ]]; then exit 73; fi
                     }}
                     find() {{
                         if [[ $FAILURE == find && $1 == "$FIXTURE/root/etc" ]]; then return 1; fi
@@ -557,8 +562,8 @@ class PerInstallIDTests(unittest.TestCase):
                 if failure == 'partial':
                     self.assertEqual(result.returncode, 73, result.stderr)
                     self.assertEqual(sum(ROOT_PARTUUID in stub.read_text() for stub in stubs), 1)
-                if failure == 'missing':
-                    self.assertIn('missing GRUB Boot marker', result.stderr)
+                if failure in ('missing', 'stale'):
+                    self.assertIn('missing GRUB Boot marker' if failure == 'missing' else 'stale GRUB', result.stderr)
                     self.assertTrue(all(self.IMAGE_BOOT in stub.read_text() for stub in stubs))
                     self.assertIn(self.IMAGE_BOOT, fstab.read_text())
                     continue
@@ -566,6 +571,114 @@ class PerInstallIDTests(unittest.TestCase):
                     target = stub.read_text().split()[-1].lstrip('/')
                     self.assertTrue((base / 'boot' / target).is_file(), target)
                 self.assertIn(ROOT_PARTUUID if success else self.IMAGE_BOOT, fstab.read_text())
+
+    def test_grub_reaches_own_initramfs_through_interrupted_conversion(self):
+        grub = runpy.run_path(str(ROOT / 'images/harden-grub.py'))
+        env_name = f'aurora/grub-{self.IMAGE_BOOT}.env'
+        for directory, generate in (('grub', grub['arch_stub']), ('grub2', grub['fedora_stub'])):
+            with self.subTest(directory=directory), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                (base / 'root/etc').mkdir(parents=True)
+                (base / 'esp/aurora').mkdir(parents=True)
+                (base / 'esp/aurora/install-ids').write_text(self.ids(boot=ROOT_PARTUUID, root=ROOT_UUID))
+                boot = base / 'boot' / directory
+                boot.mkdir(parents=True)
+                (boot / f'aurora-boot-{self.IMAGE_BOOT}').touch()
+                (base / 'boot/initrd.img').touch()
+                (base / 'uuid').write_text(self.IMAGE_BOOT)
+                main = boot / 'grub.cfg'
+                main.write_text(grub['harden_main'](
+                    f'search --fs-uuid --set=root {self.IMAGE_BOOT}\ninitrd /initrd.img\n',
+                    '1FE0-7AA4', self.IMAGE_BOOT))
+                stubs = [base / 'esp/EFI' / vendor / 'grub.cfg' for vendor in ('BOOT', 'vendor')]
+                for stub in stubs:
+                    stub.parent.mkdir(parents=True)
+                    stub.write_text(generate(self.IMAGE_BOOT, '/' + directory))
+
+                # Each retry sees the preceding writes. The second copy in an
+                # earlier GPT slot still has the original marker and UUID.
+                for stop in ('root', 'first-stub', 'retired', 'ext4', 'done'):
+                    result = subprocess.run(['bash', '-c', f"""
+                        set -euo pipefail
+                        source "{ROOT}/vendor/omarchy-mac-encrypt"
+                        {ADAPTER.replace('/run/aurora-root/ids', '$FIXTURE')}
+                        mount() {{ :; }}
+                        umount() {{ :; }}
+                        sync() {{ :; }}
+                        udevadm() {{ :; }}
+                        aurora_ids_partition() {{ echo "$2"; }}
+                        blkid() {{ cat "$FIXTURE/uuid"; }}
+                        e2fsck() {{ :; }}
+                        tune2fs() {{
+                            if [[ $1 == -l ]]; then echo 'Filesystem features: metadata_csum_seed'; return; fi
+                            if [[ $STOP == ext4 ]]; then exit 73; fi
+                            echo "$2" > "$FIXTURE/uuid"
+                        }}
+                        aurora_ids_new_root_uuid() {{ if [[ $STOP == root ]]; then exit 73; fi; }}
+                        aurora_ids_alias_root() {{ :; }}
+                        omarchy_mac_encrypt_fstype() {{ echo btrfs; }}
+                        omarchy_mac_encrypt_fail() {{ echo "$*" >&2; exit 1; }}
+                        mv() {{
+                            command mv "$@"
+                            if [[ $STOP == first-stub && ${{!#}} == */grub.cfg ]]; then exit 73; fi
+                        }}
+                        rm() {{
+                            command rm "$@"
+                            if [[ $STOP == retired && ${{!#}} == */aurora-boot-$AURORA_IMAGE_BOOT_UUID ]]; then exit 73; fi
+                        }}
+                        AURORA_IDS_ESP_DIR=$FIXTURE/esp ESP_DEVICE=esp ESP_UUID=4F4D-5801
+                        BOOT_UUID={self.IMAGE_BOOT} AURORA_ROOT_UUID={self.IMAGE_ROOT}
+                        aurora_install_ids
+                    """], env=dict(os.environ, FIXTURE=tmp, STOP=stop), text=True, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 0 if stop == 'done' else 73, (stop, result.stderr))
+                    self.assertEqual((base / 'uuid').read_text().strip(),
+                                     ROOT_PARTUUID if stop == 'done' else self.IMAGE_BOOT)
+                    env = base / 'esp' / env_name
+                    self.assertEqual(env.exists(), stop in ('root', 'first-stub'))
+                    if env.exists():
+                        block = f'# GRUB Environment Block\naurora_install_boot={ROOT_PARTUUID}\n'
+                        self.assertEqual(env.read_bytes(), block.ljust(1024, '#').encode())
+                    expected = {'root': 0, 'first-stub': 1}.get(stop, 2)
+                    self.assertEqual(sum(ROOT_PARTUUID in stub.read_text() for stub in stubs), expected)
+                    for stub in stubs:
+                        self.check_grub_handoff(base, stub.read_text(), main.read_text())
+                    if stop == 'root':
+                        # Even if only the peer still has the image marker,
+                        # a damaged handoff cannot make it the recovery disk.
+                        original = env.read_bytes()
+                        env.write_text('aurora_install_boot=bad-id\n')
+                        old_marker = boot / f'aurora-boot-{self.IMAGE_BOOT}'
+                        old_marker.unlink()
+                        self.check_grub_handoff(base, stubs[0].read_text(), main.read_text(), reachable=False)
+                        old_marker.touch()
+                        env.write_bytes(original)
+
+    def check_grub_handoff(self, base, stub, main, reachable=True):
+        # Execute the generated discovery and main root assignment with GRUB
+        # filesystem commands backed by the fixture. Never search by UUID.
+        self.assertNotIn('--fs-uuid', stub + main)
+        script = r"""
+            aurora_disk=hd0 aurora_esp=hd0,gpt1
+            set() { export "$1"; }
+            test() {
+                case $2 in
+                    "(hd0,gpt1)"*) [[ -f esp/${2#*)} ]] ;;
+                    "(hd0,gpt4)"*) [[ $2 == */aurora-boot-"$IMAGE" ]] ;;
+                    "(hd0,gpt128)"*) [[ -f boot/${2#*)} ]] ;;
+                    *) return 1 ;;
+                esac
+            }
+            load_env() {
+                [[ $1 == "--file=(hd0,gpt1)"* && $2 == aurora_install_boot ]]
+                aurora_install_boot=$(sed -n 's/^aurora_install_boot=//p' "esp/${1#*)}")
+            }
+            regexp() { [[ $2 =~ $1 ]]; }
+            initrd() { [[ $root == hd0,gpt128 && -f boot/$1 ]]; }
+        """ + stub[stub.index('set aurora_boot='):stub.index('  set prefix=')] + 'else exit 1; fi\n'
+        script += '[[ $root == hd0,gpt128 ]] || exit 2\nroot=\n' + main[main.index('set root='):]
+        result = subprocess.run(['bash', '-ec', script], cwd=base, env=dict(os.environ, IMAGE=self.IMAGE_BOOT),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0 if reachable else 1, result.stdout + result.stderr)
 
     def test_an_initramfs_that_knows_this_installations_ids_changes_nothing(self):
         result = self.fixture(self.ids(boot='4f4d5801-424f-4f54-8000-000000000001', root=ROOT_UUID)).run()
@@ -612,5 +725,150 @@ class PerInstallIDTests(unittest.TestCase):
                 self.assertNotIn('handoff main', ' '.join(result.log))
 
 
-if __name__ == '__main__':
-    unittest.main()
+
+
+class ReencryptResumeTests(unittest.TestCase):
+    COMPLETED_META = '{"keyslots":{"0":{"type":"luks2"}},"segments":{"0":{"type":"crypt"}},"config":{"json_size":"12288"}}'
+    ACTIVE_HOTZONE_META = '{"keyslots":{"0":{"type":"luks2"},"1":{"type":"reencrypt"}},"segments":{"0":{"type":"crypt"},"1":{"type":"crypt","flags":["in-reencryption"]},"2":{"type":"linear"}},"config":{"requirements":{"mandatory":["online-reencrypt-v2"]}}}'
+    REMAINING_AFTER_REPAIR_META = '{"keyslots":{"0":{"type":"luks2"},"1":{"type":"reencrypt"}},"segments":{"0":{"type":"crypt"},"1":{"type":"linear"}},"config":{"requirements":{"mandatory":["online-reencrypt-v2"]}}}'
+
+    def run_resume(self, initial_meta, after_repair_meta=None, dump_rc=0, first_resume_err=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            boot_omarchy = base / "boot/omarchy"
+            boot_omarchy.mkdir(parents=True)
+            (boot_omarchy / "luks-key").write_bytes(b"k" * 64)
+            (base / "meta").write_text(initial_meta)
+            if after_repair_meta is not None:
+                (base / "meta-after-repair").write_text(after_repair_meta)
+            (base / "calls").write_text("")
+            (base / "resume-count").write_text("0")
+
+            patched = (ROOT / "vendor/omarchy-mac-encrypt").read_text().replace(
+                "/run/aurora-root", str(base / "run")
+            )
+            lib = base / "omarchy-mac-encrypt"
+            lib.write_text(patched)
+
+            script = (
+                "set -euo pipefail\n"
+                f'source "{lib}"\n'
+                f'BOOT_MNT="{base}/boot"\n'
+                'ROOT_DEV="/dev/fake-root"\n'
+                f'PROGRESS_FILE="{base}/progress"\n'
+                f'FAILURE_FILE="{base}/failure"\n'
+                f'CONSOLE_DEV="{base}/console"\n'
+                'touch "$CONSOLE_DEV"\n'
+                'sync() { :; }\n'
+                'omarchy_mac_encrypt_splash() { return 1; }\n'
+                'cryptsetup() {\n'
+                f'    printf "%s\\n" "$*" >> "{base}/calls"\n'
+                '    case "$1" in\n'
+                '        luksDump)\n'
+                '            if [[ "$*" == *"--dump-json-metadata"* ]]; then\n'
+                f'                [[ {dump_rc} == 0 ]] || return {dump_rc}\n'
+                f'                cat "{base}/meta"\n'
+                '                return 0\n'
+                '            fi\n'
+                '            return 0\n'
+                '            ;;\n'
+                '        luksUUID)\n'
+                '            echo "11111111-2222-3333-4444-555555555555"\n'
+                '            return 0\n'
+                '            ;;\n'
+                '        luksHeaderBackup)\n'
+                '            local out=""\n'
+                '            while (( $# )); do\n'
+                '                if [[ $1 == --header-backup-file ]]; then out=$2; shift 2; continue; fi\n'
+                '                shift\n'
+                '            done\n'
+                '            truncate -s 16777216 "$out"\n'
+                '            return 0\n'
+                '            ;;\n'
+                '        repair)\n'
+                f'            if [[ -f "{base}/meta-after-repair" ]]; then\n'
+                f'                cp "{base}/meta-after-repair" "{base}/meta"\n'
+                '            fi\n'
+                '            return 0\n'
+                '            ;;\n'
+                '        reencrypt)\n'
+                '            local n\n'
+                f'            n=$(cat "{base}/resume-count")\n'
+                '            n=$((n + 1))\n'
+                f'            echo "$n" > "{base}/resume-count"\n'
+                '            if [[ $n == 1 && -n "${FIRST_RESUME_ERR:-}" ]]; then\n'
+                '                printf "%s\\n" "$FIRST_RESUME_ERR" >&2\n'
+                '                return 1\n'
+                '            fi\n'
+                '            return 0\n'
+                '            ;;\n'
+                '    esac\n'
+                '    return 0\n'
+                '}\n'
+                'omarchy_mac_encrypt_reencrypt resume\n'
+                'printf "UUID=%s\\n" "$LUKS_UUID"\n'
+            )
+            env = dict(os.environ)
+            if first_resume_err is not None:
+                env["FIRST_RESUME_ERR"] = first_resume_err
+            res = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, timeout=15)
+            calls = (base / "calls").read_text().splitlines()
+            return res, calls
+
+    def test_resume_skips_when_reencrypt_already_completed(self):
+        res, calls = self.run_resume(self.COMPLETED_META)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("UUID=11111111-2222-3333-4444-555555555555", res.stdout)
+        self.assertFalse(any(c.startswith("reencrypt ") for c in calls), calls)
+        self.assertFalse(any(c.startswith("repair ") for c in calls), calls)
+
+    def test_resume_skips_second_resume_when_repair_completes_final_hotzone(self):
+        res, calls = self.run_resume(
+            self.ACTIVE_HOTZONE_META,
+            after_repair_meta=self.COMPLETED_META,
+            first_resume_err="Device requires reencryption recovery. Run repair first.",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("UUID=11111111-2222-3333-4444-555555555555", res.stdout)
+        self.assertEqual(sum(1 for c in calls if c.startswith("reencrypt ")), 1, calls)
+        self.assertEqual(sum(1 for c in calls if c.startswith("repair ")), 1, calls)
+
+    def test_resume_continues_after_repair_when_hotzones_remain(self):
+        res, calls = self.run_resume(
+            self.ACTIVE_HOTZONE_META,
+            after_repair_meta=self.REMAINING_AFTER_REPAIR_META,
+            first_resume_err="Device requires reencryption recovery. Run repair first.",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("UUID=11111111-2222-3333-4444-555555555555", res.stdout)
+        self.assertEqual(sum(1 for c in calls if c.startswith("reencrypt ")), 2, calls)
+        self.assertEqual(sum(1 for c in calls if c.startswith("repair ")), 1, calls)
+
+    def test_resume_fails_closed_when_metadata_dump_fails_or_is_empty(self):
+        res_err, calls_err = self.run_resume(self.COMPLETED_META, dump_rc=1)
+        self.assertNotEqual(res_err.returncode, 0)
+        self.assertIn("could not inspect LUKS2 metadata", res_err.stderr)
+        self.assertFalse(any(c.startswith("reencrypt ") for c in calls_err))
+
+        res_empty, calls_empty = self.run_resume("")
+        self.assertNotEqual(res_empty.returncode, 0)
+        self.assertIn("empty LUKS2 metadata", res_empty.stderr)
+        self.assertFalse(any(c.startswith("reencrypt ") for c in calls_empty))
+
+
+    def test_pending_check_handles_large_metadata_under_pipefail(self):
+        # Exceed the 64 KiB Linux pipe buffer so a pipe into grep -q under
+        # set -o pipefail would hit SIGPIPE (exit 141) on an early match.
+        large_meta = (
+            '{"config":{"requirements":{"mandatory":["online-reencrypt-v2"]}},'
+            '"segments":{"0":{"type":"crypt","flags":["in-reencryption"]}},'
+            f'"pad":"{"x" * 131072}"}}'
+        )
+        res, calls = self.run_resume(
+            large_meta,
+            after_repair_meta=self.COMPLETED_META,
+            first_resume_err="Device requires reencryption recovery. Run repair first.",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sum(1 for c in calls if c.startswith("reencrypt ")), 1, calls)
+        self.assertEqual(sum(1 for c in calls if c.startswith("repair ")), 1, calls)

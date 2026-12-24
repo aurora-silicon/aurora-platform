@@ -212,7 +212,7 @@ class ReleaseReference:
         def read(name):
             return (directory / name).read_bytes()
 
-        manifest = json.loads(read("manifest.json"))
+        manifest = ref.json_object(read("manifest.json"))
         self.values = ref.check(manifest, read("publisher.pem"), read("release.cbor"))
         self.profile = ref.profile(self.values)
         require(self.profile != ref.SEP_CSR_PROFILE, "TPM_GUEST verifier rejects SEP CSR profile")
@@ -227,7 +227,7 @@ class ReleaseReference:
 class Verifier(ReleaseReference):
     def __init__(self, directory):
         super().__init__(directory)
-        self.policy = json.loads((directory / "policy.json").read_bytes())
+        self.policy = ref.json_object((directory / "policy.json").read_bytes())
         if self.profile in ref.COMBINED_PROFILES:
             require(isinstance(self.policy, dict) and
                     set(self.policy) == {"stage1-coih-sha256", "device-tree"},
@@ -240,10 +240,12 @@ class Verifier(ReleaseReference):
 
     def challenge(self):
         with self.lock:
+            require(time.time() < self.expires, "expired release")
             now = time.monotonic()
             self.pending = {n: exp for n, exp in self.pending.items() if exp > now}
             require(len(self.pending) < 256, "busy")
             nonce = secrets.token_bytes(32)
+            require(nonce not in self.pending, "challenge collision")
             self.pending[nonce] = now + 60
             return nonce
 
@@ -260,6 +262,7 @@ class Verifier(ReleaseReference):
         signed = quote(self.key, nonce, message, signature, quote_selection(self.values))
         require(signed == replay(log, self.policy, self.values, *ima, inventory=self.inventory),
                 "PCR mismatch")
+        require(time.time() < self.expires, "expired release")
         return nonce, signed
 
     def appraise(self, obj):
@@ -277,7 +280,9 @@ class Verifier(ReleaseReference):
                     result["pcr11"] = True
             else:
                 require(env["PATH_INFO"] == "/quote" and length, "path")
-                obj = json.loads(env["wsgi.input"].read(length))
+                raw = env["wsgi.input"].read(length)
+                require(len(raw) == length, "truncated body")
+                obj = ref.json_object(raw)
                 result = self.appraise(obj)
             if result.get("verdict") != "REJECT":
                 status = "200 OK"

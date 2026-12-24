@@ -154,12 +154,22 @@ fi
 [[ $(blkid -c /dev/null -s UUID -o value "${boot[B]}") == "$image_boot" ]]
 [[ $(blkid -c /dev/null -s UUID -o value "${root[B]}") == "$image_root" ]]
 refute cryptsetup isLuks "${root[B]}"
+# Before touching Root, the old stub must already have a unique marker
+# to select even though both copies still carry the image Boot UUID.
+mount -o ro "${esp[B]}" "$scratch/mnt"
+grep -Fxq "aurora_install_boot=${new_boot[B]}" "$scratch/mnt/aurora/grub-$image_boot.env"
+grep -Fq "/aurora/grub-$image_boot.env" "$scratch/mnt/EFI/BOOT/grub.cfg"
+umount "$scratch/mnt"
+mount -o ro "${boot[B]}" "$scratch/mnt"
+[[ -f $scratch/mnt/grub/aurora-boot-${new_boot[B]} && -f $scratch/mnt/grub/aurora-boot-$image_boot ]]
+umount "$scratch/mnt"
 rm -f "$scratch/failure"
 cat > "$scratch/wrappers/btrfstune" <<'EOF'
 #!/bin/bash
-# disposable test: power lost while btrfstune rewrites the tree blocks
+# disposable test: an initramfs built before the metadata UUID change ran
+# btrfstune -U, the rewrite of every tree block, and power was lost during it
 log=$(mktemp)
-stdbuf -oL "$REAL_BTRFSTUNE" "$@" > "$log" 2>&1 &
+stdbuf -oL "$REAL_BTRFSTUNE" -f -U "$NEW_ROOT_B" "${@: -1}" > "$log" 2>&1 &
 pid=$!
 while kill -0 "$pid" 2>/dev/null; do
   if grep -q 'Change fsid in extent tree' "$log"; then kill -9 "$pid"; break; fi
@@ -168,7 +178,7 @@ wait "$pid"
 cat "$log" >&2
 exit 1
 EOF
-if PATH="$scratch/wrappers:$PATH" first_boot B; then
+if NEW_ROOT_B=${new_root[B]} PATH="$scratch/wrappers:$PATH" first_boot B; then
   echo 'Expected the interrupted first boot to stop' >&2
   exit 1
 fi
@@ -188,6 +198,7 @@ if PATH="$scratch/wrappers:$PATH" first_boot B; then
 fi
 [[ $(blkid -c /dev/null -s UUID -o value "${boot[B]}") == "$image_boot" ]]
 mount -o ro "${esp[B]}" "$scratch/mnt"
+[[ ! -e $scratch/mnt/aurora/grub-$image_boot.env ]]
 grep -q "/grub/aurora-boot-${new_boot[B]}" "$scratch/mnt/EFI/BOOT/grub.cfg"
 refute grep -q -- '--fs-uuid' "$scratch/mnt/EFI/BOOT/grub.cfg"
 umount "$scratch/mnt"
@@ -206,12 +217,17 @@ check_installation() {
   cryptsetup isLuks "${root[$x]}"
   [[ -b /dev/mapper/root ]]
   [[ $(blkid -c /dev/null -s UUID -o value /dev/mapper/root) == "${new_root[$x]}" ]]
-  # The metadata UUID is new too: no separate metadata UUID is kept, and the
-  # tree blocks carry the new fsid, so nothing in the filesystem names the image.
-  btrfs inspect-internal dump-super /dev/mapper/root | grep -Eq '^metadata_uuid[[:space:]]+00000000-0000-0000-0000-000000000000$'
   btrfs inspect-internal dump-super /dev/mapper/root | grep -Eq "^fsid[[:space:]]+${new_root[$x]}$"
-  btrfs inspect-internal dump-tree -t chunk /dev/mapper/root | grep -q "^fs uuid ${new_root[$x]}$"
-  refute grep -q "$image_root" <(btrfs inspect-internal dump-tree -t chunk /dev/mapper/root)
+  if [[ $x == B ]]; then
+    # B finished the full rewrite an earlier initramfs started: the tree
+    # blocks carry the new fsid and no separate metadata UUID is kept.
+    btrfs inspect-internal dump-super /dev/mapper/root | grep -Eq '^metadata_uuid[[:space:]]+00000000-0000-0000-0000-000000000000$'
+    btrfs inspect-internal dump-tree -t chunk /dev/mapper/root | grep -q "^fs uuid ${new_root[$x]}$"
+  else
+    # A changed only its superblock: the tree blocks keep the image's fsid as
+    # the metadata UUID.
+    btrfs inspect-internal dump-super /dev/mapper/root | grep -Eq "^metadata_uuid[[:space:]]+$image_root$"
+  fi
   mount -o subvol=root /dev/mapper/root "$scratch/mnt"
   grep -q "^UUID=${new_root[$x]} / btrfs" "$scratch/mnt/etc/fstab"
   grep -q "^UUID=${new_root[$x]} /home btrfs" "$scratch/mnt/etc/fstab"
@@ -284,4 +300,4 @@ cryptsetup close root
 # Six distinct filesystem IDs on one disk.
 ids=$(for p in "${esp[@]}" "${boot[@]}"; do blkid -c /dev/null -s UUID -o value "$p"; done; printf '%s\n%s\n' "${new_root[A]}" "${new_root[B]}")
 [[ $(sort -u <<< "$ids" | wc -l) == 6 ]]
-echo 'PASS the same image installed twice: each first boot gave its own Boot and Root new UUIDs (Btrfs metadata UUID included), rewrote only its own fstab, image layout, command lines and GRUB/Limine configuration, encrypted only its own root with its own key, finished after an interrupted first boot, and later boots opened each installation'"'"'s own root'
+echo 'PASS the same image installed twice: each first boot gave its own Boot and Root new UUIDs (Btrfs fsid by a metadata UUID change, or by finishing an interrupted full rewrite), rewrote only its own fstab, image layout, command lines and GRUB/Limine configuration, encrypted only its own root with its own key, finished after an interrupted first boot, and later boots opened each installation'"'"'s own root'

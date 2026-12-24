@@ -55,28 +55,90 @@ wheel_owner() {
 # on every boot; rebuild it, which on Limine images also rebuilds the unified
 # kernel images and their command lines from fstab, so nothing names the
 # image's IDs any more. A failure leaves the marker for the next boot.
+# It takes the lock the keymap and Secure Enclave rebuilds take, so only one
+# initrd builder runs at a time. When every initrd was rebuilt after the IDs
+# changed (by one of those, which read the same configuration), it is done.
 refresh_install_ids() {
-  local marker=$state/ids-changed
+  local marker=$state/ids-changed lock_dir=${AURORA_RUN_DIR:-/run} status=0
   [[ -e $marker ]] || return 0
-  if [[ -e ${AURORA_NIXOS_MARKER:-/etc/NIXOS} ]]; then
-    :
+  exec 7> "$lock_dir/aurora-initrd-keymap.lock" && flock 7 ||
+    { exec 7>&- 2>/dev/null; warn 'could not take the initrd rebuild lock'; return 1; }
+  if [[ ! -e $marker ]]; then
+    status=3
+  elif initrds_newer_than "$marker"; then
+    ids_rebuilt
+    status=3
+  elif [[ -e ${AURORA_NIXOS_MARKER:-/etc/NIXOS} ]]; then
+    ids_rebuilt
   elif command -v dracut >/dev/null 2>&1; then
-    dracut --regenerate-all --force || { warn 'could not rebuild the initrd with this installation'"'"'s IDs'; return 1; }
+    dracut --regenerate-all --force && ids_rebuilt || status=1
   elif command -v mkinitcpio >/dev/null 2>&1; then
-    mkinitcpio -P || { warn 'could not rebuild the initrd with this installation'"'"'s IDs'; return 1; }
+    mkinitcpio -P && ids_rebuilt || status=1
   else
-    warn 'no initrd builder to rebuild the initrd with this installation'"'"'s IDs'
-    return 1
+    status=2
   fi
-  rm -f -- "$marker"
-  sync "$state" 2>/dev/null || sync
-  log 'rebuilt the initrd with this installation'"'"'s IDs'
+  exec 7>&-
+  case $status in
+    0) log 'rebuilt the initrd with this installation'"'"'s IDs' ;;
+    1) warn 'could not rebuild the initrd with this installation'"'"'s IDs' ;;
+    2) warn 'no initrd builder to rebuild the initrd with this installation'"'"'s IDs' ;;
+    3) log 'another initrd rebuild already carried this installation'"'"'s IDs' ;;
+  esac
+  (( status == 0 || status == 3 ))
 }
+
+# Whether there is an initrd and every one was written after $1.
+initrds_newer_than() {
+  local image found=0
+  for image in "$boot_dir"/initramfs-*.img "$boot_dir"/initrd.img-* "$boot_dir"/initrd-*; do
+    [[ -f $image && $image != *rescue* && $image != *kdump* && $image != *fallback* ]] || continue
+    [[ $image -nt $1 ]] || return 1
+    found=1
+  done
+  (( found ))
+}
+
+ids_rebuilt() {
+  [[ -e $state/ids-changed ]] || return 0
+  rm -f -- "$state/ids-changed"
+  sync "$state" 2>/dev/null || sync
+}
+
+# Nothing before the greeter needs the rebuild: the current initrd maps the
+# image's IDs to this installation's on every boot. With a generic initrd it
+# takes tens of seconds, which kept the greeter from starting on the first
+# boot with nothing on the splash. Queue it after graphical.target at low
+# priority; without systemd it runs here, as before.
+self=${AURORA_FIRSTBOOT_SELF:-/usr/lib/aurora/aurora-firstboot}
+defer_install_ids() {
+  local unit=aurora-initrd-ids.service
+  [[ -e $state/ids-changed ]] || return 0
+  if [[ -d ${AURORA_SYSTEMD_DIR:-/run/systemd/system} && -x $self ]] && command -v systemd-run >/dev/null 2>&1; then
+    if [[ $(systemctl show -P LoadState "$unit" 2>/dev/null) == loaded ]]; then
+      return 0
+    fi
+    if systemd-run --no-block --quiet --collect --unit="$unit" \
+      --description="Rebuild the Aurora initrd with this installation's IDs" \
+      --property=After=graphical.target --property=RequiresMountsFor=/boot \
+      --nice=10 --property=IOSchedulingClass=idle \
+      "$self" --refresh-install-ids; then
+      log 'the initrd rebuild with this installation'"'"'s IDs runs after the greeter starts'
+      return 0
+    fi
+    warn 'could not queue the initrd rebuild; running it now'
+  fi
+  refresh_install_ids
+}
+
+if [[ ${1:-} == --refresh-install-ids ]]; then
+  refresh_install_ids
+  exit $?
+fi
 
 # The owner wizard can finish while an initrd rebuild is still pending.
 # Retry on a normal service start, even after setup removed its pending file.
 if [[ $# == 0 && ${AURORA_FIRSTBOOT_SKIP_IDS:-0} != 1 ]]; then
-  refresh_install_ids || true
+  defer_install_ids || true
 fi
 # END per-install IDs
 
@@ -203,7 +265,28 @@ say() {
   fi
 }
 
+# The name of the step that failed, for the first-boot report the owner may
+# have chosen to share (aurora-install-report). Never the message.
+note_failure() {
+  local name step=other
+  [[ -f $state/install-report ]] || return 0
+  for name in "${FUNCNAME[@]:1}"; do
+    case $name in
+      protect_disk*|seal_disk|verify_sealed_password|read_journal|ask_disk_password|retire_key_files|rekey_from_owner_password) step=disk ;;
+      add_recovery_key|write_recovery_owner|enable_recovery_key_handoff) step=recovery_key ;;
+      arm_password_hooks|disarm_password_hooks) step=sign_in ;;
+      sync_initrd_keymap|refresh_install_ids|sep_rebuild_initrd) step=startup_files ;;
+      prepare) step=prepare ;;
+      setup_text|setup_preprovisioned|allow_wheel|install_authorized_key) step=account ;;
+      *) continue ;;
+    esac
+    break
+  done
+  printf '%s\n' "$step" >> "$state/setup-failures" 2>/dev/null || true
+}
+
 fail() {
+  note_failure
   printf 'Aurora setup: %s\n' "$*" > "$error_file" 2>/dev/null || true
   say "Aurora setup: $*"
   printf '\nAurora setup: %s\n' "$*" >&2
@@ -237,9 +320,24 @@ choose_mode() {
   echo text
 }
 
+# Only a fresh installation gets here, so only it can report how its first
+# boot went. The installer's answer comes with it; without one the owner is
+# asked. Nothing is sent unless the answer is yes (aurora-install-report).
+arm_install_report() {
+  local answer channel conf=$esp_dir/omarchy/install.conf
+  [[ ! -e $state/install-report && ! -e $state/install-report-done ]] || return 0
+  answer=$(setting "$conf" stats 2>/dev/null || true)
+  channel=$(setting "$conf" lane 2>/dev/null || true)
+  case $answer in 1) answer=yes ;; 0) answer=no ;; *) answer=unknown ;; esac
+  [[ $channel =~ ^[a-z]+$ ]] || channel=''
+  printf 'consent=%s\nchannel=%s\n' "$answer" "$channel" > "$state/install-report" || return 0
+  label "$state/install-report" || true
+  systemctl start --no-block aurora-install-report.service 2>/dev/null || true
+}
+
 prepare() {
   set -E
-  trap 'printf "Aurora setup: a setup step failed (status %s): %s\n" "$?" "$BASH_COMMAND" | tee "$error_file" >&2' ERR
+  trap 'printf "Aurora setup: a setup step failed (status %s): %s\n" "$?" "$BASH_COMMAND" | tee "$error_file" >&2; note_failure' ERR
   trap 'cleanup_seal_secret; unset password confirmation; stty echo 2>/dev/null || true' EXIT
   [[ -f /usr/lib/aurora/image-format && $(</usr/lib/aurora/image-format) == aurora-btrfs-v1 ]] ||
     fail 'This installation is not an Aurora image'
@@ -250,6 +348,7 @@ prepare() {
   [[ ! -e /run/omarchy-mac-encrypt.failed ]] || fail "Root preparation failed: $(</run/omarchy-mac-encrypt.failed)"
   install -d -m 0700 "$state"
   label "$state"
+  arm_install_report
   [[ $(findmnt -nro FSTYPE /) == btrfs ]] || fail 'This image requires a Btrfs root'
   btrfs filesystem resize max / >/dev/null
 }
@@ -469,7 +568,7 @@ print(state)' "$1" 2>/dev/null || printf 'gone\n'
 #   with a guard the initrd cannot unlock a user's bag (the driver refuses);
 # - the driver has the initrd phase that unlocks per-user key bags.
 sep_root_capable() {
-  local diag='' candidate keystore policy
+  local diag='' candidate keystore policy modinfo_out=''
   [[ -x $sep_fde ]] || { log 'disk password: aurora-sep-fde is not installed'; return 1; }
   # NixOS builds its initrd declaratively; refuse sealing unless the running
   # configuration already declares Secure Enclave initrd unlock support.
@@ -483,8 +582,10 @@ sep_root_capable() {
   [[ -n $diag ]] || { log 'disk password: no Secure Enclave driver'; return 1; }
   # The driver's fixed capabilities first: a driver without the per-user
   # phase is never used, so nothing waits on it.
-  sep_modinfo | grep -q '^keystore_only:.*per-user key bags' ||
-    { log 'disk password: apple_sep cannot unlock a user key bag in the initrd'; return 1; }
+  if ! modinfo_out=$(sep_modinfo) || ! grep -q '^keystore_only:.*per-user key bags' <<<"$modinfo_out"; then
+    log 'disk password: apple_sep cannot unlock a user key bag in the initrd'
+    return 1
+  fi
   keystore=$(sep_keystore_state "$diag/keystore")
   [[ $keystore == open ]] || { log "disk password: Secure Enclave key store is $keystore"; return 1; }
   policy=" $(<"$diag/policy") "
@@ -713,6 +814,11 @@ protect_disk_for() {
     fi
   fi
   if ! disk_sealed; then
+    # The temporary key opens the disk without a question. It goes only when the
+    # prompt types what the owner typed; otherwise the next sign-in tries again.
+    # (Sealing always rebuilds the initrds before it removes the key.)
+    prompt_follows_keyboard certain ||
+      fail 'The disk password prompt does not have your keyboard yet; keeping the temporary key'
     protect_disk "$password"
   fi
   [[ -z $user || ! -f $recovery_key || -f $recovery_key-user ]] || write_recovery_owner "$user"
@@ -729,12 +835,19 @@ allow_wheel() {
 }
 
 # BEGIN keyboard
-# The disk password is typed at the initrd prompt with the console keymap,
-# which every Aurora initrd copies from /etc/vconsole.conf when it is built,
-# and at the greeter with the desktop's keyboard layout. When the two differ,
+# The disk password is typed at the initrd prompt. With a splash, Plymouth asks:
+# it uses XKBLAYOUT and its companions, and KEYMAP only without them. Without a
+# splash the console keymap counts. Both come from the initrd's copy of
+# /etc/vconsole.conf, or of /etc/default/keyboard on Debian and Ubuntu, as it was
+# when the initrd was built. The greeter uses the desktop's keyboard layout. When
+# the two differ,
 # the same keys give different characters, and the password the greeter
 # hands over would not be what the person types at the next start.
 vconsole_conf=${AURORA_VCONSOLE_CONF:-/etc/vconsole.conf}
+# Debian and Ubuntu keep the keyboard here; vconsole.conf is a link to it, or
+# holds only KEYMAP=us, and their Plymouth doesn't read it.
+debian_keyboard=${AURORA_DEBIAN_KEYBOARD:-/etc/default/keyboard}
+debian_marker=${AURORA_DEBIAN_MARKER:-/etc/debian_version}
 x11_keyboard_conf=${AURORA_X11_KEYBOARD_CONF:-/etc/X11/xorg.conf.d/00-keyboard.conf}
 # A distribution whose localed is read-only declares its layout here (NixOS).
 declared_keyboard=${AURORA_DECLARED_KEYBOARD:-/etc/aurora/keyboard}
@@ -746,6 +859,10 @@ run_dir=${AURORA_RUN_DIR:-/run}
 setting() {
   [[ -f $1 ]] || return 0
   sed -n "s/^[[:space:]]*$2=//p" "$1" | tail -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"
+}
+
+follows_debian_keyboard() {
+  [[ -e $debian_marker && -f $debian_keyboard ]]
 }
 
 # The desktop's keyboard layout and variant, as the greeter uses them: the
@@ -760,6 +877,9 @@ desktop_keyboard() {
   if [[ -f $declared_keyboard ]]; then
     kb_layout=$(setting "$declared_keyboard" layout)
     kb_variant=$(setting "$declared_keyboard" variant)
+  elif follows_debian_keyboard; then
+    kb_layout=$(setting "$debian_keyboard" XKBLAYOUT)
+    kb_variant=$(setting "$debian_keyboard" XKBVARIANT)
   elif [[ -n $(setting "$vconsole_conf" XKBLAYOUT) ]]; then
     kb_layout=$(setting "$vconsole_conf" XKBLAYOUT)
     kb_variant=$(setting "$vconsole_conf" XKBVARIANT)
@@ -786,18 +906,24 @@ plain_variant() {
 
 # Does the console keymap $3 type what the XKB layout $1 (variant $2) types?
 keymap_matches() {
-  local layout=$1 variant keymap=$3
+  local layout=$1 variant keymap=$3 mapping
   variant=$(plain_variant "$2")
   # NixOS builds this keymap from its XKB settings (console.useXkbConfig).
   [[ $keymap != /*-xkb-console-keymap ]] || return 0
-  if [[ -f $kbd_model_map ]] && awk -v keymap="$keymap" -v layout="$layout" -v variant="$variant" '
+  # A known variant takes precedence over the name prefix. For example,
+  # cz-lat2 is QWERTY and default Czech is QWERTZ. Check all rows for aliases.
+  if [[ -f $kbd_model_map ]] && mapping=$(awk -v keymap="$keymap" -v layout="$layout" -v variant="$variant" '
       function plain(v) { return (v == "-" || v ~ /dead/) ? "" : v }
       !/^#/ && $1 == keymap {
+        known = 1
         split($2, l, ","); split($4, v, ",")
         if (l[1] == layout && plain(v[1]) == variant) found = 1
       }
-      END { exit !found }' "$kbd_model_map"; then
-    return 0
+      END { if (known) print found ? "match" : "mismatch" }' "$kbd_model_map"); then
+    case $mapping in
+      match) return 0 ;;
+      mismatch) return 1 ;;
+    esac
   fi
   # Keymaps converted from XKB, and most others, are named after the layout.
   [[ $keymap == "$layout" && -z $variant || $keymap == "$layout-$variant" ]] && return 0
@@ -834,6 +960,8 @@ follow_desktop_keyboard() {
     log 'the desktop keyboard layout is unknown; the disk password prompt uses the console keymap'
     return 0
   fi
+  # The prompt reads the same file as the desktop; localed refuses set-keymap.
+  ! follows_debian_keyboard || return 0
   keymap=$(console_keymap)
   if ! keymap_matches "$kb_layout" "$kb_variant" "$keymap" && [[ $keymap == us && ! -e /etc/NIXOS ]] &&
      converted=$(converted_keymap) && command -v localectl >/dev/null 2>&1; then
@@ -846,58 +974,121 @@ follow_desktop_keyboard() {
   warn "the desktop keyboard layout ($kb_layout${kb_variant:+ $kb_variant}) differs from the console keymap ($keymap) that the disk password prompt uses at every start; type the password there as on a $keymap keyboard, or set a matching keymap with localectl set-keymap"
 }
 
-# The keymap an initrd image was built with, from its copy of vconsole.conf
-# (dracut's lsinitrd, mkinitcpio's lsinitcpio). An image without one uses the
-# kernel's default keymap.
-initrd_keymap() {
-  local text='' extract
+# The settings the prompt uses, one line, from the text of a configuration file.
+# A keyboard that nobody configured is a US one.
+keyboard_settings() {
+  local text key value line=''
+  text=$(cat)
+  for key in KEYMAP XKBMODEL XKBLAYOUT XKBVARIANT XKBOPTIONS; do
+    value=$(sed -n "s/^[[:space:]]*$key=//p" <<<"$text" | tail -n 1 |
+      sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/")
+    case $key=$value in
+      *=|KEYMAP=us|XKBLAYOUT=us|XKBMODEL=pc105) ;;
+      *) line+="${line:+ }$key=$value" ;;
+    esac
+  done
+  printf '%s\n' "${line:-us}"
+}
+
+prompt_keyboard_file() {
+  if follows_debian_keyboard; then printf '%s\n' "$debian_keyboard"; else printf '%s\n' "$vconsole_conf"; fi
+}
+
+# The same settings in an initrd image (dracut's lsinitrd, mkinitcpio's
+# lsinitcpio). Status 1: the image can't be read. Status 2: it carries no such
+# file, so its prompt types US and no rebuild changes that.
+initrd_keyboard() {
+  local text='' extract name=etc/vconsole.conf listing
+  ! follows_debian_keyboard || name=etc/default/keyboard
   if command -v lsinitrd >/dev/null 2>&1; then
-    text=$(lsinitrd "$1" -f etc/vconsole.conf 2>/dev/null) || return 1
+    listing=$(lsinitrd "$1" 2>/dev/null) || return 1
+    grep -qE "[[:space:]]$name( -> |\$)" <<<"$listing" || return 2
+    text=$(lsinitrd "$1" -f "$name" 2>/dev/null) || return 1
   elif command -v lsinitcpio >/dev/null 2>&1; then
+    listing=$(lsinitcpio "$1" 2>/dev/null) || return 1
+    grep -qx "$name" <<<"$listing" || return 2
     extract=$(mktemp -d) || return 1
-    if (cd "$extract" && lsinitcpio -x "$1" etc/vconsole.conf) >/dev/null 2>&1; then
-      text=$(cat -- "$extract/etc/vconsole.conf" 2>/dev/null || true)
+    if (cd "$extract" && lsinitcpio -x "$1" "$name") >/dev/null 2>&1; then
+      text=$(cat -- "$extract/$name" 2>/dev/null || true)
     fi
     rm -rf -- "$extract"
   else
     return 1
   fi
-  printf '%s\n' "$text" | sed -n 's/^[[:space:]]*KEYMAP=//p' | tail -n 1 | tr -d "\"'"
+  keyboard_settings <<<"$text"
 }
 
-# aurora-initrd-keymap.service: rebuild the initrds when the console keymap
-# they carry is not the system's, so the disk password prompt always uses
-# the system keymap. NixOS builds its initrd from console.keyMap itself.
-sync_initrd_keymap() {
-  local wanted image current stale=0
-  [[ ! -e /etc/NIXOS ]] || return 0
-  [[ -f $journal ]] && ! grep -qx 'phase=declined' "$journal" || return 0
-  exec 8> "$run_dir/aurora-initrd-keymap.lock"
-  flock 8
-  wanted=$(console_keymap)
+# Do all initrds carry the keyboard $1? Status 1: one has another keyboard.
+# Status 2: at least one can't be read, or there is none (Limine starts unified
+# kernel images from the EFI partition). Images without any keyboard file are
+# only reported.
+initrds_have_keyboard() {
+  local wanted=$1 image current status result=0 seen=0
   # dracut names the image initramfs-<kernel>.img. Debian's dracut sets initrdname
   # in its 01-debian.conf, so there it writes initrd.img-<kernel>.
   for image in "$initrd_dir"/initramfs-*.img "$initrd_dir"/initrd.img-*; do
     [[ -f $image && $image != *rescue* && $image != *kdump* ]] || continue
-    if ! current=$(initrd_keymap "$image"); then
-      warn "cannot read the console keymap in $image"
-      continue
-    fi
-    [[ ${current:-us} == "$wanted" ]] && continue
-    log "$image has the console keymap ${current:-us}; the system uses $wanted"
-    stale=1
+    seen=1 status=0
+    current=$(initrd_keyboard "$image") || status=$?
+    case $status in
+      0) [[ $current != "$wanted" ]] || continue
+         log "$image asks for the disk password with the keyboard '$current'; the system uses '$wanted'"
+         return 1 ;;
+      2) [[ $wanted == us ]] ||
+           warn "$image has no keyboard settings; it asks for the disk password with the US keyboard" ;;
+      *) warn "cannot read the keyboard settings in $image"
+         result=2 ;;
+    esac
   done
-  (( stale )) || return 0
+  (( seen )) || result=2
+  return $result
+}
+
+rebuild_initrds() {
   if command -v dracut >/dev/null 2>&1; then
     # --regenerate-all writes each kernel's image under dracut's configured
     # name, which on Debian is initrd.img-<kernel> only because its
     # 01-debian.conf sets initrdname. The tests stub dracut and don't see this.
-    dracut --regenerate-all --force && return 0
+    dracut --regenerate-all --force
   elif command -v mkinitcpio >/dev/null 2>&1; then
-    mkinitcpio -P && return 0
+    mkinitcpio -P
+  else
+    return 1
   fi
-  warn "could not rebuild the initrd with the console keymap $wanted; the disk password prompt still uses the previous one"
+}
+
+# Rebuild the initrds when the keyboard they carry is not the system's, and
+# read them back. Status 1: the prompt still has another keyboard. With
+# "certain", initrds that can't be read are rebuilt too.
+# NixOS builds its initrd from its configuration.
+prompt_follows_keyboard() {
+  local wanted status=0
+  [[ ! -e ${nixos_marker:-/etc/NIXOS} ]] || return 0
+  exec 8> "$run_dir/aurora-initrd-keymap.lock" || return 1
+  flock 8 || { exec 8>&-; return 1; }
+  wanted=$(keyboard_settings < <(cat -- "$(prompt_keyboard_file)" 2>/dev/null))
+  initrds_have_keyboard "$wanted" || status=$?
+  if (( status == 1 )) || { (( status == 2 )) && [[ ${1:-} == certain ]]; }; then
+    status=0
+    if rebuild_initrds; then
+      initrds_have_keyboard "$wanted" || status=$?
+      (( status != 2 )) || status=0
+    else
+      status=1
+    fi
+  else
+    status=0
+  fi
+  exec 8>&-
+  (( status == 0 )) && return 0
+  warn "could not rebuild the initrd with the keyboard '$wanted'; the disk password prompt still uses the previous one"
   return 1
+}
+
+# aurora-initrd-keymap.service: the prompt follows later changes too.
+sync_initrd_keymap() {
+  [[ -f $journal ]] && ! grep -qx 'phase=declined' "$journal" || return 0
+  prompt_follows_keyboard
 }
 # END keyboard
 
@@ -1316,6 +1507,8 @@ EOF
   [[ ! -f $recovery_key ]] || "$(dirname -- "${BASH_SOURCE[0]}")/aurora-recovery-key" --console
   rm -- "$state/pending"
   sync "$state"
+  # Asks only when the installer didn't. Setup is already done.
+  "$(dirname -- "${BASH_SOURCE[0]}")/aurora-install-report" prompt || true
   printf '\nAurora setup is complete. Sign in as %s.\n' "$username"
 }
 

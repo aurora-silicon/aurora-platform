@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -34,7 +35,8 @@ class GrubTests(unittest.TestCase):
     def test_fedora_stub_locates_boot_before_any_search(self):
         stub = self.grub.fedora_stub(BOOT, '/grub2')
         self.assert_no_unhinted_search(stub)
-        locate = stub.index('test -f "($aurora_disk,gpt$aurora_number)/grub2/aurora-boot-' + BOOT)
+        self.assertIn('set aurora_marker=/grub2/aurora-boot-' + BOOT, stub)
+        locate = stub.index('test -f "($aurora_disk,gpt$aurora_number)$aurora_marker"')
         self.assertLess(locate, stub.index('set root="$aurora_boot"'))
         self.assertIn('export aurora_boot', stub)
         self.assertNotIn('--fs-uuid', stub)
@@ -54,7 +56,7 @@ class GrubTests(unittest.TestCase):
                 ('33', 'hd0,gpt33'), ('128', 'hd0,gpt128'),
             ):
                 script = """
-                    aurora_disk=hd0
+                    aurora_disk=hd0 aurora_esp=hd0,gpt1
                     set() { export "$1"; }
                     test() {
                         for slot in $SLOTS; do
@@ -164,15 +166,16 @@ printf '%s\\n' '{{"device_bytes":"370","device_size":"1000"}}' 'cryptsetup notic
             result = subprocess.run(['bash', '-c', script], env=environment, capture_output=True, text=True, check=True)
             self.assertEqual(result.stdout, 'cryptsetup notice\n')
             calls = [line for line in log.read_text().splitlines() if line != '--ping']
+            KEEP_ON = "Don't turn off your Mac."
             self.assertEqual(calls, [
                 'system-update --progress=0',
-                'display-message --text=Encrypting your drive... 0%',
+                'display-message --text=Encrypting your drive... 0%. ' + KEEP_ON,
                 'system-update --progress=37',
-                'hide-message --text=Encrypting your drive... 0%',
-                'display-message --text=Encrypting your drive... 37%',
+                'hide-message --text=Encrypting your drive... 0%. ' + KEEP_ON,
+                'display-message --text=Encrypting your drive... 37%. ' + KEEP_ON,
                 'system-update --progress=100',
-                'hide-message --text=Encrypting your drive... 37%',
-                'display-message --text=Encrypting your drive... 100%',
+                'hide-message --text=Encrypting your drive... 37%. ' + KEEP_ON,
+                'display-message --text=Encrypting your drive... 100%. ' + KEEP_ON,
             ])
             self.assertEqual((temporary / 'progress').read_text(), '100\n')
 
@@ -299,12 +302,13 @@ class UnitTests(unittest.TestCase):
                 state = Path(temporary)
                 marker = state / 'ids-changed'
                 marker.touch()
-                for tool in ('rm', 'sync'):
-                    (state / tool).symlink_to('/bin/' + tool)
+                for tool in ('rm', 'sync', 'flock'):
+                    (state / tool).symlink_to(shutil.which(tool))
                 stub = state / builder
                 stub.write_text('#!/bin/bash\necho "$*" >> "$AURORA_FIRSTBOOT_STATE/calls"\nexit "$STATUS"\n')
                 stub.chmod(0o755)
-                env = dict(PATH=temporary, AURORA_FIRSTBOOT_STATE=temporary,
+                env = dict(PATH=temporary, AURORA_FIRSTBOOT_STATE=temporary, AURORA_RUN_DIR=temporary,
+                           AURORA_SYSTEMD_DIR=str(state / 'no-systemd'), AURORA_BOOT_DIR=str(state / 'no-boot'),
                            AURORA_NIXOS_MARKER=str(state / 'no-nixos'))
                 for status, remaining, count in [('1', True, 1), ('0', False, 2), ('0', False, 2)]:
                     subprocess.run(['/bin/bash', '-c', script], env=dict(env, STATUS=status),
@@ -312,6 +316,105 @@ class UnitTests(unittest.TestCase):
                     self.assertEqual(marker.exists(), remaining)
                     self.assertFalse((state / 'pending').exists())
                     self.assertEqual((state / 'calls').read_text().splitlines(), [args] * count)
+
+    def id_rebuild_env(self, temporary, systemd_run_status=None, loaded=False):
+        state = Path(temporary)
+        (state / 'ids-changed').touch()
+        for tool in ('rm', 'sync', 'flock'):
+            (state / tool).symlink_to(shutil.which(tool))
+        calls = state / 'calls'
+        for name, body in [('dracut', 'echo "dracut $*" >> CALLS'),
+                           ('systemctl', f'echo {"loaded" if loaded else "not-found"}'),
+                           ('systemd-run', f'echo "systemd-run $*" >> CALLS; exit {systemd_run_status or 0}')]:
+            if name == 'systemd-run' and systemd_run_status is None:
+                continue
+            tool = state / name
+            tool.write_text('#!/bin/bash\n' + body.replace('CALLS', str(calls)) + '\n')
+            tool.chmod(0o755)
+        own = state / 'aurora-firstboot'
+        own.write_text('#!/bin/bash\n')
+        own.chmod(0o755)
+        (state / 'systemd').mkdir()
+        env = dict(PATH=temporary, AURORA_FIRSTBOOT_STATE=temporary, AURORA_RUN_DIR=temporary,
+                   AURORA_SYSTEMD_DIR=str(state / 'systemd'), AURORA_FIRSTBOOT_SELF=str(own),
+                   AURORA_BOOT_DIR=str(state / 'no-boot'),
+                   AURORA_NIXOS_MARKER=str(state / 'no-nixos'))
+        return state, calls, env
+
+    def run_firstboot(self, env, *args):
+        script = (ROOT / 'libexec/aurora-firstboot').read_text().replace('/proc/cmdline', '/dev/null')
+        return subprocess.run(['/bin/bash', '-c', script, 'aurora-firstboot', *args], env=env,
+                              timeout=10, capture_output=True, text=True)
+
+    def test_id_rebuild_waits_for_the_greeter(self):
+        # The rebuild of a generic initrd took tens of seconds before the
+        # greeter on the first boot. It is queued after graphical.target.
+        with tempfile.TemporaryDirectory() as temporary:
+            state, calls, env = self.id_rebuild_env(temporary, systemd_run_status=0)
+            result = self.run_firstboot(env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = calls.read_text().splitlines()
+            self.assertEqual(len(lines), 1, lines)
+            self.assertTrue(lines[0].startswith('systemd-run --no-block'), lines)
+            for option in ('--unit=aurora-initrd-ids.service', '--property=After=graphical.target',
+                           '--property=RequiresMountsFor=/boot', '--nice=10',
+                           '--property=IOSchedulingClass=idle'):
+                self.assertIn(option, lines[0])
+            self.assertTrue(lines[0].endswith(str(state / 'aurora-firstboot') + ' --refresh-install-ids'))
+            self.assertTrue((state / 'ids-changed').exists())
+
+    def test_queued_id_rebuild_rebuilds_and_clears_the_marker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state, calls, env = self.id_rebuild_env(temporary)
+            for _ in range(2):
+                result = self.run_firstboot(env, '--refresh-install-ids')
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls.read_text().splitlines(), ['dracut --regenerate-all --force'])
+            self.assertFalse((state / 'ids-changed').exists())
+
+    def test_id_rebuild_runs_now_when_it_cannot_be_queued(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state, calls, env = self.id_rebuild_env(temporary, systemd_run_status=1)
+            result = self.run_firstboot(env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls.read_text().splitlines()[1:], ['dracut --regenerate-all --force'])
+            self.assertFalse((state / 'ids-changed').exists())
+
+    def test_id_rebuild_is_queued_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state, calls, env = self.id_rebuild_env(temporary, systemd_run_status=0, loaded=True)
+            result = self.run_firstboot(env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(calls.exists())
+            self.assertTrue((state / 'ids-changed').exists())
+
+    def test_id_rebuild_skips_initrds_rebuilt_since(self):
+        # A keymap or Secure Enclave rebuild that ran while the queued one
+        # waited for the lock already wrote every initrd with these IDs.
+        with tempfile.TemporaryDirectory() as temporary:
+            state, calls, env = self.id_rebuild_env(temporary)
+            boot = state / 'boot'
+            boot.mkdir()
+            old, new = boot / 'initrd.img-7.3.0-1-aurora', boot / 'initrd.img-7.3.0-2-aurora'
+            for image in (old, new):
+                image.write_bytes(b'')
+            marker = state / 'ids-changed'
+            os.utime(marker, (1000, 1000))
+            os.utime(old, (500, 500))
+            os.utime(new, (2000, 2000))
+            env = dict(env, AURORA_BOOT_DIR=str(boot))
+            result = self.run_firstboot(env, '--refresh-install-ids')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls.read_text().splitlines(), ['dracut --regenerate-all --force'])
+            self.assertFalse(marker.exists())
+            marker.touch()
+            os.utime(marker, (1000, 1000))
+            os.utime(old, (2000, 2000))
+            calls.unlink()
+            result = self.run_firstboot(env, '--refresh-install-ids')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(calls.exists())
+            self.assertFalse(marker.exists())
 
     def test_text_wizard_can_be_asked_for_recovery(self):
         service = (ROOT / 'systemd/aurora-firstboot.service').read_text()

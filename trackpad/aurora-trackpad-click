@@ -1,0 +1,164 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""Machine-wide host click settings. Keep Fedora's preset CLI and state format."""
+
+from contextlib import contextmanager
+import fcntl
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+
+DRIVERS = Path('/sys/bus/hid/drivers')
+PARAMS = Path('/sys/module/hid_magicmouse/parameters')
+STATE = Path('/var/lib/aurora-trackpad')
+OPTIONS = Path('/etc/modprobe.d/90-aurora-trackpad.conf')
+LEVELS = ('light', 'medium', 'firm')
+# Linux input-event-codes.h. Never accept arbitrary keys or module options.
+KEYS = {'none': '0', 'info': '358', 'f13': '183'}
+
+
+def has_bit(path, bit):
+    # Input bitmaps are printed most significant native word first on arm64.
+    words = path.read_text().split()
+    index, offset = divmod(bit, 64)
+    return len(words) > index and int(words[-1-index], 16) & (1 << offset)
+
+
+def current():
+    if (PARAMS / 'haptic_press').read_text().strip() != 'Y':
+        raise OSError('Firmware controls clicks')
+    level = (PARAMS / 'haptic_click_level').read_text().strip()
+    if level not in LEVELS:
+        raise OSError('Unknown click level')
+
+    # As in fedora-aurora #730, require a sibling actuator, pressure and
+    # FF_HAPTIC on the same pad. Mice also load hid_magicmouse.
+    parents = {link.resolve(strict=True).parent for link in
+               (DRIVERS / 'hid-apple-mtp-haptic').glob('*:*')}
+    for pad in (DRIVERS / 'magicmouse').glob('*:*'):
+        if pad.resolve(strict=True).parent not in parents:
+            continue
+        for caps in pad.glob('input/input*/capabilities'):
+            if has_bit(caps / 'abs', 0x3a) and has_bit(caps / 'ff', 0x4f):
+                return level
+    raise OSError('No host-controlled Force Touch trackpad')
+
+
+def option(action):
+    return ('# Managed by aurora-trackpad-click\n'
+            f'options hid_magicmouse haptic_deep_keycode={KEYS[action]}\n')
+
+
+def force():
+    current()
+    # Built-in drivers never consume modprobe.d options.
+    if (PARAMS.parent / "initstate").read_text().strip() != "live":
+        raise OSError("Trackpad driver is not a live module")
+    if not int((PARAMS / 'haptic_deep_threshold').read_text()):
+        raise OSError('Deep clicks disabled')
+    code = (PARAMS / 'haptic_deep_keycode').read_text().strip()
+    live = next((name for name, value in KEYS.items() if value == code), None)
+    if live is None:
+        raise OSError('Custom Force Click key')
+    try:
+        if not stat.S_ISREG(OPTIONS.lstat().st_mode):
+            raise OSError('Unexpected modprobe file type')
+        saved = OPTIONS.read_text()
+    except FileNotFoundError:
+        return live, live
+    for action in KEYS:
+        if saved == option(action):
+            return live, action
+    raise OSError('Unrecognized modprobe configuration')
+
+
+@contextmanager
+def staged(path, contents, mode):
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(contents)
+            tmp.flush()
+            os.fchmod(tmp.fileno(), mode)
+            os.fsync(tmp.fileno())
+            tmp.close()
+            yield Path(tmp.name)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def set_level(level, pending=None):
+    old = current()
+    path = PARAMS / 'haptic_click_level'
+    path.write_text(level + '\n')
+    try:
+        if current() != level:
+            raise OSError('Click level readback failed')
+        if pending is not None:
+            os.replace(pending, STATE / 'level')
+    except (OSError, ValueError):
+        path.write_text(old + '\n')
+        raise
+
+
+def restore():
+    try:
+        saved = (STATE / 'level').read_text()
+    except FileNotFoundError:
+        return
+    for level in LEVELS:
+        if saved == f'.AURORA_CLICK_LEVEL={level}\n':
+            return set_level(level)
+    raise ValueError('Invalid saved click level')
+
+
+def change(command):
+    if command not in LEVELS and command != '--restore' and command not in {
+            'force-' + name for name in KEYS}:
+        raise ValueError('Invalid trackpad setting')
+
+    # The package owns the state directory. Serialize user changes with
+    # boot and rebind so replay cannot overwrite a newer preference. The lock
+    # is a file only root can open: the directory itself is open to everyone.
+    fd = os.open(STATE, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        directory = os.fstat(fd)
+        if directory.st_uid != os.geteuid() or directory.st_mode & 0o022:
+            raise OSError('Unsafe trackpad state directory')
+        lock = os.open('lock', os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        os.close(fd)
+        fd = lock
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if command == '--restore':
+            restore()
+        elif command in LEVELS:
+            contents = f'.AURORA_CLICK_LEVEL={command}\n'
+            with staged(STATE / 'level', contents, 0o600) as pending:
+                set_level(command, pending)
+        else:
+            # The kernel registers the key at probe. Never unload an input
+            # driver or try to write its read-only parameter.
+            force()
+            with staged(OPTIONS, option(command[6:]), 0o644) as pending:
+                os.replace(pending, OPTIONS)
+    finally:
+        os.close(fd)
+
+
+def main(args):
+    if not args:
+        print(current())
+    elif args == ['--force']:
+        print(*force())
+    elif len(args) == 1:
+        change(args[0])
+    else:
+        raise ValueError('Expected one setting')
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError) as exc:
+        sys.exit(str(exc))

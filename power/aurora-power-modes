@@ -9,10 +9,20 @@ clocks:
 
   rt_floor  kernel.sched_util_clamp_min_rt_default.  The kernel default (1024)
             runs a CPU at its top clock whenever a realtime thread (threaded
-            IRQs, PipeWire's data loop) runs on it.  Power Saver sets 0.
-  aspm      the PCIe ASPM policy.  Power Saver uses powersupersave, so links
-            that support L1.1/L1.2 (Wi-Fi, Bluetooth, the SD reader) enter
-            them.
+            IRQs, PipeWire's data loop) runs on it.  Power Saver sets 0;
+            Balanced on battery lowers it to at most 256 (never raising a lower
+            boot baseline) so RT wakeups stop spiking clusters to max clock
+            while keeping audio headroom.
+  aspm      the PCIe ASPM policy.  Power Saver and Balanced on battery use
+            powersupersave, so links that support L1.1/L1.2 (Wi-Fi, Bluetooth,
+            the SD reader) enter them whenever unplugged.
+  eas       kernel.sched_energy_aware (skipped when the kernel reports EAS
+            unavailable — i.e. sched_is_eas_possible() is false so the sysctl
+            reads empty — or when the sysctl is absent; this does not check for
+            a registered CPU energy model).  Power Saver and Balanced on battery
+            enable it (1) so light work packs onto efficiency/medium cores when
+            an energy model is present; Balanced on AC and Performance keep the
+            boot baseline unless overridden in config.
   platform  every kernel platform-profile handler (/sys/class/platform-profile)
             follows the profile: low-power, balanced, performance.  Only
             while the profile daemon does not drive the class itself:
@@ -22,6 +32,22 @@ clocks:
             hands it the profile (on Macs with High Power mode its
             performance profile is what tells the SMC to give the fans their
             full range).
+  secondary_clusters
+            opt-in (off by default).  When the kernel enables dynamic
+            secondary CPU cluster power-down
+            (/sys/module/apple_sleep/parameters/cluster_power_down=Y) and
+            exposes eligible clusters via /sys/kernel/debug/apple-sleep/clusters,
+            offlines all CPUs in each ready secondary cluster (setting
+            online=0) for profiles configured as offline (e.g.
+            secondary_clusters = on for power-saver, or
+            secondary_clusters.power-saver.battery = offline).  Refuses to
+            offline when cluster_power_down is disabled or a cluster is not
+            ready/faulted (and re-onlines on the next event if disabled at
+            runtime), rolls back partial offlines, and holds a logind sleep
+            delay inhibitor while any cluster is offlined so PrepareForSleep(true)
+            brings clusters back online before suspend (covering dark-wake
+            re-entry, ANE wakes, and back-to-back suspends; suspends that bypass
+            logind directly via sysfs still see the kernel's -EBUSY caveat).
 
 Each leg records the value it found at start and puts that value back outside
 the profiles that change it, and when the daemon stops.  Nothing is written
@@ -36,6 +62,7 @@ profile in between.  The default is never, as on macOS.
 Configuration: /etc/aurora/power-modes.conf (see the README).
 """
 
+import errno
 import json
 import os
 import select
@@ -57,17 +84,32 @@ PPD = (
     ('net.hadess.PowerProfiles', '/net/hadess/PowerProfiles'),
 )
 PROFILES = ('power-saver', 'balanced', 'performance')
+SOURCES = ('battery', 'adapter')
 SOURCE_PERIOD = 5.0     # seconds between power source checks, only without uevents
 NETLINK_KOBJECT_UEVENT = 15
 UEVENT_KERNEL_GROUP = 1  # the kernel's own uevents, before udev
 LOW_POWER_MODES = ('never', 'always', 'battery', 'adapter')
 
-# Policy: the value of each leg per profile.  A profile without an entry gets
-# the value found at start.
+# Policy: the value of each leg per profile (or '<profile>.<source>' when
+# battery and AC differ).  A profile without a matching entry gets the value
+# found at start.
 LEGS = {
-    'rt_floor': ('/proc/sys/kernel/sched_util_clamp_min_rt_default', {'power-saver': '0'}),
-    'aspm': ('/sys/module/pcie_aspm/parameters/policy', {'power-saver': 'powersupersave'}),
+    'rt_floor': (
+        '/proc/sys/kernel/sched_util_clamp_min_rt_default',
+        {'power-saver': '0', 'balanced.battery': '256'},
+    ),
+    'aspm': (
+        '/sys/module/pcie_aspm/parameters/policy',
+        {'power-saver': 'powersupersave', 'balanced.battery': 'powersupersave'},
+    ),
+    'eas': (
+        '/proc/sys/kernel/sched_energy_aware',
+        {'power-saver': '1', 'balanced.battery': '1'},
+    ),
 }
+# Integer legs that only ever cap downward from the boot baseline (so e.g. an
+# admin who configured rt_floor=0 via sysctl.d is never raised to 256).
+CAP_AT_BASELINE_LEGS = {'rt_floor'}
 
 
 def log(msg):
@@ -98,15 +140,16 @@ def current_value(path):
 
 
 class Leg:
-    def __init__(self, name, path, values):
+    def __init__(self, name, path, values, capped_keys=()):
         self.name, self.path, self.values = name, path, dict(values)
+        self.capped_keys = frozenset(capped_keys)
         self.baseline = None
         self.applied = None
 
     def start(self, saved=None):
         """Take the baseline: the value saved earlier this boot if there is one, else the file's."""
         try:
-            found = current_value(self.path)
+            found = current_value(self.path) or None
         except OSError:
             found = None
         self.baseline = saved if saved is not None and found is not None else found
@@ -116,11 +159,31 @@ class Leg:
         self.applied = found
         return self.baseline is not None
 
-    def want(self, profile):
-        return self.values.get(profile, self.baseline)
+    @property
+    def uses_source(self):
+        return any('.' in k for k in self.values)
 
-    def apply(self, profile):
-        value = self.want(profile)
+    def want(self, profile, source=None):
+        key = None
+        if source in SOURCES:
+            scoped = '%s.%s' % (profile, source)
+            if scoped in self.values:
+                key = scoped
+        if key is None and profile in self.values:
+            key = profile
+        if key is None:
+            return self.baseline
+        value = self.values[key]
+        if key in self.capped_keys and self.baseline is not None:
+            try:
+                if int(value) > int(self.baseline):
+                    return self.baseline
+            except ValueError:
+                pass
+        return value
+
+    def apply(self, profile, source=None):
+        value = self.want(profile, source)
         if value is None or value == self.applied:
             return False
         try:
@@ -136,6 +199,9 @@ class Leg:
         """Another writer owns the file now: forget what was written here, so
         neither a later apply() of the same value nor end() writes it."""
         self.applied = None
+
+    def baselines(self):
+        return {self.path: self.baseline} if self.baseline is not None else {}
 
     def end(self):
         if self.baseline is not None and self.applied not in (None, self.baseline):
@@ -180,20 +246,456 @@ def platform_legs(root=PLATFORM_PROFILE):
     return out
 
 
+CLUSTER_POWER_DOWN_PARAM = '/sys/module/apple_sleep/parameters/cluster_power_down'
+CLUSTER_DEBUGFS = '/sys/kernel/debug/apple-sleep/clusters'
+CPU_SYSFS = '/sys/devices/system/cpu'
+CLUSTER_VALUES = ('online', 'offline')
+CLUSTER_DEFAULT_VALUES = {'power-saver': 'offline'}
+LOGIN1_IFACE = 'org.freedesktop.login1.Manager'
+LOGIN1_PATH = '/org/freedesktop/login1'
+
+
+def parse_cpulist(text):
+    """Parse a Linux cpulist ('6-11', '0,2-4') into sorted CPU indices."""
+    cpus = set()
+    text = text.strip()
+    if not text:
+        return []
+    for part in text.split(','):
+        part = part.strip()
+        if not part:
+            continue
+        if '-' in part:
+            lo_s, hi_s = part.split('-', 1)
+            lo, hi = int(lo_s), int(hi_s)
+            if lo < 0 or hi < lo:
+                raise ValueError('invalid cpulist range: %r' % part)
+            cpus.update(range(lo, hi + 1))
+        else:
+            cpu = int(part)
+            if cpu < 0:
+                raise ValueError('invalid cpu index: %r' % part)
+            cpus.add(cpu)
+    return sorted(cpus)
+
+
+def cluster_power_down_enabled(param_path=CLUSTER_POWER_DOWN_PARAM):
+    """Whether apple_sleep.cluster_power_down is currently enabled."""
+    try:
+        with open(param_path) as f:
+            return f.read().strip().lower() in ('y', '1', 'yes', 'true')
+    except OSError:
+        return False
+
+
+def parse_clusters_debugfs(path=CLUSTER_DEBUGFS):
+    """Parse /sys/kernel/debug/apple-sleep/clusters into {cluster_id: info}."""
+    out = {}
+    try:
+        with open(path) as f:
+            lines = f.readlines()
+    except OSError:
+        return out
+    for line in lines:
+        line = line.strip()
+        if not line.startswith('cluster ') or ':' not in line:
+            continue
+        head, rest = line.split(':', 1)
+        try:
+            cid = int(head.split()[1])
+        except (IndexError, ValueError):
+            continue
+        fields = {}
+        for tok in rest.split():
+            if '=' in tok:
+                k, v = tok.split('=', 1)
+                fields[k] = v
+        try:
+            cpus = parse_cpulist(fields.get('cpus', ''))
+        except ValueError:
+            continue
+        if not cpus:
+            continue
+        out[cid] = {
+            'state': fields.get('state', ''),
+            'ready': fields.get('ready') == '1',
+            'stopped': fields.get('stopped') == '1',
+            'cpus': cpus,
+        }
+    return out
+
+
+class ClusterLeg:
+    """Opt-in leg that offlines all CPUs of one kernel-managed secondary cluster.
+
+    Only offlines when apple_sleep.cluster_power_down is enabled and the cluster
+    reports ready=1 and state != faulted in debugfs, preventing the parked-WFE
+    power regression on unsupported kernels/SoCs.
+    """
+
+    def __init__(self, cid, cpus, values, cpu_root=CPU_SYSFS,
+                 param_path=CLUSTER_POWER_DOWN_PARAM, debugfs_path=CLUSTER_DEBUGFS):
+        self.cid = cid
+        self.name = 'cluster:%d' % cid
+        self.cpus = list(cpus)
+        self.values = dict(values)
+        self.cpu_root = cpu_root
+        self.param_path = param_path
+        self.debugfs_path = debugfs_path
+        self.path = None
+        self.baseline = None
+        self.applied = None
+        self._baselines = {}
+        self._started = False
+        self._faulted = False
+        self._fault_logged = False
+
+    def _online_path(self, cpu):
+        return os.path.join(self.cpu_root, 'cpu%d' % cpu, 'online')
+
+    def _read_online(self, cpu):
+        with open(self._online_path(cpu)) as f:
+            val = f.read().strip()
+        return val if val in ('0', '1') else None
+
+    def _write_online(self, cpu, val):
+        with open(self._online_path(cpu), 'w') as f:
+            f.write(val)
+
+    def _kernel_allows_off(self):
+        if not cluster_power_down_enabled(self.param_path):
+            return False
+        info = parse_clusters_debugfs(self.debugfs_path).get(self.cid)
+        return bool(info and info['ready'] and info['state'] != 'faulted')
+
+    def start(self, saved=None):
+        current = {}
+        for cpu in self.cpus:
+            try:
+                val = self._read_online(cpu)
+            except OSError:
+                return False
+            if val is None:
+                return False
+            current[cpu] = val
+        saved_map = saved if isinstance(saved, dict) else {}
+        self._baselines = {}
+        for cpu, val in current.items():
+            p = self._online_path(cpu)
+            prev = saved_map.get(p)
+            self._baselines[p] = prev if prev in ('0', '1') else val
+        if all(v == '0' for v in self._baselines.values()):
+            return False
+        self.baseline = 'online'
+        self._started = True
+        if all(current[c] == self._baselines[self._online_path(c)] for c in self.cpus):
+            self.applied = 'online'
+        elif all(v == '0' for v in current.values()):
+            self.applied = 'offline'
+        else:
+            # Partially offlined (e.g. crash mid-offline): force next apply() to repair.
+            self.applied = None
+        return True
+
+    def baselines(self):
+        return dict(self._baselines)
+
+    @property
+    def uses_source(self):
+        return any('.' in k for k in self.values)
+
+    def want(self, profile, source=None):
+        if self._faulted:
+            return None
+        value = None
+        if source in SOURCES:
+            value = self.values.get('%s.%s' % (profile, source))
+        if value is None:
+            value = self.values.get(profile, self.baseline)
+        if value == 'offline' and not self._kernel_allows_off():
+            info = parse_clusters_debugfs(self.debugfs_path).get(self.cid)
+            if info and info['state'] == 'faulted':
+                self._mark_faulted('kernel reported state=faulted')
+                return None
+            return self.baseline
+        return value
+
+    def _mark_faulted(self, reason):
+        self._faulted = True
+        if not self._fault_logged:
+            self._fault_logged = True
+            log('%s: %s; stopping hotplug retries for this cluster' % (self.name, reason))
+
+    def _restore_cpus(self):
+        changed = False
+        failed = {}
+        for cpu in self.cpus:
+            p = self._online_path(cpu)
+            want = self._baselines.get(p, '1')
+            try:
+                cur = self._read_online(cpu)
+            except OSError as e:
+                log('%s: cannot read cpu%d online: %s' % (self.name, cpu, e))
+                if want == '1':
+                    failed[p] = want
+                continue
+            if cur == want:
+                continue
+            try:
+                self._write_online(cpu, want)
+                changed = True
+            except OSError as e:
+                if e.errno == errno.EIO:
+                    self._mark_faulted('cpu%d online returned EIO' % cpu)
+                else:
+                    log('%s: cannot write %s to cpu%d online: %s' % (self.name, want, cpu, e))
+                if want == '1':
+                    failed[p] = want
+        return changed, failed
+
+    def apply(self, profile, source=None):
+        value = self.want(profile, source)
+        if value is None or (self.applied is not None and value == self.applied):
+            return False
+        if value == 'offline':
+            offlined = []
+            for cpu in self.cpus:
+                try:
+                    cur = self._read_online(cpu)
+                except OSError as e:
+                    log('%s: cannot read cpu%d online: %s' % (self.name, cpu, e))
+                    cur = None
+                if cur == '0':
+                    continue
+                if cur is None:
+                    if not self._rollback_offline(offlined):
+                        self.applied = None
+                    return False
+                try:
+                    self._write_online(cpu, '0')
+                    offlined.append(cpu)
+                except OSError as e:
+                    log('%s: cannot offline cpu%d: %s; rolling back cluster' % (self.name, cpu, e))
+                    if not self._rollback_offline(offlined):
+                        self.applied = None
+                    return False
+            self.applied = 'offline'
+            return True
+        changed, failed = self._restore_cpus()
+        if not failed:
+            self.applied = 'online'
+        else:
+            self.applied = None
+        return changed
+
+    def _rollback_offline(self, cpus):
+        ok = True
+        for cpu in reversed(cpus):
+            try:
+                self._write_online(cpu, '1')
+            except OSError as e:
+                ok = False
+                if e.errno == errno.EIO:
+                    self._mark_faulted('rollback cpu%d online returned EIO' % cpu)
+                else:
+                    log('%s: rollback failed for cpu%d: %s' % (self.name, cpu, e))
+        return ok
+
+    def prepare_for_sleep(self):
+        """Bring CPUs back to baseline before suspend so deep S2R does not wake
+        an offlined cluster with stopped=0 (preventing -EBUSY on dark-wake or
+        back-to-back suspend)."""
+        if not self._started or self._faulted or self.applied == 'online':
+            return False
+        changed, failed = self._restore_cpus()
+        self.applied = 'online' if not failed else None
+        return changed
+
+    def reconcile_after_resume(self):
+        """Backstop for suspends that bypassed PrepareForSleep(true): if deep
+        S2R raised an offlined cluster back to state=on with stopped=0, bounce
+        one CPU (1 -> 0) so the cluster powers down again."""
+        if self._faulted or self.applied != 'offline' or not self._kernel_allows_off():
+            return False
+        info = parse_clusters_debugfs(self.debugfs_path).get(self.cid)
+        if not info or info['state'] != 'on' or info['stopped']:
+            return False
+        bounce = next((c for c in self.cpus if self._baselines.get(self._online_path(c)) == '1'), None)
+        if bounce is None:
+            return False
+        try:
+            self._write_online(bounce, '1')
+        except OSError as e:
+            if e.errno == errno.EIO:
+                self._mark_faulted('post-resume bounce cpu%d online returned EIO' % bounce)
+            else:
+                log('%s: post-resume bounce cpu%d online failed: %s' % (self.name, bounce, e))
+            return False
+        try:
+            self._write_online(bounce, '0')
+        except OSError as e:
+            log('%s: post-resume bounce cpu%d offline failed: %s; restoring cluster' % (self.name, bounce, e))
+            _, failed = self._restore_cpus()
+            self.applied = 'online' if not failed else None
+            return True
+        log('%s: bounced cpu%d after resume to re-power-down cluster' % (self.name, bounce))
+        return True
+
+    def end(self):
+        failed = {}
+        if self._started and not self._faulted:
+            _, failed = self._restore_cpus()
+        elif self._started and self._faulted:
+            failed = {p: v for p, v in self._baselines.items() if v == '1'}
+        self.applied = None
+        self._started = False
+        return failed
+
+
+def cluster_legs(conf):
+    raw = conf.get('secondary_clusters', '').lower()
+    if raw in ('off', 'no', '0', 'false'):
+        return []
+    values = dict(CLUSTER_DEFAULT_VALUES) if raw in ('on', 'yes', '1', 'true') else {}
+    for profile in PROFILES:
+        key = 'secondary_clusters.%s' % profile
+        if key in conf:
+            v = conf[key].lower()
+            if v in CLUSTER_VALUES:
+                values[profile] = v
+                for src in SOURCES:
+                    values.pop('%s.%s' % (profile, src), None)
+            else:
+                log('%s=%r invalid (expected online or offline); ignoring' % (key, conf[key]))
+        for src in SOURCES:
+            skey = 'secondary_clusters.%s.%s' % (profile, src)
+            if skey in conf:
+                v = conf[skey].lower()
+                if v in CLUSTER_VALUES:
+                    values['%s.%s' % (profile, src)] = v
+                else:
+                    log('%s=%r invalid (expected online or offline); ignoring' % (skey, conf[skey]))
+    if not values:
+        return []
+    debugfs_path = conf.get('_clusters_debugfs', CLUSTER_DEBUGFS)
+    param_path = conf.get('_cluster_param', CLUSTER_POWER_DOWN_PARAM)
+    cpu_root = conf.get('_cpu_root', CPU_SYSFS)
+    clusters = parse_clusters_debugfs(debugfs_path)
+    out = []
+    for cid in sorted(clusters):
+        info = clusters[cid]
+        if not info['ready'] or info['state'] == 'faulted':
+            continue
+        out.append(ClusterLeg(cid, info['cpus'], values,
+                              cpu_root=cpu_root, param_path=param_path, debugfs_path=debugfs_path))
+    if not out:
+        log('secondary_clusters: configured, but no ready clusters in %s' % debugfs_path)
+    return out
+
+
+def restore_orphaned_cpus(unrestored, cpu_root=CPU_SYSFS):
+    """Bring back online any saved cpuN/online=1 entries left behind by a
+    previous run when no active ClusterLeg claimed them (e.g. debugfs missing
+    or config changed after a crash).  Returns entries still unrestored."""
+    prefix = cpu_root.rstrip('/') + '/cpu'
+    remaining = {}
+    for path, val in unrestored.items():
+        if val == '1' and path.startswith(prefix) and path.endswith('/online'):
+            try:
+                with open(path) as f:
+                    cur = f.read().strip()
+                if cur != '1':
+                    with open(path, 'w') as f:
+                        f.write('1')
+                    log('secondary_clusters: restored orphaned %s to 1' % path)
+            except OSError as e:
+                log('secondary_clusters: cannot restore orphaned %s: %s' % (path, e))
+                remaining[path] = val
+        else:
+            remaining[path] = val
+    return remaining
+
+
+class SleepInhibitor:
+    """Holds a logind sleep delay inhibitor via systemd-inhibit so the daemon
+    can restore offlined secondary clusters on PrepareForSleep(true)."""
+
+    def __init__(self):
+        self._proc = None
+        self._warned = False
+
+    @property
+    def active(self):
+        return self._proc is not None and self._proc.poll() is None
+
+    def acquire(self):
+        if self.active:
+            return True
+        self.release()
+        try:
+            proc = subprocess.Popen(
+                ['systemd-inhibit', '--what=sleep', '--who=aurora-power-modes',
+                 '--why=Online secondary CPU clusters before suspend',
+                 '--mode=delay', '/bin/sh', '-c', 'echo ready; exec cat'],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            ready, _, _ = select.select([proc.stdout], [], [], 2.0)
+            line = proc.stdout.readline() if ready else b''
+            if line.strip() != b'ready' or proc.poll() is not None:
+                proc.kill()
+                proc.wait()
+                raise OSError('systemd-inhibit exited before readiness')
+            self._proc = proc
+            return True
+        except OSError as e:
+            if not self._warned:
+                self._warned = True
+                log('secondary_clusters: cannot acquire sleep delay inhibitor (%s)' % e)
+            return False
+
+    def release(self):
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
 def legs_from_config(conf, legs=LEGS):
-    """The legs, with config overrides: <leg>.<profile> = value, <leg> = off."""
+    """The legs, with config overrides: <leg>.<profile>[.<source>] = value, <leg> = off."""
     out = []
     for name, (path, values) in legs.items():
         if conf.get(name, '').lower() in ('off', 'no', '0', 'false'):
             continue
         values = dict(values)
+        capped = set(values) if name in CAP_AT_BASELINE_LEGS else set()
         for profile in PROFILES:
             key = '%s.%s' % (name, profile)
             if key in conf:
                 values[profile] = conf[key]
-        out.append(Leg(name, path, values))
+                capped.discard(profile)
+                for src in SOURCES:
+                    values.pop('%s.%s' % (profile, src), None)
+                    capped.discard('%s.%s' % (profile, src))
+            for src in SOURCES:
+                skey = '%s.%s.%s' % (name, profile, src)
+                if skey in conf:
+                    scoped = '%s.%s' % (profile, src)
+                    values[scoped] = conf[skey]
+                    capped.discard(scoped)
+        out.append(Leg(name, path, values, capped_keys=capped))
     if conf.get('platform', '').lower() not in ('off', 'no', '0', 'false'):
         out.extend(platform_legs(conf.get('_platform_root', PLATFORM_PROFILE)))
+    out.extend(cluster_legs(conf))
     return out
 
 
@@ -321,14 +823,15 @@ def daemon_drives_class():
     return False
 
 
-def apply_legs(legs, profile, class_driven):
-    """Apply the profile to each leg; the platform legs let go while the
-    profile daemon drives the class.  Returns the names of the legs written."""
+def apply_legs(legs, profile, class_driven, source=None):
+    """Apply the profile (and power source, when relevant) to each leg; the
+    platform legs let go while the profile daemon drives the class.  Returns
+    the names of the legs written."""
     changed = []
     for leg in legs:
         if class_driven and leg.name.startswith('platform:'):
             leg.let_go()
-        elif profile in PROFILES and leg.apply(profile):
+        elif profile in PROFILES and leg.apply(profile, source):
             changed.append(leg.name)
     return changed
 
@@ -346,7 +849,7 @@ def set_profile(profile):
     return False
 
 
-def monitor():
+def monitor(watch_sleep=False):
     """busctl printing a line for each profile change and each time a profile
     daemon starts or stops, so a daemon that starts after us is noticed."""
     args = ['busctl', '--system', 'monitor', '--json=short']
@@ -355,10 +858,30 @@ def monitor():
                     "member='PropertiesChanged',path='%s'" % path)
         args.append("--match=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
                     "member='NameOwnerChanged',arg0='%s'" % name)
+    if watch_sleep:
+        args.append("--match=type='signal',sender='org.freedesktop.login1',interface='%s',member='PrepareForSleep',path='%s'"
+                    % (LOGIN1_IFACE, LOGIN1_PATH))
     try:
-        return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
     except OSError:
         return None
+
+
+def sleep_event_state(line):
+    """For a busctl --json=short PrepareForSleep signal, return True (suspending),
+    False (resumed), or None (not a PrepareForSleep signal)."""
+    try:
+        msg = json.loads(line)
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return None
+    if not isinstance(msg, dict):
+        return None
+    if msg.get('type') != 'signal' or msg.get('interface') != LOGIN1_IFACE or msg.get('member') != 'PrepareForSleep':
+        return None
+    payload = msg.get('payload')
+    if isinstance(payload, dict) and payload.get('data') in ([True], [False]):
+        return payload['data'][0]
+    return None
 
 
 def uevents():
@@ -409,18 +932,25 @@ def load_baselines(path=BASELINES):
     return {k: v for k, v in saved.items() if isinstance(k, str) and isinstance(v, str)}
 
 
-def save_baselines(legs, path=BASELINES):
+def save_baselines(legs, path=BASELINES, saved=None):
+    merged = dict(saved) if saved else {}
+    for leg in legs:
+        merged.update(leg.baselines())
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + '.tmp'
         with open(tmp, 'w') as f:
-            json.dump({leg.path: leg.baseline for leg in legs if leg.baseline is not None}, f)
+            json.dump(merged, f)
         os.replace(tmp, path)
     except OSError as e:
         log('cannot save the baselines to %s: %s' % (path, e))
 
 
-def drop_baselines(path=BASELINES):
+def drop_baselines(path=BASELINES, keep=None):
+    """Remove saved baselines, or rewrite the file with only unrestored entries."""
+    if keep:
+        save_baselines((), path=path, saved=keep)
+        return
     try:
         os.unlink(path)
     except OSError:
@@ -434,15 +964,22 @@ def write_status(state):
         with open(tmp, 'w') as f:
             json.dump(state, f)
         os.replace(tmp, STATUS)
+        return True
     except OSError:
-        pass
+        return False
 
 
 def main():
     conf = load_config()
     saved = load_baselines()
-    legs = [leg for leg in legs_from_config(conf) if leg.start(saved.get(leg.path))]
-    save_baselines(legs)
+    legs = [leg for leg in legs_from_config(conf)
+            if leg.start(saved if isinstance(leg, ClusterLeg) else saved.get(leg.path))]
+    active = set()
+    for leg in legs:
+        active.update(leg.baselines())
+    unrestored = {k: v for k, v in saved.items() if k not in active}
+    unrestored = restore_orphaned_cpus(unrestored)
+    save_baselines(legs, saved=unrestored)
     mode = conf.get('low_power_mode', 'never').lower()
     if mode not in LOW_POWER_MODES:
         log('low_power_mode %r unknown; using never' % mode)
@@ -451,24 +988,40 @@ def main():
     log('legs: %s; low_power_mode=%s' % (
         ', '.join('%s (found %s)' % (leg.name, leg.baseline) for leg in legs) or 'none', mode))
 
+    inhibitor = SleepInhibitor()
+
     def stop(*_):
+        keep = dict(unrestored)
         for leg in legs:
-            leg.end()
-        # Clean stop: every leg is back at its baseline, so the next start reads the files again.
-        drop_baselines()
+            failed = leg.end()
+            if isinstance(failed, dict):
+                keep.update(failed)
+        inhibitor.release()
+        # Clean stop: drop baselines for the active legs we just restored,
+        # keeping any unrestored entries saved from an earlier crashed run
+        # or CPUs that failed to come back online.
+        drop_baselines(keep=keep)
         write_status({'profile': None, 'legs': {}})
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    mon = monitor()
-    # Only these modes follow the power source.
-    follow_source = mode in ('battery', 'adapter')
+    c_legs = [leg for leg in legs if isinstance(leg, ClusterLeg)]
+    has_clusters = bool(c_legs)
+    mon = monitor(watch_sleep=has_clusters)
+    source = power_source()
+    # Follow power-supply uevents on battery-equipped machines whenever Low Power
+    # Mode scheduling or any leg distinguishes battery from adapter power.
+    follow_source = mode in ('battery', 'adapter') or (
+        source is not None and any(leg.uses_source for leg in legs)
+    )
     events = uevents() if follow_source else None
     profile = active_profile()
     driven = daemon_drives_class()
     said_driven = False
-    source = power_source()
+    last_state = None
+    sleeping = False
+    resumed = has_clusters  # reconcile any already-offlined cluster on startup
     while True:
         target = sched.update(source, profile)
         if target and set_profile(target):
@@ -478,12 +1031,35 @@ def main():
             log('the profile daemon %s the platform profile: platform legs %s' % (
                 ('drives', 'left to it') if driven else ('does not drive', 'follow the profile')))
         said_driven = driven
-        changed = apply_legs(legs, profile, driven)
+        if sleeping:
+            non_cluster = [leg for leg in legs if not isinstance(leg, ClusterLeg)]
+            changed = apply_legs(non_cluster, profile, driven, source)
+            for leg in c_legs:
+                if leg.prepare_for_sleep() and leg.name not in changed:
+                    changed.append(leg.name)
+            inhibitor.release()
+        else:
+            if has_clusters and mon is not None and any(
+                not leg._faulted and (leg.want(profile, source) == 'offline' or leg.applied != 'online')
+                for leg in c_legs
+            ):
+                inhibitor.acquire()
+            changed = apply_legs(legs, profile, driven, source)
+            if resumed:
+                for leg in c_legs:
+                    if leg.reconcile_after_resume() and leg.name not in changed:
+                        changed.append(leg.name)
+                resumed = False
+            if has_clusters and all(leg._faulted or leg.applied == 'online' for leg in c_legs):
+                inhibitor.release()
         if changed:
-            log('profile %s: %s' % (profile, ', '.join('%s=%s' % (leg.name, leg.applied) for leg in legs)))
-        write_status({'profile': profile, 'source': source, 'low_power_mode': mode,
-                      'legs': {leg.name: leg.applied for leg in legs},
-                      'restore': sched.previous})
+            where = '%s (%s)' % (profile, source) if source else str(profile)
+            log('profile %s: %s' % (where, ', '.join('%s=%s' % (leg.name, leg.applied) for leg in legs)))
+        state = {'profile': profile, 'source': source, 'low_power_mode': mode,
+                 'legs': {leg.name: leg.applied for leg in legs},
+                 'restore': sched.previous}
+        if state != last_state and write_status(state):
+            last_state = state
         # Wait for a profile change on D-Bus or a power supply uevent. Only
         # when busctl, or the uevent socket a mode needs, is missing are the
         # two read on a timer.
@@ -502,7 +1078,17 @@ def main():
                 mon.wait()
                 # Rate limit: while the bus is down a new busctl exits at once.
                 time.sleep(1)
-                mon = monitor()
+                mon = monitor(watch_sleep=has_clusters)
+                sleeping = False
+                resumed = has_clusters
+            else:
+                sleep_state = sleep_event_state(line)
+                if sleep_state is True:
+                    sleeping = True
+                elif sleep_state is False:
+                    sleeping = False
+                    resumed = True
+                    source = power_source()
             profile = active_profile()
             driven = daemon_drives_class()
         if events in ready and drain_power_supply_events(events):

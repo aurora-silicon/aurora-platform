@@ -397,6 +397,61 @@ def _build_attest_v3(*, aa_blob: bytes, nonce: bytes) -> bytes:
 # ---------------------------------------------------------------------------
 
 
+class TestIM4PFraming(unittest.TestCase):
+    # LZFSE stored block containing four synthetic bytes and the end marker.
+    stream = b"bvx-" + (4).to_bytes(4, "little") + b"test" + b"bvx$"
+    pair = _der_seq(va.encode_der_int(1), va.encode_der_int(4))
+    prop = _der_4cc_prop(b"kcbf", va.encode_der_int(0))
+    payp = _der_seq(_der_ia5("PAYP"), _der_set(prop))
+
+    @staticmethod
+    def frame(payload, tail):
+        whole = _der_seq(_der_ia5("IM4P"), _der_ia5("fuos"), _der_ia5("test"),
+                         _der_oct(payload), tail)
+        return whole[:len(whole) - len(payload) - len(tail)], hashlib.sha384(whole).hexdigest()
+
+    def test_approved_payloads(self):
+        for payload, tail in ((b"macho", b""), (b"macho", self.payp),
+                              (self.stream, self.pair), (self.stream, self.pair + _der_ctx(0, self.payp))):
+            with self.subTest(tail=tail):
+                prefix, digest = self.frame(payload, tail)
+                ok, info, errors = va.verify_im4p_stage1_digest(prefix, payload, tail, digest)
+                self.assertTrue(ok, errors)
+                self.assertEqual(info.get("has_payp", False), bool(tail and tail != self.pair))
+                if payload == self.stream:
+                    self.assertEqual(info["im4p_uncompressed_size"], 4)
+
+    def test_invalid_metadata_even_with_matching_digest(self):
+        integer = va.encode_der_int
+        wrapped = _der_ctx(0, self.payp)
+        for tail in (
+            _der_seq(integer(1)), _der_seq(integer(1), integer(4), integer(0)),
+            _der_seq(integer(1), integer(1 << 32)),
+            _der_seq(integer(2), integer(4)), _der_seq(integer(1), _der_oct(b"1")),
+            _der_seq(integer(1), b"\x02\x01\xff"), _der_seq(integer(1), b"\x02\x02\x00\x04"),
+            _der_seq(integer(1), integer(0)), _der_seq(integer(1), integer(va._MAX_STAGE1_UNCOMPRESSED_SIZE + 1)),
+            self.pair + self.pair, self.pair + self.payp, wrapped + self.pair,
+            self.pair + _der_ctx(1, self.payp), self.pair + _der_ctx(0, self.payp * 2),
+            self.pair + _der_ctx(0, _der_seq(_der_ia5("KBAG"), _der_set())),
+            self.pair + _der_ctx(0, _der_seq(_der_ia5("PAYP"), _der_set(self.prop, self.prop))),
+            self.pair + _der_ctx(0, _der_seq(_der_ia5("PAYP"), _der_set(_der_4cc_prop(b"kcbf", _der_bool(True))))),
+            self.pair + wrapped * 2,
+        ):
+            with self.subTest(tail=tail):
+                prefix, digest = self.frame(self.stream, tail)
+                ok, _, errors = va.verify_im4p_stage1_digest(prefix, self.stream, tail, digest)
+                self.assertFalse(ok, errors)
+
+    def test_tampered_stream_or_suffix(self):
+        tail = self.pair + _der_ctx(0, self.payp)
+        prefix, digest = self.frame(self.stream, tail)
+        for payload, suffix in ((self.stream.replace(b"test", b"evil"), tail),
+                                (self.stream, tail[:-1] + b"\x01")):
+            ok, _, errors = va.verify_im4p_stage1_digest(prefix, payload, suffix, digest)
+            self.assertFalse(ok)
+            self.assertTrue(any("SHA-384" in e for e in errors), errors)
+
+
 class TestTrustAnchorsAndTBPM(unittest.TestCase):
     def test_load_trust_anchors_from_json_and_directory(self) -> None:
         root_priv, root_spki = _gen_ec_key("secp384r1")
@@ -3063,7 +3118,7 @@ class TestSecurityReviewHardeningRegressions(_OskaDakFixtureMixin, unittest.Test
         self.assertEqual(res_aon.verdict, va.Verdict.REJECT_LOCAL_POLICY_INVALID)
         self.assertTrue(any("aonsecurity" in e.lower() for e in res_aon.errors), res_aon.errors)
 
-        # 3c. IM4P with KBAG 5th element or 6 elements MUST be rejected
+        # 3c. Reject KBAG and extra data after a bare PAYP
         macho = self.official_stage1
         kbag_5th = _der_oct(b"\xde\xad\xbe\xef")
         im4p_kbag = _der_seq(_der_ia5("IM4P"), _der_ia5("fuos"), _der_ia5("desc"), _der_oct(macho), kbag_5th)
@@ -3080,7 +3135,7 @@ class TestSecurityReviewHardeningRegressions(_OskaDakFixtureMixin, unittest.Test
         idx_m6 = im4p_6.index(macho)
         ok_6, _, errs_6 = va.verify_im4p_stage1_digest(im4p_6[:idx_m6], macho, im4p_6[idx_m6 + len(macho) :], dgst_6)
         self.assertFalse(ok_6)
-        self.assertTrue(any("4 or 5 elements" in e.lower() for e in errs_6), errs_6)
+        self.assertTrue(any("after bare PAYP" in e for e in errs_6), errs_6)
 
     def test_review10_finding_4_unfixed_pka_slot_rejected_and_slot12_boardid_checked(self) -> None:
         tbpm = self.official_bundle["tbpm"]

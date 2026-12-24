@@ -42,10 +42,10 @@ def marker_name(boot_uuid):
     return f"aurora-boot-{boot_uuid.lower()}"
 
 
-def stub(boot_uuid, grub_dir, locate):
+def stub(boot_uuid, grub_dir, locate, prepare=""):
     """EFI/<vendor>/grub.cfg: find /boot on the startup disk, then hand off."""
     return f"""{PREAMBLE}set aurora_boot=
-if [ -n "$aurora_disk" ]; then
+{prepare}if [ -n "$aurora_disk" ]; then
   for aurora_number in {PARTITIONS}; do
 {locate}
   done
@@ -64,8 +64,25 @@ fi
 
 
 def fedora_stub(boot_uuid, grub_dir):
+    # During conversion the old stub must distinguish two copies of the
+    # image. Read only the staged marker ID from this ESP, never install-ids
+    # as GRUB commands. A broken handoff must not select the other copy.
+    prepare = f"""set aurora_marker={grub_dir}/{marker_name(boot_uuid)}
+set aurora_env="($aurora_esp)/aurora/grub-{boot_uuid.lower()}.env"
+if [ -n "$aurora_esp" ]; then
+  if test -f "$aurora_env"; then
+    set aurora_install_boot=
+    load_env --file="$aurora_env" aurora_install_boot
+    if regexp '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$' "$aurora_install_boot"; then
+      set aurora_marker={grub_dir}/aurora-boot-$aurora_install_boot
+    else
+      set aurora_disk=
+    fi
+  fi
+fi
+"""
     # test -f is silent on empty slots and foreign filesystems.
-    locate = f"""    if test -f "($aurora_disk,gpt$aurora_number){grub_dir}/{marker_name(boot_uuid)}"; then
+    locate = """    if test -f "($aurora_disk,gpt$aurora_number)$aurora_marker"; then
       if [ -n "$aurora_boot" ]; then
         echo "Multiple Boot partitions have the same Aurora marker."
         set aurora_boot=
@@ -73,7 +90,7 @@ def fedora_stub(boot_uuid, grub_dir):
       fi
       set aurora_boot="$aurora_disk,gpt$aurora_number"
     fi"""
-    return stub(boot_uuid, grub_dir, locate)
+    return stub(boot_uuid, grub_dir, locate, prepare)
 
 
 def arch_stub(boot_uuid, grub_dir):
@@ -153,7 +170,7 @@ def harden(root, flavor, boot_uuid, efi_uuid, boot_is_root=False, mkimage=None, 
         # runs the stub next to it instead; the main configuration's modules
         # still load from the boot filesystem once the stub hands off.
         modules = ["normal", "configfile", "part_gpt", "part_msdos", "fat", "ext2", "probe",
-                   "regexp", "search", "search_fs_uuid", "test", "echo", "linux"]
+                   "regexp", "loadenv", "search", "search_fs_uuid", "test", "echo", "linux"]
         # The core is built next to the live one and replaces it only when its
         # bytes differ (grub-mkimage is reproducible): Debian reapplies this
         # after every update-grub, and an interrupted write would leave the

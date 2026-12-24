@@ -21,7 +21,13 @@ cp "$source_root/secboot/secboot.conf" "$root/etc/aurora/secboot.conf"
 sed -i 's/^KEY_OWNER=aurora/KEY_OWNER=owner/' "$root/etc/aurora/secboot.conf"
 echo 0123456789abcdef0123456789abcdef > "$root/etc/machine-id"
 cp /etc/os-release "$root/etc/os-release"
-echo 'root=UUID=x ro rhgb quiet systemd.debug_shell=1 panic=10' > "$root/etc/kernel/cmdline"
+base_cmdline='root=UUID=x ro rhgb quiet'
+if [[ ${5:-} == --efi-guest ]]; then
+  base_cmdline='console=ttyAMA0 earlycon=pl011,0x9000000 aurora_efi_guest=1'
+  [[ ${6:-} =~ ^[a-f0-9]{64}$ ]] || fail 'invalid guest root digest'
+  base_cmdline+=" ro roothash=$6 aurora_verity_guest=1"
+fi
+echo "$base_cmdline systemd.debug_shell=1 panic=10" > "$root/etc/kernel/cmdline"
 cp "$stub" "$root$stub"
 cp "$image" "$root/usr/lib/modules/$kver/vmlinuz"
 cp "$initrd" "$root/boot/initramfs-$kver.img"
@@ -45,12 +51,13 @@ uki=$root/boot/efi/EFI/Linux/aurora-0123456789abcdef0123456789abcdef-$kver.efi
 [[ -f $uki ]] || fail 'no UKI'
 grep -q "removed 'systemd.debug_shell=1'" "$work/build.err" || fail 'debug_shell not reported'
 ukify inspect "$uki" --json=short > "$work/inspect.json"
-python3 - "$work/inspect.json" "$kver" "$vendorfw" <<'EOF'
+python3 - "$work/inspect.json" "$kver" "$vendorfw" "$base_cmdline" <<'EOF'
 import json, sys
 info = json.load(open(sys.argv[1]))
 sections = {k.lstrip('.'): v for k, v in info.items()}
 cmdline = sections['cmdline']['text'].strip()
-assert cmdline == f'root=UUID=x ro rhgb quiet aurora.vendorfw={sys.argv[3]} lockdown=integrity module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0', cmdline
+# The test root has no /etc/selinux/config, so the image selects AppArmor.
+assert cmdline == f'{sys.argv[4]} security=apparmor aurora.vendorfw={sys.argv[3]} lockdown=integrity module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0', cmdline
 assert sections['uname']['text'].strip() == sys.argv[2]
 assert 'dtb' not in sections, 'a devicetree was embedded'
 assert {'linux', 'initrd', 'osrel'} <= set(sections), sorted(sections)

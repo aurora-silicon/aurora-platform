@@ -1,0 +1,1167 @@
+# SPDX-License-Identifier: MIT
+"""Unit tests for the Aurora First-Boot QA harness."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+
+from qa.firstboot.assertions import evaluate_boot_report, is_ppm_nonblank
+from qa.firstboot.cli import format_matrix_markdown
+from qa.firstboot.overlay import COLLECTOR_SH, STAGE_UNIT, build_newc_cpio, build_qa_overlay_cpio
+from qa.firstboot.payload import (
+    catalog_path,
+    extract_uki,
+    new_fat_serial,
+    parse_bls_entry,
+    parse_grub_cfg,
+    parse_limine_conf,
+    render_install_ids,
+    tag_from_catalog,
+)
+
+
+class BootSafetyTests(unittest.TestCase):
+    """BOOT-SAFETY safe one-shot (traces/boot/20261220-boot-safety): steps 3-5."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        from unittest import mock
+
+        patcher = mock.patch.dict(os.environ, {"AURORA_QA_STATE_DIR": self._tmp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_cmdline_hands_the_watchdog_to_the_kernel_only(self) -> None:
+        from types import SimpleNamespace
+
+        from qa.firstboot.hw_runner import _build_hw_cmdline
+
+        disk = SimpleNamespace(image_root_uuid="r0", root_uuid="r1", boot_uuid="b1", esp_serial="E1",
+                               orig_root_bytes=1)
+        backing = {"uuid": "u", "relpath": "var/lib/aurora-qa/x/disk.img", "opts": ""}
+        line = _build_hw_cmdline("quiet systemd.watchdog_sec=60 panic=30 watchdog.open_timeout=5",
+                                 disk, backing, boot_num=1, budget=240)
+        tokens = line.split()
+        self.assertIn("systemd.watchdog_sec=off", tokens)
+        self.assertIn("watchdog.open_timeout=300", tokens)
+        self.assertIn("panic=10", tokens)
+        for bad in ("systemd.watchdog_sec=60", "panic=30", "watchdog.open_timeout=5"):
+            self.assertNotIn(bad, tokens)
+        self.assertEqual(sum(t.startswith("panic=") for t in tokens), 1)
+        self.assertIn("systemd.mask=aurora-wifi-firmware.service", tokens)
+        opted = _build_hw_cmdline("quiet", disk, backing, boot_num=2, budget=240, allow_host_esp_writers=True)
+        self.assertNotIn("systemd.mask=aurora-wifi-firmware.service", opted.split())
+
+    def test_cmdline_initrd_failure_reboots_never_powers_off(self) -> None:
+        from types import SimpleNamespace
+
+        from qa.firstboot.hw_runner import _build_hw_cmdline
+
+        disk = SimpleNamespace(image_root_uuid="r0", root_uuid="r1", boot_uuid="b1", esp_serial="E1",
+                               orig_root_bytes=1)
+        backing = {"uuid": "u", "relpath": "var/lib/aurora-qa/x/disk.img", "opts": ""}
+        # A base line that would power the Mac off (rd.shell=0, no action) or park it in a shell.
+        for base in ("quiet rd.shell=0", "quiet rd.shell=0 rd.emergency=poweroff",
+                     "quiet rd.emergency=halt rd.shell", "quiet rdshell rd.break=pre-mount", "quiet"):
+            tokens = _build_hw_cmdline(base, disk, backing, boot_num=1, budget=240).split()
+            self.assertIn("rd.emergency=reboot", tokens, base)
+            self.assertIn("rd.shell=0", tokens, base)
+            self.assertEqual([t for t in tokens if t.startswith("rd.emergency=")], ["rd.emergency=reboot"], base)
+            self.assertEqual([t for t in tokens if t.startswith(("rd.shell", "rdshell"))], ["rd.shell=0"], base)
+            self.assertFalse([t for t in tokens if t.startswith(("rd.break", "rdbreak"))], base)
+
+    def test_soc_eligibility(self) -> None:
+        from qa.firstboot.hw_runner import BootSafetyRefusal, check_soc_eligible
+
+        self.assertEqual(check_soc_eligible("apple,j473 apple,t8112 apple,arm-platform"), "t8112")
+        self.assertEqual(check_soc_eligible("apple,j713 apple,t8132"), "t8132")
+        for compat in ("apple,k114s apple,t6050", "apple,j700 apple,t8140"):
+            with self.assertRaises(BootSafetyRefusal):
+                check_soc_eligible(compat)
+            check_soc_eligible(compat, allow_v2_watchdog=True)
+        with self.assertRaisesRegex(BootSafetyRefusal, "cable"):
+            check_soc_eligible("apple,j616s apple,t6040", allow_v2_watchdog=True)
+        check_soc_eligible("apple,j616s apple,t6040", allow_v2_watchdog=True, cable_reboot_ready=True)
+        with self.assertRaises(BootSafetyRefusal):
+            check_soc_eligible("apple,j815 apple,t8142", allow_v2_watchdog=True)
+        with self.assertRaises(BootSafetyRefusal):
+            check_soc_eligible("")
+
+    def test_pacing_cooldown_and_hourly_cap(self) -> None:
+        from qa.firstboot.hw_runner import BootSafetyRefusal, check_pacing, record_abnormal_return
+
+        check_pacing("j473", now=1000.0)
+        record_abnormal_return("j473", now=1000.0)
+        with self.assertRaisesRegex(BootSafetyRefusal, "cooling down"):
+            check_pacing("j473", now=1000.0 + 600)
+        check_pacing("j473", now=1000.0 + 901)
+        record_abnormal_return("j473", now=2000.0)
+        with self.assertRaisesRegex(BootSafetyRefusal, "abnormal returns in the last hour"):
+            check_pacing("j473", now=2000.0 + 901)
+        check_pacing("j473", now=1000.0 + 3601 + 1000)
+        check_pacing("j413", now=2000.0)
+
+    def test_abnormal_return_detection(self) -> None:
+        from qa.firstboot.hw_runner import _abnormal
+
+        clean = {"trial": {"marker": "spent"}}
+        self.assertIsNone(_abnormal(clean, {"ok": 1}, 90.0, 240))
+        self.assertIn("no qa-report", _abnormal(clean, None, 90.0, 240))
+        self.assertIn("over budget", _abnormal(clean, {"ok": 1}, 400.0, 240))
+        self.assertIn("not spent", _abnormal({"trial": {"marker": "armed"}}, {"ok": 1}, 90.0, 240))
+
+
+class HardwareReportTests(unittest.TestCase):
+    REPORT = {"boot_seconds": 10, "page_size": 16384, "root_uuid": "r", "boot_uuid": "b", "esp_serial": "E",
+              "graphical_target_active": True, "display_manager_active": True, "root_grew": True,
+              "aurora_initrd_root_result": "success", "aurora_firstboot_result": "success",
+              "ids_applied": "root_uuid=r", "plymouth_seen": True}
+
+    def test_trace_counts_only_plymouthd_redraws(self) -> None:
+        from qa.firstboot.assertions import count_plymouth_redraws
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "ftrace.txt"
+            self.assertIsNone(count_plymouth_redraws(trace))
+            trace.write_text("")
+            self.assertIsNone(count_plymouth_redraws(trace))
+            trace.write_text("# tracer: function\n#\n"
+                             "       plymouthd-652     [005] .....     1.067198: drm_mode_dirtyfb_ioctl <-drm_ioctl_kernel\n"
+                             "     kwin_wayland-2109   [005] .....     7.1: drm_mode_dirtyfb_ioctl <-drm_ioctl_kernel\n")
+            self.assertEqual(count_plymouth_redraws(trace), 1)
+
+    def test_previous_boots_report_never_grades_this_boot(self) -> None:
+        from qa.firstboot.hw_runner import _abnormal
+
+        stale = {**self.REPORT, "boot_num": 1}
+        kw = dict(expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E", budget_seconds=100,
+                  require_grow=False)
+        self.assertTrue(evaluate_boot_report(dict(stale), boot_num=1, **kw).passed)
+        res = evaluate_boot_report(dict(stale), boot_num=2, **kw)
+        self.assertFalse(res.passed)
+        self.assertIn("guest did not complete", res.failures[0])
+        state = {"trial": {"marker": "spent"}}
+        self.assertIsNone(_abnormal(state, stale, 60, 240, 1))
+        self.assertIn("no qa-report", _abnormal(state, stale, 60, 240, 2))
+
+
+class SpinnerPixelTests(unittest.TestCase):
+    REPORT = HardwareReportTests.REPORT
+
+    def _judge(self, rows: list[tuple[int, str, str]], blank: int = 0) -> dict:
+        from qa.firstboot.assertions import evaluate_spinner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "spinner.txt"
+            path.write_text("# aurora-qa spinner samples, period 150 ms\n" + "".join(
+                f"{t} {card} 37 80 1920x1080 {h} {blank}\n" for t, card, h in rows) + "# done\n")
+            return evaluate_spinner(path)
+
+    def _boot(self, spinner: dict, boot_num: int = 1, required: bool = True):
+        return evaluate_boot_report(dict(self.REPORT), expect_root_uuid="r", expect_boot_uuid="b",
+                                    expect_esp_serial="E", boot_num=boot_num, budget_seconds=100,
+                                    require_plymouth_animation=required, spinner=spinner)
+
+    def test_moving_spinner_passes_and_one_still_frame_fails_both_boots(self) -> None:
+        moving = self._judge([(i * 150, "card1", f"{i % 15:016x}") for i in range(30)])
+        still = self._judge([(i * 150, "card1", "00aa") for i in range(30)])
+        for boot_num in (1, 2):
+            self.assertTrue(self._boot(moving, boot_num).passed)
+            res = self._boot(still, boot_num)
+            self.assertFalse(res.passed)
+            self.assertIn("does not animate", res.failures[0])
+        self.assertTrue(self._boot(still, required=False).passed)
+
+    def test_changing_text_over_a_still_spinner_fails(self) -> None:
+        self.assertFalse(self._judge([(i * 150, "card1", f"{i // 6}") for i in range(30)])["animated"])
+
+    def test_early_framebuffer_motion_does_not_hide_a_still_display(self) -> None:
+        rows = [(i * 150, "card0", str(i)) for i in range(10)] + [(1500 + i * 150, "card1", "aa") for i in range(20)]
+        got = self._judge(rows)
+        self.assertFalse(got["animated"])
+        self.assertTrue(got["screen"].startswith("card1/"))
+
+    def test_nothing_captured_or_blank_fails(self) -> None:
+        self.assertIn("no splash pixels", self._judge([])["reason"])
+        self.assertFalse(self._judge([(i * 150, "card1", str(i)) for i in range(30)], blank=1)["animated"])
+
+    def test_a_boot_without_a_picture_fails(self) -> None:
+        from qa.firstboot.hw_runner import _display_connected
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            self.assertIsNone(_display_connected({"displays": "1"}, out))
+            conn = out / "drm-connectors.txt"
+            conn.write_text("/sys/class/drm/card1-DP-1/status disconnected\n"
+                            "/sys/class/drm/card1-HDMI-A-1/status disconnected\n")
+            self.assertIsNone(_display_connected({"displays": "0"}, out))
+            self.assertIs(_display_connected({"displays": "1"}, out), False)
+            conn.write_text("/sys/class/drm/card1-HDMI-A-1/status connected\n")
+            self.assertIs(_display_connected({"displays": "1"}, out), True)
+        kw = dict(expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E", boot_num=1, budget_seconds=100)
+        self.assertIn("no display", evaluate_boot_report(dict(self.REPORT), display_connected=False, **kw).failures[0])
+        self.assertTrue(evaluate_boot_report(dict(self.REPORT), display_connected=True, **kw).passed)
+
+    def test_too_little_to_judge_is_not_tested_and_not_a_failure(self) -> None:
+        kw = dict(expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E", boot_num=2, budget_seconds=100,
+                  require_plymouth_animation=True)
+        still = self._judge([(i * 150, "card1", "aa") for i in range(30)])
+        no_screen = evaluate_boot_report(dict(self.REPORT), spinner=still, screen_attached=False, **kw)
+        self.assertTrue(no_screen.passed)
+        self.assertIn("no screen", no_screen.not_tested[0])
+        kw["require_plymouth_animation"] = False  # Omarchy: no splash, but still no picture to vouch for
+        self.assertEqual(len(evaluate_boot_report(dict(self.REPORT), screen_attached=False, **kw).not_tested), 1)
+        self.assertEqual(evaluate_boot_report(dict(self.REPORT), **kw).not_tested, [])
+        for count in (2, 3):
+            got = self._boot(self._judge([(i * 150, "card1", str(i)) for i in range(count)]))
+            self.assertTrue(got.passed)
+            self.assertIn(f"only {count} captures", got.not_tested[0])
+        for rows in ([], [(0, "card1", "a")], [(i * 150, "card1", "aa") for i in range(3)]):
+            got = self._boot(self._judge(rows))
+            self.assertFalse(got.passed)
+            self.assertEqual(got.not_tested, [])
+
+    def test_images_without_a_splash_are_exempt(self) -> None:
+        from qa.firstboot.hw_runner import _shows_spinner
+        from qa.firstboot.payload import KNOWN_PROFILES
+
+        without = {p for p in KNOWN_PROFILES if not _shows_spinner(p)}
+        self.assertEqual(without, {p for p in KNOWN_PROFILES if p.endswith("-minimal")} | {"omarchy-hyprland"})
+
+    def test_lab_runner_enforces_it(self) -> None:
+        source = (Path(__file__).resolve().parents[1] / "qa/firstboot/hw_runner.py").read_text()
+        self.assertNotIn("require_plymouth_animation=False", source)
+        self.assertEqual(source.count("spinner=b"), 2)
+
+
+class TopbarTests(unittest.TestCase):
+    """GNOME rows: aurora-topbar on in every first-boot shell and for new users."""
+
+    REPORT = HardwareReportTests.REPORT
+    ON = {
+        "installed": True, "shells": ["gdm:gdm-greeter:1"], "first_screen_mode": "gdm",
+        "first_screen_enabled_extensions": "['aurora-topbar@aurorasilicon.org']",
+        "first_screen_disable_user_extensions": "false",
+        "new_user_enabled_extensions": "['aurora-topbar@aurorasilicon.org']",
+        "new_user_disable_user_extensions": "false",
+    }
+
+    def _boot(self, topbar, required: bool = True):
+        report = dict(self.REPORT)
+        if topbar is not None:
+            report["topbar"] = topbar
+        return evaluate_boot_report(report, expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E",
+                                    boot_num=1, budget_seconds=100, require_topbar=required)
+
+    def test_on_everywhere_passes(self) -> None:
+        self.assertTrue(self._boot(dict(self.ON)).passed)
+        self.assertTrue(self._boot(dict(self.ON, shells=["gdm:gdm:1", "user:user:1"])).passed)
+
+    def test_each_missing_piece_fails_the_row(self) -> None:
+        cases = {
+            "installed": False,
+            "shells": ["gdm:gdm-greeter:2"],
+            "first_screen_enabled_extensions": "@as []",
+            "first_screen_disable_user_extensions": "true",
+            "new_user_enabled_extensions": "['other@example.org']",
+            "new_user_disable_user_extensions": "",
+        }
+        for key, value in cases.items():
+            with self.subTest(key=key):
+                res = self._boot(dict(self.ON, **{key: value}))
+                self.assertFalse(res.passed)
+                self.assertEqual(len(res.failures), 1, res.failures)
+
+    def test_initial_setup_shell_without_the_extension_fails(self) -> None:
+        # DISPLAY-GEOMETRY 12-22: metadata without "initial-setup" never loads there.
+        res = self._boot(dict(self.ON, shells=["initial-setup:gnome-initial-setup:none"],
+                              first_screen_mode="initial-setup"))
+        self.assertEqual(len(res.failures), 1, res.failures)
+        self.assertIn("GNOME Initial Setup", res.failures[0])
+
+    def test_no_shell_or_no_record_fails_only_when_required(self) -> None:
+        self.assertIn("no gnome-shell", self._boot(dict(self.ON, shells=[])).failures[0])
+        self.assertFalse(self._boot(None).passed)
+        self.assertTrue(self._boot(None, required=False).passed)
+
+    def test_collector_checks_every_shell_and_a_new_user(self) -> None:
+        for needle in ("org.gnome.Shell.Extensions.GetExtensionInfo", "--mode=", "GNOME_SHELL_SESSION_MODE",
+                       "enabled-extensions", "disable-user-extensions", '"topbar": {'):
+            self.assertIn(needle, COLLECTOR_SH)
+
+
+class DefaultBootEntryTests(unittest.TestCase):
+    def test_follows_grub_not_the_alphabet(self) -> None:
+        from qa.firstboot.payload import default_bls_entry
+
+        names = ["id-7.3.0-10.conf", "id-7.3.0-9.conf"]
+        self.assertEqual(default_bls_entry(names), "id-7.3.0-10.conf")
+        self.assertEqual(default_bls_entry(names, "# GRUB Environment Block\nsaved_entry=id-7.3.0-9\n"), names[1])
+        self.assertEqual(default_bls_entry(names, "saved_entry=gone\n"), names[0])
+
+
+class HostGrubTests(unittest.TestCase):
+    """The one-shot entry on Fedora (BLS) and on Debian and Ubuntu (custom.cfg) hosts."""
+
+    TOOLS = ("bash", "sh", "cat", "sed", "head", "grep", "rm")
+    GRUB_CFG = (
+        'if [ "${next_entry}" ] ; then\n   set default="${next_entry}"\n   set next_entry=\n'
+        '   save_env next_entry\nelse\n   set default="0"\nfi\n'
+        "if [ -f  ${config_directory}/custom.cfg ]; then\n  source ${config_directory}/custom.cfg\nfi\n"
+    )
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.bin = self.root / "bin"
+        self.boot = self.root / "boot"
+        self.bin.mkdir()
+        (self.boot / "grub").mkdir(parents=True)
+        (self.boot / "loader/entries").mkdir(parents=True)
+        (self.boot / "grub/grub.cfg").write_text(self.GRUB_CFG)
+        self.custom = self.boot / "grub/custom.cfg"
+        for tool in self.TOOLS:
+            (self.bin / tool).symlink_to(shutil.which(tool))
+        self.fake("findmnt", 'case "$*" in *FSTYPE*) echo "${FAKE_FS:-ext4}";; *) echo BOOT-UUID;; esac')
+        self.fake("grub-mkrelpath", "echo /")
+        self.fake("grub-script-check", "exit ${FAKE_CHECK:-0}")
+
+    def fake(self, name, body):
+        path = self.bin / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+
+    def host(self, family, env_block=""):
+        self.fake("grub2-editenv" if family == "fedora" else "grub-editenv", f"printf '{env_block}'")
+
+    def sh(self, script, **env):
+        return subprocess.run(
+            ["bash", "-c", script], text=True, capture_output=True,
+            env={"PATH": str(self.bin), "QA_BOOT": str(self.boot), **env},
+        )
+
+    def entry(self, **env):
+        from qa.firstboot.hw_runner import _entry_script
+
+        return self.sh(_entry_script("arch-kde-1", 1, "root=UUID=abc rw systemd.mask=a.service"), **env)
+
+    def test_fedora_host_gets_a_bls_entry(self):
+        self.host("fedora")
+        self.assertEqual(self.entry().returncode, 0)
+        text = (self.boot / "loader/entries/zzz-firstboot-qa-arch-kde-1-b1.conf").read_text()
+        self.assertIn("linux /firstboot-qa-arch-kde-1/vmlinuz\n", text)
+        self.assertIn("options root=UUID=abc rw systemd.mask=a.service\n", text)
+        self.assertFalse(self.custom.exists())
+
+    def test_ubuntu_host_gets_a_custom_cfg_entry(self):
+        self.host("ubuntu")
+        proc = self.entry()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        text = self.custom.read_text()
+        self.assertIn("--id 'zzz-firstboot-qa-arch-kde-1-b1'", text)
+        self.assertIn("--set=root BOOT-UUID\n", text)
+        self.assertIn("linux /firstboot-qa-arch-kde-1/vmlinuz 'root=UUID=abc' 'rw' 'systemd.mask=a.service'\n", text)
+        self.assertEqual(list((self.boot / "loader/entries").iterdir()), [])
+
+    def test_ubuntu_owner_custom_cfg_is_never_touched(self):
+        from qa.firstboot.hw_runner import GRUB_HOST, GRUB_HOST_CHECK
+
+        self.host("ubuntu")
+        self.custom.write_text("# mine\n")
+        self.assertIn("exists", self.sh(GRUB_HOST + GRUB_HOST_CHECK).stdout)
+        self.assertEqual(self.entry().returncode, 13)
+        self.assertEqual(self.sh(GRUB_HOST + 'qa_remove_entries ""').returncode, 0)
+        self.assertEqual(self.custom.read_text(), "# mine\n")
+
+    def test_ubuntu_cleanup_removes_only_this_run(self):
+        from qa.firstboot.hw_runner import GRUB_HOST
+
+        self.host("ubuntu")
+        self.entry()
+        self.sh(GRUB_HOST + "qa_remove_entries other-2")
+        self.assertTrue(self.custom.exists())
+        self.sh(GRUB_HOST + "qa_remove_entries arch-kde-1")
+        self.assertFalse(self.custom.exists())
+
+    def test_ubuntu_entry_grub_cannot_read_is_removed(self):
+        self.host("ubuntu")
+        self.assertEqual(self.entry(FAKE_CHECK="1").returncode, 13)
+        self.assertFalse(self.custom.exists())
+
+    def test_ubuntu_host_must_clear_the_one_shot(self):
+        from qa.firstboot.hw_runner import GRUB_HOST, GRUB_HOST_CHECK
+
+        self.host("ubuntu")
+        self.assertEqual(self.sh("set -euo pipefail\n" + GRUB_HOST + GRUB_HOST_CHECK).returncode, 0)
+        self.assertEqual(self.sh(GRUB_HOST + GRUB_HOST_CHECK, FAKE_FS="btrfs").returncode, 7)
+        (self.boot / "grub/grub.cfg").write_text('set default="0"\n')
+        self.assertEqual(self.sh(GRUB_HOST + GRUB_HOST_CHECK).returncode, 7)
+
+    def test_saved_default_falls_back_to_grub_cfg_only_on_ubuntu(self):
+        from qa.firstboot.hw_runner import GRUB_HOST
+
+        self.host("ubuntu", "recordfail=1\\n")
+        self.assertEqual(self.sh(GRUB_HOST + "qa_saved").stdout, "grub.cfg default 0\n")
+        self.host("ubuntu", "saved_entry=x\\nnext_entry=\\n")
+        self.assertEqual(self.sh(GRUB_HOST + "qa_saved; qa_env next_entry").stdout, "x\n\n")
+        self.host("fedora")
+        self.assertEqual(self.sh(GRUB_HOST + "qa_saved").stdout, "\n")
+
+    def test_unquotable_command_line_is_refused(self):
+        from qa.firstboot.hw_runner import _entry_script
+
+        with self.assertRaises(ValueError):
+            _entry_script("x", 1, "root='abc'")
+
+
+class VmCmdlineTests(unittest.TestCase):
+    def test_vm_device_timeout_is_raised(self) -> None:
+        from types import SimpleNamespace
+
+        from qa.firstboot.vm_runner import _build_vm_cmdline
+
+        disk = SimpleNamespace(image_root_uuid="r0", root_uuid="r1", boot_uuid="b1", esp_serial="E1",
+                               orig_root_bytes=1)
+        line = _build_vm_cmdline("quiet", disk, boot_num=1, budget=420)
+        self.assertIn("systemd.default_device_timeout_sec=300", line.split())
+        self.assertIn("aurora.qa.install_ids=1", line.split())
+        no_ids = SimpleNamespace(**{**vars(disk), "install_ids": False})
+        self.assertIn("aurora.qa.install_ids=0", _build_vm_cmdline("quiet", no_ids, boot_num=1, budget=420).split())
+
+
+class ReleaseCompletenessTests(unittest.TestCase):
+    def test_missing_sums_or_parts_mean_incomplete_release(self) -> None:
+        import hashlib
+
+        from qa.firstboot.payload import IncompleteRelease, verify_sha256sums
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "x.zip.part00").write_bytes(b"a")
+            with self.assertRaises(IncompleteRelease):
+                verify_sha256sums(d)
+            h = hashlib.sha256(b"a").hexdigest()
+            (d / "SHA256SUMS").write_text(f"{h}  x.zip.part00\n{h}  x.zip.part01\n")
+            with self.assertRaisesRegex(IncompleteRelease, "part01"):
+                verify_sha256sums(d)
+            (d / "x.zip.part01").write_bytes(b"a")
+            verify_sha256sums(d)
+            for part in d.glob("*.part*"):
+                part.unlink()
+            (d / "x.zip").write_bytes(b"aa")
+            verify_sha256sums(d)
+
+
+class FallbackReportTests(unittest.TestCase):
+    def test_failed_units_from_shell_collector(self) -> None:
+        base = dict(boot_seconds=14, page_size=16384, graphical_target_active=True,
+                    display_manager_active=True, plymouth_seen=True)
+        for raw, expected in [("", True), ("allowed.service", True),
+                              ("bad.service", False), ("allowed.service,bad.service", False)]:
+            with self.subTest(raw=raw):
+                result = evaluate_boot_report(
+                    dict(base, failed_units_raw=raw), boot_num=2, budget_seconds=240,
+                    expect_root_uuid="", expect_boot_uuid="", expect_esp_serial="",
+                    allow_failed_units={"allowed.service"},
+                )
+                self.assertEqual(result.passed, expected)
+                if not expected:
+                    self.assertEqual(result.failures, ["boot 2: failed systemd units: bad.service"])
+
+    def test_grow_is_judged_from_sizes_when_the_flag_is_missing(self) -> None:
+        base = {"boot_num": 1, "boot_seconds": 83.0, "page_size": 16384, "graphical_target_active": True,
+                "display_manager_active": True, "plymouth_seen": True, "failed_units_raw": ""}
+        grown = dict(base, orig_root_bytes=24149753856, root_size_bytes=26297237504)
+        same = dict(base, orig_root_bytes=24149753856, root_size_bytes=24149753856)
+        ok = evaluate_boot_report(grown, expect_root_uuid="", expect_boot_uuid="", expect_esp_serial="",
+                                  boot_num=1, budget_seconds=900, require_grow=True, require_ids_applied=False)
+        bad = evaluate_boot_report(same, expect_root_uuid="", expect_boot_uuid="", expect_esp_serial="",
+                                   boot_num=1, budget_seconds=900, require_grow=True, require_ids_applied=False)
+        self.assertFalse([f for f in ok.failures if "did not grow" in f])
+        self.assertTrue([f for f in bad.failures if "did not grow" in f])
+
+
+class MatrixPowercutTests(unittest.TestCase):
+    def test_not_applicable_powercut_is_not_counted(self) -> None:
+        res = {"mode": "vm", "profile": "nixos-kde", "release_tag": "payload-nixos-kde-1", "passed": True,
+               "phases": {"boot1": {"passed": True}, "boot2": {"passed": True},
+                          "powercut_changing_fsid_v2": {"passed": True, "not_applicable": "no install IDs"},
+                          "powercut_mid_firstboot": {"passed": False}}}
+        md = format_matrix_markdown([res])
+        self.assertIn("FAIL (0/1), 1 n/a", md)
+
+
+class ReceiptTests(unittest.TestCase):
+    def test_receipt_passes_only_measured_families(self) -> None:
+        from qa.firstboot.receipt import REQUIRED_CHIP_FAMILIES, build_receipt
+
+        def res(host, passed, failures=()):
+            return {"mode": "hw", "host": host, "profile": "debian-kde", "repo": "aurora-silicon/debian-aurora",
+                    "release_tag": "payload-debian-kde-1", "passed": passed,
+                    "phases": {"boot1": {"failures": list(failures)}}}
+
+        issue = "https://github.com/aurora-silicon/aurora-platform/issues/1"
+        receipt = build_receipt([res("j473", True), res("j615", False, ["boot 1: failed units: x"]),
+                                 res("neo-dev", True)], lab="ryan-lab", gap_issue=issue, evidence="e")
+        fam = receipt["profiles"]["debian-kde"]["families"]
+        self.assertEqual(set(fam), set(REQUIRED_CHIP_FAMILIES))
+        self.assertEqual(fam["M2"]["status"], "pass")
+        self.assertEqual(fam["M3"]["status"], "known-gap")
+        self.assertIn("failed units", fam["M3"]["release_note"])
+        self.assertEqual(fam["A18 Pro"]["status"], "known-gap")
+        self.assertEqual(fam["M6"]["board"], "none")
+        self.assertEqual(receipt["profiles"]["debian-kde"]["tag"], "payload-debian-kde-1")
+        with self.assertRaises(ValueError):
+            build_receipt([res("j473", True)], lab="ryan-lab", gap_issue="no", evidence="e")
+
+
+    def test_a_pass_nobody_saw_is_a_gap_and_a_seen_run_is_preferred(self) -> None:
+        from qa.firstboot.receipt import build_receipt
+
+        def run(host, *skipped):
+            return {"mode": "hw", "host": host, "profile": "debian-kde", "repo": "aurora-silicon/debian-aurora",
+                    "release_tag": "payload-debian-kde-1", "passed": True,
+                    "phases": {"boot1": {"failures": [], "not_tested": list(skipped)}}}
+
+        def m2(*runs):
+            issue = "https://github.com/aurora-silicon/aurora-platform/issues/1"
+            return build_receipt(runs, lab="ryan-lab", gap_issue=issue,
+                                 evidence="e")["profiles"]["debian-kde"]["families"]["M2"]
+
+        unseen = run("j473", evaluate_boot_report(
+            dict(HardwareReportTests.REPORT), screen_attached=False, expect_root_uuid="r", expect_boot_uuid="b",
+            expect_esp_serial="E", boot_num=1, budget_seconds=100).not_tested[0])
+        self.assertEqual(m2(unseen)["status"], "known-gap")
+        self.assertIn("no screen", m2(unseen)["release_note"])
+        seen = m2(unseen, run("j413", "boot 1: boot splash (x)", "boot 2: boot splash (x)"))
+        self.assertEqual((seen["status"], seen["board"]), ("pass", "j413"))
+        self.assertIn("boot splash", seen["evidence"])
+
+    def test_receipt_records_vm_runs_as_gaps_and_refuses_vm_failures(self) -> None:
+        from qa.firstboot.receipt import REQUIRED_CHIP_FAMILIES, build_receipt
+
+        def vm(passed, tag="payload-nixos-kde-7"):
+            return {"mode": "vm", "profile": "nixos-kde", "repo": "aurora-silicon/nixos-aurora",
+                    "release_tag": tag, "passed": passed,
+                    "phases": {"boot1": {"failures": [] if passed else ["boot 1: network not up"]}}}
+
+        issue = "https://github.com/aurora-silicon/aurora-platform/issues/133"
+        hw = {"mode": "hw", "host": "j473", "profile": "nixos-kde", "repo": "aurora-silicon/nixos-aurora",
+              "release_tag": "payload-nixos-kde-7", "passed": True, "phases": {}}
+        receipt = build_receipt([vm(True), hw], lab="ryan-lab", gap_issue=issue, evidence="e")
+        fam = receipt["profiles"]["nixos-kde"]["families"]
+        self.assertEqual(set(fam), set(REQUIRED_CHIP_FAMILIES))
+        self.assertEqual(fam["M2"]["status"], "pass")
+        for family in ("M1", "M3", "M4", "M5", "A18 Pro", "M6"):
+            self.assertEqual(fam[family]["status"], "known-gap")
+            self.assertEqual(fam[family]["issue"], issue)
+            self.assertIn("16K-page aarch64 VM", fam[family]["release_note"])
+        self.assertIn("no M4 Mac in first-boot QA", fam["M4"]["release_note"])
+        self.assertIn("no M6 Mac", fam["M6"]["release_note"])
+        only_vm = build_receipt([vm(True)], lab="ryan-lab", gap_issue=issue, evidence="e")
+        self.assertTrue(all(r["status"] == "known-gap"
+                            for r in only_vm["profiles"]["nixos-kde"]["families"].values()))
+        with self.assertRaisesRegex(ValueError, "VM first-boot QA failed"):
+            build_receipt([vm(False)], lab="ryan-lab", gap_issue=issue, evidence="e")
+        spun = vm(True)
+        spun["phases"]["boot1"]["warnings"] = ["boot 1: plymouth spinner animation not captured (unique non-blank frames=1); not required for this run"]
+        note = build_receipt([spun], lab="ryan-lab", gap_issue=issue, evidence="e")["profiles"]["nixos-kde"]["families"]["M1"]["release_note"]
+        self.assertIn("TCG-only; hardware check pending", note)
+
+    def test_vm_boot_requires_network_when_asked(self) -> None:
+        from qa.firstboot.assertions import evaluate_boot_report
+
+        base = {"boot_seconds": 10, "page_size": 16384, "root_uuid": "r", "boot_uuid": "b", "esp_serial": "E",
+                "graphical_target_active": True, "display_manager_active": True, "root_grew": True,
+                "aurora_initrd_root_result": "success", "aurora_firstboot_result": "success",
+                "ids_applied": "root_uuid=r", "plymouth_seen": True}
+        kw = dict(expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E", boot_num=2,
+                  budget_seconds=100, require_grow=False)
+        self.assertTrue(evaluate_boot_report({**base, "network_up": True}, require_network=True, **kw).passed)
+        down = evaluate_boot_report({**base, "network_up": False}, require_network=True, **kw)
+        self.assertFalse(down.passed)
+        self.assertIn("network not up", down.failures[0])
+        self.assertTrue(evaluate_boot_report({**base, "network_up": False}, **kw).passed)
+        unknown = evaluate_boot_report(dict(base), require_network=True, **kw)
+        self.assertTrue(unknown.passed)
+        self.assertTrue(any("network state not recorded" in w for w in unknown.warnings))
+
+
+    def test_payload_without_install_ids_keeps_image_ids(self) -> None:
+        import json, tempfile
+        from qa.firstboot.payload import inspect_payload
+        from qa.firstboot.assertions import evaluate_boot_report
+
+        def payload(entry_extra):
+            d = Path(tempfile.mkdtemp())
+            (d / "esp").mkdir()
+            (d / "boot.img").write_bytes(b"")
+            (d / "root.img").write_bytes(b"\0" * 4096)
+            entry = {"installation_profile": "nixos-kde", "layout_kind": "nixos-btrfs-v1",
+                     "partitions": [{"type": "EFI", "volume_id": "0x1FE07AA4"}], **entry_extra}
+            (d / "installer-data-nixos-kde.json").write_text(json.dumps({"os_list": [entry]}))
+            from unittest import mock
+            blkid = mock.Mock(return_value=mock.Mock(stdout="11111111-2222-3333-4444-555555555555\n"))
+            with mock.patch("qa.firstboot.payload.run_cmd", blkid):
+                return inspect_payload(d)
+
+        legacy = payload({})
+        self.assertFalse(legacy.has_install_ids)
+        self.assertEqual(legacy.image_esp_serial, "1FE0-7AA4")
+        ids = {"kind": "x", "esp_serial": "1FE0-7AA4", "boot_uuid": "b" * 8 + "-0000-0000-0000-" + "0" * 12,
+               "root_uuid": "c" * 8 + "-0000-0000-0000-" + "0" * 12}
+        self.assertTrue(payload({"aurora_install_ids": ids}).has_install_ids)
+
+        report = {"boot_seconds": 10, "page_size": 16384, "root_uuid": "r", "boot_uuid": "b", "esp_serial": "E",
+                  "graphical_target_active": True, "display_manager_active": True, "plymouth_seen": True}
+        kw = dict(expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E", boot_num=2, budget_seconds=100,
+                  require_grow=False)
+        self.assertFalse(evaluate_boot_report(dict(report), **kw).passed)
+        self.assertTrue(evaluate_boot_report(dict(report), require_ids_applied=False, **kw).passed)
+
+
+    def test_shell_fallback_report_is_checked(self) -> None:
+        from qa.firstboot.assertions import evaluate_boot_report
+
+        rep = {"boot_seconds": 80, "page_size": 16384, "root_uuid": "r", "boot_uuid": "b", "esp_serial": "E",
+               "root_size_bytes": 26297237504, "orig_root_bytes": 24149753856, "graphical_target_active": True,
+               "display_manager_active": True, "failed_units_raw": "", "plymouth_seen": True, "network_up": True}
+        kw = dict(expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E", boot_num=1, budget_seconds=900,
+                  require_ids_applied=False, require_network=True)
+        self.assertTrue(evaluate_boot_report(dict(rep), **kw).passed)
+        bad = evaluate_boot_report({**rep, "failed_units_raw": "x.service,y.mount"}, **kw)
+        self.assertIn("failed systemd units: x.service, y.mount", bad.failures[0])
+        small = evaluate_boot_report({**rep, "root_size_bytes": rep["orig_root_bytes"]}, **kw)
+        self.assertTrue(any("did not grow" in f for f in small.failures))
+
+
+class BootConfigParserTests(unittest.TestCase):
+    def test_parse_bls_entry(self) -> None:
+        sample = """
+title Fedora Linux (7.3.0-47.fc45.aurora.aarch64)
+version 7.3.0-47.fc45.aurora.aarch64
+linux /vmlinuz-7.3.0-47.fc45.aurora.aarch64
+initrd /initramfs-7.3.0-47.fc45.aurora.aarch64.img
+options root=UUID=11111111-2222-3333-4444-555555555555 ro rootflags=subvol=root rhgb quiet
+"""
+        k, i, opts = parse_bls_entry(sample)
+        self.assertEqual(k, "vmlinuz-7.3.0-47.fc45.aurora.aarch64")
+        self.assertEqual(i, "initramfs-7.3.0-47.fc45.aurora.aarch64.img")
+        self.assertIn("root=UUID=11111111-2222-3333-4444-555555555555", opts)
+
+    def test_parse_bls_entry_strips_grub_vars(self) -> None:
+        sample = """
+title Fedora Linux (7.3.0-75.fc44.aurora.aarch64)
+linux /vmlinuz-7.3.0-75.fc44.aurora.aarch64
+initrd /initramfs-7.3.0-75.fc44.aurora.aarch64.img $tuned_initrd
+options root=UUID=11111111-2222-3333-4444-555555555555 ro $tuned_params rhgb quiet
+"""
+        k, i, opts = parse_bls_entry(sample)
+        self.assertEqual(k, "vmlinuz-7.3.0-75.fc44.aurora.aarch64")
+        self.assertEqual(i, "initramfs-7.3.0-75.fc44.aurora.aarch64.img")
+        self.assertNotIn("$tuned", opts)
+        self.assertIn("rhgb quiet", opts)
+
+    def test_extract_uki_pe_coff(self) -> None:
+        import struct
+
+        sections_data = [
+            (b".linux", b"FAKE_ARM64_KERNEL_BYTES"),
+            (b".initrd", b"FAKE_INITRD_CPIO_STREAM"),
+            (b".cmdline", b"root=UUID=deadbeef ro quiet\x00"),
+        ]
+        pe_off = 0x80
+        opt_size = 0
+        sec_table_off = pe_off + 24 + opt_size
+        data_off = 0x200
+        buf = bytearray(data_off)
+        buf[0:2] = b"MZ"
+        struct.pack_into("<I", buf, 0x3C, pe_off)
+        buf[pe_off : pe_off + 4] = b"PE\x00\x00"
+        struct.pack_into("<H", buf, pe_off + 6, len(sections_data))
+        struct.pack_into("<H", buf, pe_off + 20, opt_size)
+        for idx, (name, payload) in enumerate(sections_data):
+            off = sec_table_off + idx * 40
+            buf[off : off + len(name)] = name
+            ptr = len(buf)
+            buf.extend(payload)
+            struct.pack_into("<IIII", buf, off + 8, len(payload), 0, len(payload), ptr)
+        with tempfile.TemporaryDirectory() as tmp:
+            uki = Path(tmp) / "test.efi"
+            uki.write_bytes(buf)
+            k, i, cmd = extract_uki(uki, Path(tmp) / "out")
+            self.assertEqual(k.read_bytes(), b"FAKE_ARM64_KERNEL_BYTES")
+            self.assertEqual(i.read_bytes(), b"FAKE_INITRD_CPIO_STREAM")
+            self.assertEqual(cmd, "root=UUID=deadbeef ro quiet")
+
+    def test_parse_grub_cfg_skips_recovery(self) -> None:
+        sample = """
+menuentry 'Debian GNU/Linux (recovery mode)' {
+    linux /vmlinuz-rec root=UUID=deadbeef single
+    initrd /initrd-rec
+}
+menuentry 'Debian GNU/Linux' --class debian {
+    set root="$aurora_boot"
+    linux /vmlinuz-7.3.0-10-aurora root=UUID=cd2d12a6-bf24-4ab5-864d-120ecbc9fe01 ro rootflags=subvol=root splash
+    initrd /initrd.img-7.3.0-10-aurora
+}
+"""
+        k, i, opts = parse_grub_cfg(sample)
+        self.assertEqual(k, "vmlinuz-7.3.0-10-aurora")
+        self.assertEqual(i, "initrd.img-7.3.0-10-aurora")
+        self.assertIn("splash", opts)
+
+    def test_parse_grub_cfg_strips_drive_prefix(self) -> None:
+        sample = """
+menuentry "NixOS - Default" {
+    linux ($drive1)//kernels/abc-linux-aurora-7.3.0-Image init=/nix/store/xyz/init root=UUID=11111111-2222-3333-4444-555555555555 quiet splash
+    initrd ($drive1)//kernels/def-initrd-linux-aurora-7.3.0-initrd
+}
+"""
+        k, i, opts = parse_grub_cfg(sample)
+        self.assertEqual(k, "kernels/abc-linux-aurora-7.3.0-Image")
+        self.assertEqual(i, "kernels/def-initrd-linux-aurora-7.3.0-initrd")
+        self.assertIn("init=/nix/store/xyz/init", opts)
+
+    def test_parse_limine_conf_strips_hash(self) -> None:
+        sample = """
+/Omarchy Aurora
+    protocol: linux
+    kernel_path: boot():/704aa4d2/linux-aurora/vmlinuz#60235b931565e30d8f7739dab84a46f9
+    module_path: boot():/704aa4d2/linux-aurora/initramfs.img#deadbeef1234
+    cmdline: root=UUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee rw quiet splash
+"""
+        k, i, opts = parse_limine_conf(sample)
+        self.assertEqual(k, "704aa4d2/linux-aurora/vmlinuz")
+        self.assertEqual(i, "704aa4d2/linux-aurora/initramfs.img")
+        self.assertIn("quiet splash", opts)
+
+    def test_parse_limine_conf_uki(self) -> None:
+        sample = """
+/Omarchy Aurora
+    protocol: efi_chainload
+    path: boot():/EFI/Linux/omarchy-linux-aurora.efi
+    cmdline: root=UUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee rw rootflags=subvol=root quiet splash
+"""
+        k, i, opts = parse_limine_conf(sample)
+        self.assertEqual(k, "EFI/Linux/omarchy-linux-aurora.efi")
+        self.assertEqual(i, "")
+        self.assertIn("root=UUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", opts)
+
+
+class DeferredInitrdTests(unittest.TestCase):
+    def test_bounded_rebuild_wait(self):
+        # Run the collector's shell with a fake clock and transient service.
+        start = COLLECTOR_SH.index("wait_for_id_rebuild()")
+        call = COLLECTOR_SH.index("wait_for_id_rebuild /var/lib/aurora/firstboot/ids-changed")
+        self.assertLess(COLLECTOR_SH.index("BOOT_SECS="), start)
+        self.assertLess(call, COLLECTOR_SH.index("FAILED_UNITS="))
+        self.assertLess(call, COLLECTOR_SH.index('IDS_CHANGED_EXISTS="no"'))
+        script = COLLECTOR_SH[start:call] + r"""
+set -u
+WATCHDOG_MODE=$1 PCUT=$2 BUDGET=12 tick=10
+cut() { echo "$tick"; }
+systemctl() {
+  [ "$*" = "is-active aurora-initrd-ids.service" ] || exit 1
+  echo "$state"
+}
+sleep() {
+  tick=$((tick + 1))
+  if [ "$tick" -gt 12 ]; then exit 2; fi
+  if [ "$clear" = yes ]; then rm -f marker; fi
+}
+state=$3 clear=$4
+if [ "$state" = absent ]; then state=active; else touch marker; fi
+wait_for_id_rebuild marker
+echo "$tick"
+"""
+        cases = [
+            ("0", "", "active", "yes", 11),
+            ("0", "", "activating", "no", 12),
+            ("0", "", "failed", "no", 10),
+            ("0", "", "inactive", "no", 10),
+            ("0", "", "unknown", "no", 10),
+            ("0", "", "absent", "no", 10),
+            ("1", "", "active", "no", 10),
+            ("0", "mid-firstboot", "active", "no", 10),
+        ]
+        for watchdog, powercut, state, clear, expected in cases:
+            with self.subTest(state=state, watchdog=watchdog, powercut=powercut), (
+                tempfile.TemporaryDirectory()
+            ) as tmp:
+                elapsed = subprocess.check_output(
+                    ["sh", "-c", script, "test", watchdog, powercut, state, clear],
+                    cwd=tmp, text=True, timeout=5,
+                )
+                self.assertEqual(int(elapsed), expected)
+
+
+class OverlayCpioTests(unittest.TestCase):
+    def test_stage_finishes_before_initrd_cleanup_stops_it(self) -> None:
+        before = next(line for line in STAGE_UNIT.splitlines() if line.startswith("Before="))
+        self.assertIn("initrd-cleanup.service", before.removeprefix("Before=").split())
+
+    def test_newc_cpio_unpacks_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_mod = t / "loop.ko"
+            fake_mod.write_bytes(b"FAKE_LOOP_KO")
+            cpio_path = build_qa_overlay_cpio(
+                t / "overlay.cpio",
+                hw_mode=True,
+                extra_modules=[fake_mod],
+            )
+            out = t / "unpacked"
+            out.mkdir()
+            proc = subprocess.run(
+                ["cpio", "-idmu", "--quiet"],
+                input=cpio_path.read_bytes(),
+                cwd=out,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertTrue((out / "usr/lib/aurora-qa/initrd-attach.sh").is_file())
+            self.assertTrue((out / "usr/lib/aurora-qa/collector.sh").is_file())
+            self.assertEqual((out / "usr/lib/aurora-qa/modules/loop.ko").read_bytes(), b"FAKE_LOOP_KO")
+            dropin = out / "usr/lib/systemd/system/aurora-initrd-root.service.d/99-aurora-qa.conf"
+            self.assertTrue(dropin.is_file())
+            self.assertIn("AURORA_ESP_PROPERTY=/run/aurora-qa/esp-partuuid", dropin.read_text())
+            want_link = out / "usr/lib/systemd/system/initrd.target.wants/aurora-qa-attach.service"
+            self.assertTrue(want_link.is_symlink())
+            self.assertEqual(os.readlink(want_link), "../aurora-qa-attach.service")
+            # Must not touch etc/systemd/system (symlink in NixOS initrd).
+            self.assertFalse((out / "etc/systemd/system").exists())
+
+    def test_vm_mode_omits_hw_esp_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cpio_path = build_qa_overlay_cpio(t / "overlay-vm.cpio", hw_mode=False)
+            out = t / "unpacked"
+            out.mkdir()
+            subprocess.run(["cpio", "-idmu", "--quiet"], input=cpio_path.read_bytes(), cwd=out, check=True)
+            dropin = out / "usr/lib/systemd/system/aurora-initrd-root.service.d/99-aurora-qa.conf"
+            self.assertFalse(dropin.exists())
+
+    def test_extra_initrd_files_land_at_dest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dropin = t / "order.conf"
+            dropin.write_text("[Unit]\nBefore=initrd.target\n")
+            cpio_path = build_qa_overlay_cpio(
+                t / "overlay.cpio",
+                extra_files=[("/usr/lib/systemd/system/aurora-lib-guard.service.d/50-qa.conf", dropin)],
+            )
+            out = t / "unpacked"
+            out.mkdir()
+            subprocess.run(["cpio", "-idmu", "--quiet"], input=cpio_path.read_bytes(), cwd=out,
+                           capture_output=True, check=True)
+            got = out / "usr/lib/systemd/system/aurora-lib-guard.service.d/50-qa.conf"
+            self.assertEqual(got.read_text(), dropin.read_text())
+            self.assertEqual(stat.S_IMODE(got.stat().st_mode), 0o644)
+            with self.assertRaises(ValueError):
+                build_qa_overlay_cpio(t / "bad.cpio", extra_files=[("../etc/x", dropin)])
+
+    def test_os_root_picker(self) -> None:
+        from qa.firstboot.payload import _os_root_in
+
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp)
+            (top / "root/etc").mkdir(parents=True)
+            (top / "root/etc/os-release").write_text("ID=fedora\n")
+            (top / "home").mkdir()
+            self.assertEqual(_os_root_in(top), top / "root")
+            (top / "etc").mkdir()
+            (top / "etc/os-release").write_text("ID=debian\n")
+            with self.assertRaises(ValueError):
+                _os_root_in(top)
+
+    def test_build_newc_cpio_modes(self) -> None:
+        data = build_newc_cpio([("a/b/file.txt", "hello", stat.S_IFREG | 0o644)])
+        self.assertTrue(data.startswith(b"070701"))
+        self.assertIn(b"TRAILER!!!\x00", data)
+
+
+class InstallIdsAndAssertionsTests(unittest.TestCase):
+    def test_fat_serial_and_install_ids(self) -> None:
+        raw, dashed = new_fat_serial("6F26-6CE7")
+        self.assertEqual(len(raw), 8)
+        self.assertNotEqual(dashed, "6F26-6CE7")
+        doc = render_install_ids(
+            image_esp_serial="6F26-6CE7",
+            esp_serial=dashed,
+            image_boot_uuid="49911e8d-b55f-4eac-9f08-a58064dad614",
+            image_root_uuid="cd2d12a6-bf24-4ab5-864d-120ecbc9fe01",
+            boot_partuuid="11111111-1111-4111-8111-111111111111",
+            root_partuuid="22222222-2222-4222-8222-222222222222",
+            boot_uuid="33333333-3333-4333-8333-333333333333",
+            root_uuid="44444444-4444-4444-8444-444444444444",
+        )
+        self.assertIn("format=1\n", doc)
+        self.assertIn(f"esp_serial={dashed}\n", doc)
+
+    def test_ppm_blank_vs_nonblank(self) -> None:
+        blank = b"P6\n2 2\n255\n" + (b"\x00\x00\x00" * 4)
+        nonblank = b"P6\n2 2\n255\n" + b"\x00\x00\x00\xff\xff\xff\x00\x00\x00\x00\x00\x00"
+        self.assertFalse(is_ppm_nonblank(blank)[0])
+        ok, h = is_ppm_nonblank(nonblank)
+        self.assertTrue(ok)
+        self.assertEqual(len(h), 64)
+
+    def test_evaluate_boot_report_pass_and_fail(self) -> None:
+        good = {
+            "boot_num": 1,
+            "watchdog_triggered": False,
+            "boot_seconds": 42.5,
+            "page_size": 16384,
+            "root_uuid": "44444444-4444-4444-8444-444444444444",
+            "boot_uuid": "33333333-3333-4333-8333-333333333333",
+            "esp_serial": "ABCD-1234",
+            "orig_root_bytes": 15_000_000_000,
+            "root_size_bytes": 17_000_000_000,
+            "root_grew": True,
+            "aurora_initrd_root_result": "success",
+            "aurora_firstboot_result": "success",
+            "ids_applied": "boot_uuid=33333333-3333-4333-8333-333333333333;root_uuid=44444444-4444-4444-8444-444444444444",
+            "graphical_target_active": True,
+            "display_manager_active": True,
+            "plymouth_seen": True,
+            "failed_units": [],
+        }
+        res = evaluate_boot_report(
+            good,
+            expect_root_uuid="44444444-4444-4444-8444-444444444444",
+            expect_boot_uuid="33333333-3333-4333-8333-333333333333",
+            expect_esp_serial="ABCD-1234",
+            boot_num=1,
+            budget_seconds=240,
+            require_plymouth_animation=True,
+            plymouth_unique_frames=3,
+        )
+        self.assertTrue(res.passed, res.failures)
+
+        bad = dict(good, failed_units=["sddm.service"], root_grew=False)
+        res_bad = evaluate_boot_report(
+            bad,
+            expect_root_uuid="44444444-4444-4444-8444-444444444444",
+            expect_boot_uuid="33333333-3333-4333-8333-333333333333",
+            expect_esp_serial="ABCD-1234",
+            boot_num=1,
+            budget_seconds=240,
+        )
+        self.assertFalse(res_bad.passed)
+        self.assertEqual(len(res_bad.failures), 2)
+
+        text_oobe = dict(
+            good,
+            graphical_target_active=False,
+            display_manager_active=False,
+            oobe_mode="text",
+            oobe_ready=True,
+        )
+        res_text = evaluate_boot_report(
+            text_oobe,
+            expect_root_uuid="44444444-4444-4444-8444-444444444444",
+            expect_boot_uuid="33333333-3333-4333-8333-333333333333",
+            expect_esp_serial="ABCD-1234",
+            boot_num=1,
+            budget_seconds=240,
+        )
+        self.assertTrue(res_text.passed, res_text.failures)
+
+    def test_matrix_markdown(self) -> None:
+        md = format_matrix_markdown(
+            [
+                {
+                    "mode": "vm",
+                    "profile": "debian-kde",
+                    "release_tag": "payload-debian-kde-50585831965",
+                    "passed": True,
+                    "phases": {
+                        "boot1": {"passed": True, "acceleration": "tcg", "unique_nonblank_frames": 4, "report": {"boot_seconds": 95.2, "page_size": 16384, "kernel_release": "7.3.0-10-aurora"}},
+                        "boot2": {"passed": True, "report": {"boot_seconds": 31.0}},
+                        "powercut_changing_fsid_v2": {"passed": True, "report": {"boot_seconds": 88.1}},
+                    },
+                }
+            ]
+        )
+        self.assertIn("| `debian-kde` |", md)
+        self.assertIn("**PASS**", md)
+        self.assertIn("16K", md)
+
+
+class RootFileLabelTests(unittest.TestCase):
+    """--root-file keeps the image's SELinux label, or enforcing systemd refuses the file."""
+
+    def _copy(self, labels: dict[str, str], dest: str = "/usr/libexec/tool") -> list[list[str]]:
+        from unittest import mock
+
+        from qa.firstboot import payload
+
+        calls: list[list[str]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            mnt = Path(tmp) / "mnt"
+            (mnt / "root/usr/lib").mkdir(parents=True)
+            (mnt / "root/usr/lib/os-release").write_text("ID=test\n")
+            (mnt / "root/usr/libexec").mkdir()
+            src = Path(tmp) / "tool"
+            src.write_text("#!/bin/sh\n")
+
+            def fake(cmd, **_kw):
+                calls.append(list(cmd))
+                out = ""
+                if cmd[0] == "blkid":
+                    out = "btrfs\n"
+                elif cmd[0] == "getfattr":
+                    label = labels.get(str(Path(cmd[-1]).relative_to(mnt)))
+                    out = f"# file: x\nsecurity.selinux={label}\n" if label else ""
+                return subprocess.CompletedProcess(cmd, 0, out, "")
+
+            with mock.patch.object(payload, "run_cmd", fake):
+                payload._copy_root_files("/dev/x3", mnt, [(dest, src)])
+        return calls
+
+    def test_replaced_file_keeps_its_label_after_the_copy(self) -> None:
+        calls = self._copy({"root/usr/libexec/tool": "0sFILE", "root/usr/libexec": "0sDIR"})
+        names = [c[0] for c in calls]
+        self.assertGreater(names.index("setfattr"), names.index("install"))
+        self.assertIn("0sFILE", next(c for c in calls if c[0] == "setfattr"))
+
+    def test_new_file_takes_its_directory_label(self) -> None:
+        calls = self._copy({"root/usr/libexec": "0sDIR"})
+        self.assertIn("0sDIR", next(c for c in calls if c[0] == "setfattr"))
+
+    def test_missing_folders_are_created_with_their_parents_label(self) -> None:
+        calls = self._copy({"root/usr/lib": "0sLIB"}, "/usr/lib/x.service.d/10-probe.conf")
+        made = [c for c in calls if c[:2] == ["install", "-d"]]
+        self.assertEqual([Path(c[-1]).name for c in made], ["x.service.d"])
+        labelled = [c for c in calls if c[0] == "setfattr"]
+        self.assertTrue(labelled and "0sLIB" in labelled[0] and labelled[0][-1].endswith("x.service.d"))
+        deep = self._copy({}, "/usr/lib/a/b/file")
+        self.assertEqual([Path(c[-1]).name for c in deep if c[:2] == ["install", "-d"]], ["a", "b"])
+
+    def test_image_without_labels_is_left_alone(self) -> None:
+        self.assertNotIn("setfattr", [c[0] for c in self._copy({})])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class CatalogSelectionTests(unittest.TestCase):
+    """Without --tag the VM leg tests what the channel catalog serves."""
+
+    REPO = "aurora-silicon/debian-aurora"
+    URL = "https://github.com/aurora-silicon/debian-aurora/releases/download/{}/x.zip"
+
+    def _catalog(self, *tags: str, channel: str = "testing", status: str = "enabled") -> dict:
+        return {
+            "channel": channel,
+            "models": [
+                {"status": status, "payloadArtifact": {"sourceURL": self.URL.format(t)}} for t in tags
+            ],
+        }
+
+    def test_paths(self) -> None:
+        self.assertEqual(catalog_path("debian-kde", "testing"), "site/installer/Profiles/debian-kde/catalog.json")
+        self.assertEqual(
+            catalog_path("debian-kde", "rc"), "site/installer/Profiles/debian-kde/channels/rc/catalog.json"
+        )
+        with self.assertRaises(ValueError):
+            catalog_path("debian-kde", "edge")
+
+    def test_single_tag(self) -> None:
+        tag = "payload-debian-minimal-50602329423"
+        cat = self._catalog(tag, tag)
+        self.assertEqual(tag_from_catalog(cat, self.REPO, "debian-minimal", "testing"), tag)
+
+    def test_refusals(self) -> None:
+        a, b = "payload-debian-minimal-1", "payload-debian-minimal-2"
+        cases = [
+            self._catalog(a, b),  # mixed tags
+            self._catalog(a, channel="rc"),  # wrong channel
+            self._catalog(a, status="disabled"),  # nothing enabled
+            self._catalog("payload-debian-kde-1"),  # another profile's payload
+        ]
+        for cat in cases:
+            with self.assertRaises(RuntimeError):
+                tag_from_catalog(cat, self.REPO, "debian-minimal", "testing")
+        other = {"channel": "testing", "models": [
+            {"status": "enabled", "payloadArtifact": {"sourceURL": "https://example.org/a/b.zip"}}]}
+        with self.assertRaises(RuntimeError):
+            tag_from_catalog(other, self.REPO, "debian-minimal", "testing")
+
+
+class WorkflowProfilesTests(unittest.TestCase):
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/firstboot-qa.yml"
+
+    def test_payload_profiles_have_separate_concurrency_groups(self) -> None:
+        # A matrix calls the workflow once per profile with the same github.run_id.
+        block = self.workflow.read_text().split("\nconcurrency:", 1)[1].split("\njobs:", 1)[0]
+        group = next(line for line in block.splitlines() if line.strip().startswith("group:"))
+        self.assertIn("github.run_id", group)
+        self.assertIn("${{ inputs.profile }}", group)
+        self.assertIn("github.event.pull_request.number", group)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", block)
+
+    def test_dispatch_options_match_known_profiles(self) -> None:
+        from qa.firstboot.payload import KNOWN_PROFILES
+
+        text = self.workflow.read_text()
+        block = text.split("workflow_dispatch:", 1)[1].split("options:", 1)[1].split("default:", 1)[0]
+        options = [line.strip()[2:] for line in block.splitlines() if line.strip().startswith("- ")]
+        self.assertEqual(sorted(options), sorted(KNOWN_PROFILES))
+
+
+class HardwareSshResilienceTests(unittest.TestCase):
+    def test_sudo_ssh_prepends_sbin_to_path(self) -> None:
+        from unittest import mock
+
+        from qa.firstboot.hw_runner import _ssh
+
+        seen: list[str] = []
+
+        def fake_run(cmd, *, input, text, stdout, stderr, check, timeout):
+            seen.append(input)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch("qa.firstboot.hw_runner.subprocess.run", side_effect=fake_run):
+            _ssh("lab-host", "grub-reboot entry", sudo=True)
+            _ssh("lab-host", "uname -r", sudo=False)
+
+        self.assertTrue(seen[0].startswith('export PATH="/usr/sbin:/sbin:$PATH"\n'))
+        self.assertIn("grub-reboot entry", seen[0])
+        self.assertEqual(seen[1], "uname -r")
+
+    def test_wait_return_survives_ssh_timeout(self) -> None:
+        from unittest import mock
+
+        from qa.firstboot.hw_runner import _wait_return_to_production
+
+        calls = 0
+
+        def fake_ssh(host, remote_cmd, *, timeout=60, check=True, sudo=True):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise subprocess.TimeoutExpired(["ssh", host], timeout)
+            out = "boot_id=new-id\nuname=7.4.0-aurora\nsaved=0\nnext=\nselinux=none\nfailed=0\n"
+            return subprocess.CompletedProcess(["ssh", host], 0, out, "")
+
+        with (
+            mock.patch("qa.firstboot.hw_runner._ssh", side_effect=fake_ssh),
+            mock.patch("qa.firstboot.hw_runner.time.sleep"),
+        ):
+            state = _wait_return_to_production("lab-host", "old-id", "7.4.0-aurora", timeout_sec=60)
+
+        self.assertEqual(calls, 2)
+        self.assertEqual(state["boot_id"], "new-id")
+        self.assertEqual(state["uname"], "7.4.0-aurora")

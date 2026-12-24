@@ -135,7 +135,7 @@ def _event_sha256(event: dict[str, Any]) -> str | None:
 
 def _pcr_hex(pcrs: dict[str, Any], index: int) -> str | None:
     raw = pcrs.get(str(index), pcrs.get(index))
-    if isinstance(raw, int):
+    if type(raw) is int:
         if raw < 0 or raw >= (1 << 256):
             return None
         return f"{raw:064x}"
@@ -220,6 +220,8 @@ def evaluate_parsed_bootlog(refstate: Any, parsed_log: Any) -> str:
     sb_verified_count = 0
     db_auth_event_digests: list[str] = []
     db_der_digests: list[str] = []
+    pcr0_separator_count = 0
+    pcr1_separator_count = 0
     pcr7_separator_count = 0
 
     for idx, ev in enumerate(events[2:], start=2):
@@ -241,13 +243,25 @@ def evaluate_parsed_bootlog(refstate: Any, parsed_log: Any) -> str:
         if etype == "EV_SEPARATOR":
             if dig != ZERO_SEPARATOR_SHA256:
                 return f"unexpected PCR{pcr} EV_SEPARATOR digest: {dig}"
-            if pcr == 7:
+            if pcr == 0:
+                pcr0_separator_count += 1
+            elif pcr == 1:
+                pcr1_separator_count += 1
+            elif pcr == 7:
                 pcr7_separator_count += 1
             continue
 
         if pcr == 0 and etype == "EV_S_CRTM_CONTENTS":
+            if pcr0_separator_count > 0:
+                return "late PCR0 CRTM measurement after PCR0 separator"
+            if uboot_digests:
+                return "PCR0 CRTM measurement recorded after U-Boot BLOB2"
             crtm_digests.append(dig)
         elif pcr == 0 and etype == "EV_EFI_PLATFORM_FIRMWARE_BLOB2":
+            if pcr0_separator_count > 0:
+                return "late U-Boot BLOB2 measurement after PCR0 separator"
+            if len(crtm_digests) != 2:
+                return "U-Boot BLOB2 recorded before both PCR0 CRTM measurements"
             evdata = ev.get("Event")
             if isinstance(evdata, dict) and "BlobDescription" in evdata:
                 desc = str(evdata["BlobDescription"]).lower()
@@ -255,6 +269,8 @@ def evaluate_parsed_bootlog(refstate: Any, parsed_log: Any) -> str:
                     return f"unexpected PCR0 BLOB2 description: {desc!r}"
             uboot_digests.append(dig)
         elif pcr == 1 and etype == "EV_PLATFORM_CONFIG_FLAGS":
+            if pcr1_separator_count > 0:
+                return "late Device Tree measurement after PCR1 separator"
             dt_digests.append(dig)
         elif pcr == 4 and etype == "EV_EFI_BOOT_SERVICES_APPLICATION":
             uki_digests.append(dig)
@@ -331,14 +347,14 @@ def evaluate_parsed_bootlog(refstate: Any, parsed_log: Any) -> str:
 
 def refstate_from_release(release_dir: Path, *, db_authority: str | None = None) -> dict[str, str]:
     """Build a Keylime AuroraPolicy refstate from a verified Aurora signed CoRIM directory."""
-    manifest = json.loads((release_dir / "manifest.json").read_bytes())
+    manifest = ref.json_object((release_dir / "manifest.json").read_bytes())
     publisher = (release_dir / "publisher.pem").read_bytes()
     corim = (release_dir / "release.cbor").read_bytes()
     values = ref.check(manifest, publisher, corim)
     profile_uri = ref.profile(values)
     ref.require(profile_uri in ref.COMBINED_PROFILES, "Keylime AuroraPolicy requires a combined-log profile")
 
-    policy = json.loads((release_dir / "policy.json").read_bytes())
+    policy = ref.json_object((release_dir / "policy.json").read_bytes())
     ref.require(
         isinstance(policy, dict) and set(policy) == {"stage1-coih-sha256", "device-tree"},
         "combined log policy",
@@ -417,8 +433,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(refstate_from_release(args.release_dir, db_authority=args.db_authority), indent=2))
         return 0
     reason = evaluate_parsed_bootlog(
-        json.loads(args.refstate.read_bytes()),
-        json.loads(args.parsed_log.read_bytes()),
+        ref.json_object(args.refstate.read_bytes()),
+        ref.json_object(args.parsed_log.read_bytes()),
     )
     if reason:
         print(json.dumps({"verdict": "REJECT", "reason": reason}))

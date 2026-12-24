@@ -274,6 +274,15 @@ def _reject_json_constant(val: str) -> Any:
     raise ValueError(f"Non-standard JSON constant {val!r} is not permitted")
 
 
+def _reject_duplicate_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"Duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -902,7 +911,11 @@ def load_trust_anchors(source: TrustAnchorSource) -> Dict[str, TrustAnchor]:
 
     if path.is_file():
         if path.suffix.lower() == ".json":
-            data = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+            data = json.loads(
+                path.read_text(encoding="utf-8"),
+                object_pairs_hook=_reject_duplicate_json_keys,
+                parse_constant=_reject_json_constant,
+            )
             if not isinstance(data, dict):
                 raise ValueError(f"Trust anchor JSON must be an object: {path}")
             table = data["roots"] if "roots" in data and isinstance(data["roots"], dict) else data
@@ -2005,6 +2018,48 @@ def verify_im4m(
     return parsed, chain_res, sig_ok, errors
 
 
+# Allow room for Aura's 128 MiB execute window, 16 MiB slot and alignment.
+_MAX_STAGE1_UNCOMPRESSED_SIZE = 256 << 20
+
+
+def _validate_im4p_tail(tail: List[Asn1Node], info: Dict[str, Any]) -> None:
+    if not tail:
+        return
+    if tail[0].raw[0] != 0x30:
+        raise DerError("Expected IM4P compression or PAYP SEQUENCE")
+    fields = tail[0].children()
+    if len(fields) != 2:
+        raise DerError("IM4P compression or PAYP must have two fields")
+
+    compressed = fields[0].raw[0] == 0x02
+    if compressed:
+        if fields[0].raw != encode_der_int(1) or fields[1].raw[0] != 0x02:
+            raise DerError("Expected IM4P compression algorithm 1 and INTEGER size")
+        if len(fields[1].value) > 4:
+            raise DerError("IM4P uncompressed size exceeds 32 bits")
+        size = fields[1].as_uint()
+        if not 0 < size <= _MAX_STAGE1_UNCOMPRESSED_SIZE:
+            raise DerError("IM4P uncompressed size out of range")
+        info["im4p_uncompressed_size"] = size
+        if len(tail) == 1:
+            return
+        if tail[1].raw[0] != 0xA0:
+            raise DerError("Compressed IM4P requires explicit [0] around PAYP")
+        payp = parse_der(tail[1].value)  # exactly one enclosed object
+        if payp.raw[0] != 0x30:
+            raise DerError("Expected PAYP SEQUENCE inside [0]")
+        fields = payp.children()
+    elif len(tail) != 1:
+        raise DerError("Unexpected element after bare PAYP")
+
+    if len(fields) != 2 or fields[0].raw[0] != 0x16 or fields[0].value != b"PAYP":
+        raise DerError("Expected canonical PAYP SEQUENCE")
+    props = _decode_4cc_dict(fields[1])
+    if compressed and any(not _is_strict_int(v) or v < 0 for v in props.values()):
+        raise DerError("Expected unsigned INTEGER properties in compressed IM4P PAYP")
+    info["has_payp"] = True
+
+
 def verify_im4p_stage1_digest(
     im4p_prefix: bytes,
     approved_stage1_macho: bytes,
@@ -2012,7 +2067,8 @@ def verify_im4p_stage1_digest(
     expected_fuos_dgst_hex: str,
 ) -> Tuple[bool, Dict[str, Any], List[str]]:
     """Verify SHA-384(im4p_prefix || approved_stage1_macho || im4p_payp) == fuos.DGST
-    and validate that the reassembled blob is a strictly well-formed IM4P 'fuos' SEQUENCE."""
+    and validate the IM4P 'fuos' framing. For compressed objects the approved
+    bytes are the exact LZFSE stream. No decoding or recompression is performed."""
     errors: List[str] = []
     info: Dict[str, Any] = {}
     full_im4p = im4p_prefix + approved_stage1_macho + im4p_payp
@@ -2026,8 +2082,8 @@ def verify_im4p_stage1_digest(
             errors.append("Reassembled IM4P is not a DER SEQUENCE")
         else:
             ch = seq.children()
-            if len(ch) not in (4, 5):
-                errors.append(f"IM4P must contain 4 or 5 elements (got {len(ch)})")
+            if len(ch) not in (4, 5, 6):
+                errors.append(f"IM4P must contain 4 to 6 elements (got {len(ch)})")
             else:
                 for idx, field_name in ((0, "magic"), (1, "type"), (2, "description")):
                     if ch[idx].tag_class != 0 or ch[idx].constructed or ch[idx].tag != 0x16:
@@ -2036,7 +2092,9 @@ def verify_im4p_stage1_digest(
                     errors.append(f"IM4P magic mismatch: {ch[0].value!r}")
                 if ch[1].value != b"fuos":
                     errors.append(f"IM4P type expected 'fuos', got {ch[1].value!r}")
-                info["im4p_description"] = ch[2].value.decode("ascii", errors="replace")
+                if not ch[2].value.isascii():
+                    raise DerError("Non-ASCII IM4P description")
+                info["im4p_description"] = ch[2].value.decode("ascii")
                 if (
                     ch[3].tag_class != 0
                     or ch[3].constructed
@@ -2044,30 +2102,9 @@ def verify_im4p_stage1_digest(
                     or not hmac.compare_digest(ch[3].value, approved_stage1_macho)
                 ):
                     errors.append("IM4P payload OCTET STRING does not match approved_stage1_macho")
-                if len(ch) == 5:
-                    opt = ch[4]
-                    if opt.tag_class != 0 or not opt.constructed or opt.tag != 0x10:
-                        errors.append("IM4P optional 5th element must be a PAYP DER SEQUENCE")
-                    else:
-                        payp_ch = opt.children()
-                        if (
-                            len(payp_ch) != 2
-                            or payp_ch[0].tag_class != 0
-                            or payp_ch[0].constructed
-                            or payp_ch[0].tag != 0x16
-                            or payp_ch[0].value != b"PAYP"
-                            or payp_ch[1].tag_class != 0
-                            or not payp_ch[1].constructed
-                            or payp_ch[1].tag != 0x11
-                        ):
-                            errors.append(
-                                "IM4P optional 5th element must be canonical PAYP SEQUENCE { IA5String('PAYP'), SET } "
-                                "(KBAG or unknown elements are rejected)"
-                            )
-                        else:
-                            # Strictly DER-parse the PAYP property SET so corrupt/trailing payloads fail closed
-                            _decode_4cc_dict(payp_ch[1])
-                            info["has_payp"] = True
+                if not approved_stage1_macho or len(im4p_payp) != sum(len(n.raw) for n in ch[4:]):
+                    raise DerError("Invalid IM4P payload boundary")
+                _validate_im4p_tail(ch[4:], info)
     except DerError as e:
         errors.append(f"IM4P framing validation failed: {e}")
 
@@ -3815,8 +3852,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_full.add_argument("--lpol", type=Path, required=True, help="LocalPolicy IM4M")
     p_full.add_argument("--fuos", type=Path, default=None, help="Optional fuos.im4m (pair with --im4p-prefix & --stage1)")
     p_full.add_argument("--im4p-prefix", type=Path, default=None)
-    p_full.add_argument("--stage1", type=Path, default=None, help="Approved official Stage 1 Mach-O")
-    p_full.add_argument("--im4p-payp", type=Path, default=None)
+    p_full.add_argument("--stage1", type=Path, default=None, help="Approved Stage 1 payload (Mach-O or exact LZFSE stream)")
+    p_full.add_argument("--im4p-payp", type=Path, default=None,
+                        help="Complete DER suffix after the payload, including compression metadata")
     p_full.add_argument("--expected-coih-hex", default=None, help="Expected LocalPolicy.MANP.coih SHA-384 hex")
     p_full.add_argument("--expected-ecid", default=None, help="Expected device ECID (hex, e.g. 0x...)")
     p_full.add_argument("--allow-expired-leaf", action="store_true", help="Allow expired device leaf cert")
