@@ -642,6 +642,75 @@ class ReceiptTests(unittest.TestCase):
         small = evaluate_boot_report({**rep, "root_size_bytes": rep["orig_root_bytes"]}, **kw)
         self.assertTrue(any("did not grow" in f for f in small.failures))
 
+    def test_shell_fallback_emits_install_ids_oobe_and_unit_results(self) -> None:
+        import json
+        import re
+        import subprocess
+        from qa.firstboot.assertions import evaluate_boot_report
+        from qa.firstboot.overlay import COLLECTOR_SH
+
+        match = re.search(
+            r'(?ms)^else\n(.*?)\nfi\n\n# Persist artifacts',
+            COLLECTOR_SH,
+        )
+        self.assertIsNotNone(match, "shell fallback block not found in COLLECTOR_SH")
+        fallback_body = match.group(1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_env = {
+                "PATH": "/usr/bin:/bin",
+                "OUT_DIR": tmp,
+                "BOOT_NUM": "1",
+                "WATCHDOG_MODE": "0",
+                "BOOT_SECS": "10.13",
+                "KERNEL_REL": "7.3.0-ecd83d78d58a",
+                "PAGE_SIZE": "16384",
+                "ROOT_UUID": "2b089422-ece4-4830-8908-eddbf5648de6",
+                "BOOT_UUID": "17898873-92fa-4650-9480-182c8386089b",
+                "ESP_SERIAL": "A51F-A2D4",
+                "ROOT_BYTES": "13412335616",
+                "ORIG_ROOT_BYTES": "11264851968",
+                "INITRD_ROOT_RESULT": "success",
+                "FB_RESULT": "success",
+                "OOBE_MODE": "text",
+                "OOBE_READY": "1",
+                "IDS_APPLIED": "boot_uuid=17898873-92fa-4650-9480-182c8386089b;root_uuid=2b089422-ece4-4830-8908-eddbf5648de6",
+                "IDS_CHANGED_EXISTS": "no",
+                "G_STATE": "inactive",
+                "DM_STATE": "inactive",
+                "FAILED_UNITS": "",
+                "PLYMOUTH_SEEN": "1",
+                "NET_ROUTE": "default via 10.1.1.1",
+                "NET_ADDRS": "end0=10.1.1.36/24",
+                "NET_MANAGER": "NetworkManager",
+                "NET_IFACES": "end0,wld0",
+            }
+            subprocess.run(["sh", "-eu", "-c", fallback_body], env=base_env, check=True)
+            report = json.loads((Path(tmp) / "qa-report.json").read_text())
+            kw = dict(
+                expect_root_uuid="2b089422-ece4-4830-8908-eddbf5648de6",
+                expect_boot_uuid="17898873-92fa-4650-9480-182c8386089b",
+                expect_esp_serial="A51F-A2D4",
+                boot_num=1,
+                budget_seconds=240,
+                require_ids_applied=True,
+                require_graphical=True,
+                require_network=True,
+            )
+            res = evaluate_boot_report(report, **kw)
+            self.assertTrue(res.passed, res.failures)
+            self.assertFalse(report["ids_changed_pending"])
+
+            # Missing install-ids.applied and failed aurora-firstboot must still fail.
+            bad_env = dict(base_env, IDS_APPLIED="", FB_RESULT="exit-code", IDS_CHANGED_EXISTS="yes")
+            subprocess.run(["sh", "-eu", "-c", fallback_body], env=bad_env, check=True)
+            bad_report = json.loads((Path(tmp) / "qa-report.json").read_text())
+            bad_res = evaluate_boot_report(bad_report, **kw)
+            self.assertFalse(bad_res.passed)
+            self.assertTrue(any("install-ids.applied" in f for f in bad_res.failures))
+            self.assertTrue(any("aurora-firstboot.service" in f for f in bad_res.failures))
+            self.assertTrue(bad_report["ids_changed_pending"])
+
 
 class BootConfigParserTests(unittest.TestCase):
     def test_parse_bls_entry(self) -> None:
