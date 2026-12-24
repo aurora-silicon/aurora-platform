@@ -372,6 +372,21 @@ aurora_sep_open() {
   omarchy_mac_encrypt_point_sysroot
 }
 
+# The keyboard chosen in the first setup, where the initrd is built without it
+# (NixOS, note_boot_keymap in aurora-firstboot). The prompt takes keys from the
+# console there. systemd-vconsole-setup leaves a console with a splash alone, so
+# load the keymap directly. One that doesn't load leaves the initrd's own.
+aurora_load_boot_keymap() {
+  local note=$BOOT_MNT/omarchy/keymap size
+  [[ -f $note && ! -L $note ]] || return 0
+  size=$(stat -c %s "$note") && (( size > 0 && size < 262144 )) || return 0
+  if "${AURORA_LOADKEYS:-loadkeys}" -C "${AURORA_KEYMAP_CONSOLE:-/dev/tty0}" -u "$note" >/dev/null; then
+    omarchy_mac_encrypt_say 'the disk password prompt uses the keyboard chosen in the first setup'
+  else
+    omarchy_mac_encrypt_say 'could not load the keyboard chosen in the first setup'
+  fi
+}
+
 omarchy_mac_encrypt_open_continue() {
   if [[ $STATE_PHASE == encrypted ]]; then
     omarchy_mac_encrypt_require_key
@@ -389,6 +404,7 @@ omarchy_mac_encrypt_open_continue() {
       return
     fi
   fi
+  aurora_load_boot_keymap
   if aurora_sep_sealed; then
     aurora_sep_open
     return

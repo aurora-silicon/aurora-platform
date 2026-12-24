@@ -1056,13 +1056,40 @@ rebuild_initrds() {
   fi
 }
 
+# NixOS builds its initrd from the configuration, and the owner can't rebuild it
+# in the first setup. Its prompt takes keys from the console, so leave a console
+# keymap of the desktop's layout on Boot; aurora-initrd-root loads it before it
+# asks. ckbcomp computes it from XKB: the console's own keymaps differ, "de" has
+# a backslash for sharp s. A layout from the configuration (/etc/aurora/keyboard)
+# is in the initrd already.
+note_boot_keymap() {
+  local note=$boot_dir/omarchy/keymap options
+  if [[ -f $declared_keyboard ]] || ! desktop_keyboard || [[ $kb_layout == us && -z $kb_variant ]]; then
+    [[ -e $note ]] || return 0
+    rm -f -- "$note" && sync "$boot_dir/omarchy"
+    return
+  fi
+  options=$(setting "$vconsole_conf" XKBOPTIONS)
+  "${AURORA_CKBCOMP:-ckbcomp}" -model pc105 -layout "$kb_layout" -variant "$kb_variant" \
+    ${options:+-option "$options"} > "$note.new" && grep -q '^keycode' "$note.new" || { rm -f -- "$note.new"; return 1; }
+  if [[ ! -L $note && -f $note ]] && cmp -s -- "$note.new" "$note"; then
+    rm -f -- "$note.new"
+    return 0
+  fi
+  sync "$note.new" && mv -f "$note.new" "$note" && sync "$boot_dir/omarchy" || return 1
+  log "the disk password prompt will use the keyboard $kb_layout${kb_variant:+ $kb_variant}"
+}
+
 # Rebuild the initrds when the keyboard they carry is not the system's, and
 # read them back. Status 1: the prompt still has another keyboard. With
 # "certain", initrds that can't be read are rebuilt too.
-# NixOS builds its initrd from its configuration.
 prompt_follows_keyboard() {
   local wanted status=0
-  [[ ! -e ${nixos_marker:-/etc/NIXOS} ]] || return 0
+  if [[ -e ${nixos_marker:-/etc/NIXOS} ]]; then
+    note_boot_keymap && return 0
+    warn 'could not leave the keyboard for the disk password prompt on Boot'
+    return 1
+  fi
   exec 8> "$run_dir/aurora-initrd-keymap.lock" || return 1
   flock 8 || { exec 8>&-; return 1; }
   wanted=$(keyboard_settings < <(cat -- "$(prompt_keyboard_file)" 2>/dev/null))
