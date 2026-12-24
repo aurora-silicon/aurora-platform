@@ -241,6 +241,7 @@ class KeyboardTests(unittest.TestCase):
                 result = subprocess.run(['bash', '-c', f"""
                     set -euo pipefail
                     AURORA_DEBIAN_KEYBOARD={temporary}/keyboard; AURORA_VCONSOLE_CONF={temporary}/vconsole.conf
+                    PATH=/nonexistent  # Debian's start image has no tail, for one
                     {prompt}
                     aurora_unlock_prompt"""], capture_output=True, text=True)
                 self.assertEqual((result.stdout, result.returncode), (expected, 0), result.stderr)

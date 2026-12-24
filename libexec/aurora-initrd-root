@@ -375,10 +375,14 @@ aurora_sep_open() {
 # Name a keyboard other than US in the prompt: the characters are not shown, and
 # the start files may have got another keyboard with the last update.
 aurora_unlock_prompt() {
-  local file layout=''
+  # Plain bash: the start image has only the tools the hooks name.
+  local file key value layout=''
   for file in "${AURORA_DEBIAN_KEYBOARD:-/etc/default/keyboard}" "${AURORA_VCONSOLE_CONF:-/etc/vconsole.conf}"; do
     [[ -f $file && -z $layout ]] || continue
-    layout=$(sed -n 's/^[[:space:]]*XKBLAYOUT=//p' "$file" | tail -n 1 | tr -d "\"'") || layout=''
+    while IFS='=' read -r key value || [[ -n $key ]]; do
+      [[ $key != XKBLAYOUT ]] || layout=$value
+    done < "$file"
+    layout=${layout//[\"\']/}
   done
   layout=${layout%%,*}
   if [[ $layout =~ ^[a-z]{2,8}$ && $layout != us ]]; then
