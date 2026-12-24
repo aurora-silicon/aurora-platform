@@ -268,21 +268,28 @@ def atomic_copy(src, dst, mode=0o644):
 
 
 def replace_loader(src, dst):
-    # VFAT dirties the moved inode at its new directory slot. A directory
-    # fsync alone can leave that slot pointing at the previous, freed chain.
-    # Keep the old file allocated until the new slot is written back.
+    # Keep the old file allocated until both the directory entry and the moved
+    # inode are on disk: on VFAT, the old directory entry could otherwise point
+    # at freed clusters. Sync the directory before the moved inode so src's old
+    # name is gone on disk before dst points at its clusters; two names for one
+    # cluster chain would let a later run overwrite the live boot file.
     with open(src, 'rb') as staged:
+        previous = None
+        directory = None
         try:
-            previous = os.open(dst, os.O_PATH | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            previous = None
-        try:
+            try:
+                previous = os.open(dst, os.O_PATH | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                pass
+            directory = os.open(os.path.dirname(dst) or '.', os.O_RDONLY | os.O_DIRECTORY)
             os.replace(src, dst)
+            os.fsync(directory)
             os.fsync(staged.fileno())
         finally:
+            if directory is not None:
+                os.close(directory)
             if previous is not None:
                 os.close(previous)
-    sync_directory(os.path.dirname(dst) or '.')
 
 
 def sync_directory(d):
@@ -1054,8 +1061,7 @@ def cmd_uki_build(sysobj, cfg, args):
         os.chmod(final, 0o600 if retained else 0o644)
 
         def publish():
-            os.replace(final, out)
-            fsync_dir(outdir)
+            replace_loader(final, out)
         # The first pin is committed only now, with a UKI that carries it ready to go in.
         vendorfw_commit_and_publish(sysobj, cfg, binding, needs_pin, publish)
     finally:
@@ -1834,7 +1840,7 @@ def cmd_stage2_sign(sysobj, cfg, args):
         if unchanged:
             print(f'{p}: already signed with this key (key id {trailer_key_id(out)}, secver {secver})')
             continue
-        atomic_write(p, out, 0o644)
+        atomic_write(p, out, 0o644, loader=True)
         print(f'{p}: signed, key id {trailer_key_id(out)}, secver {secver}, sha256 {hashlib.sha256(out).hexdigest()}')
     return 0
 

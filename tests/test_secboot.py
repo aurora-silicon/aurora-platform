@@ -1,9 +1,11 @@
+import contextlib
 import errno
 import gzip
 import hashlib
 import importlib.machinery
 import importlib.util
 import inspect
+import io
 import json
 import os
 from pathlib import Path
@@ -995,7 +997,16 @@ class VendorFirmwareTests(TempCase):
 
 
 class LoaderDurabilityTests(TempCase):
-    def test_loader_syncs_the_moved_inode_before_directory(self):
+    def _held_inodes(self):
+        held = []
+        for name in os.listdir('/proc/self/fd'):
+            try:
+                held.append(os.fstat(int(name)).st_ino)
+            except OSError:
+                pass
+        return held
+
+    def test_loader_syncs_directory_before_moved_inode(self):
         src = Path(self.tmp) / 'new'
         dst = Path(self.tmp) / 'loader'
         src.write_bytes(b'new')
@@ -1007,17 +1018,12 @@ class LoaderDurabilityTests(TempCase):
         def record(fd):
             st = os.fstat(fd)
             if stat.S_ISDIR(st.st_mode):
+                # The previous file must still be held open while the directory
+                # entry and moved inode are written back to VFAT.
+                self.assertIn(old, self._held_inodes())
                 order.append('directory')
             elif st.st_ino == dst.stat().st_ino:
-                # The previous file must still have an open reference while
-                # the moved inode is written back to its new FAT slot.
-                held = []
-                for name in os.listdir('/proc/self/fd'):
-                    try:
-                        held.append(os.fstat(int(name)).st_ino)
-                    except OSError:
-                        pass
-                self.assertIn(old, held)
+                self.assertIn(old, self._held_inodes())
                 order.append('installed')
             else:
                 order.append('staged')
@@ -1025,8 +1031,95 @@ class LoaderDurabilityTests(TempCase):
 
         with mock.patch.object(sb.os, 'fsync', side_effect=record):
             sb.atomic_copy(str(src), str(dst))
-        self.assertEqual(order, ['staged', 'installed', 'directory'])
+        self.assertEqual(order, ['staged', 'directory', 'installed'])
         self.assertEqual(dst.read_bytes(), b'new')
+
+    def test_replace_loader_creates_missing_target_in_sync_order(self):
+        src = Path(self.tmp) / 'staged'
+        dst = Path(self.tmp) / 'fresh'
+        src.write_bytes(b'fresh-loader')
+        order = []
+        sync = os.fsync
+
+        def record(fd):
+            st = os.fstat(fd)
+            order.append('directory' if stat.S_ISDIR(st.st_mode) else 'installed')
+            sync(fd)
+
+        with mock.patch.object(sb.os, 'fsync', side_effect=record):
+            sb.replace_loader(str(src), str(dst))
+        self.assertEqual(order, ['directory', 'installed'])
+        self.assertEqual(dst.read_bytes(), b'fresh-loader')
+        self.assertFalse(src.exists())
+
+    def test_uki_build_replaces_existing_uki_in_loader_sync_order(self):
+        fx = self.fixture()
+        fx.run('keys', 'create')
+        fx.run('uki', 'build', KVER)
+        out = fx.uki()
+        old = out.stat().st_ino
+        system = sb.System(str(fx.root))
+        args = sb.parser().parse_args(['uki', 'build', KVER, '--no-sign'])
+        order = []
+        sync = os.fsync
+
+        def record(fd):
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                if st.st_ino == out.parent.stat().st_ino:
+                    self.assertIn(old, self._held_inodes())
+                    order.append('directory')
+            elif st.st_ino == out.stat().st_ino:
+                self.assertIn(old, self._held_inodes())
+                order.append('installed')
+            else:
+                order.append('staged')
+            sync(fd)
+
+        with mock.patch.dict(os.environ, fx.env, clear=True), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             contextlib.redirect_stderr(io.StringIO()):
+            with mock.patch.object(sb.os, 'fsync', side_effect=record):
+                rc = sb.cmd_uki_build(system, system.config(), args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(order[-3:], ['staged', 'directory', 'installed'])
+
+    def test_stage2_sign_replaces_stage2_in_loader_sync_order(self):
+        fx = self.fixture()
+        fx.run('keys', 'create')
+        target = fx.esp / 'm1n1/boot.bin'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(stage2_image())
+        old = target.stat().st_ino
+        system = sb.System(str(fx.root))
+        args = sb.parser().parse_args(['stage2', 'sign', '--path', str(target)])
+        order = []
+        sync = os.fsync
+
+        def record(fd):
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                if st.st_ino == target.parent.stat().st_ino:
+                    self.assertIn(old, self._held_inodes())
+                    order.append('directory')
+            elif st.st_ino == target.stat().st_ino:
+                self.assertIn(old, self._held_inodes())
+                order.append('installed')
+            else:
+                order.append('staged')
+            sync(fd)
+
+        with mock.patch.dict(os.environ, fx.env, clear=True), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             contextlib.redirect_stderr(io.StringIO()):
+            with mock.patch.object(sb, 'sign_stage2_bytes', side_effect=lambda s, c, a, d, k, v: d + b'SIGNED'), \
+                 mock.patch.object(sb, 'check_stage2_update', return_value=None), \
+                 mock.patch.object(sb, 'trailer_key_id', return_value='deadbeef'), \
+                 mock.patch.object(sb.os, 'fsync', side_effect=record):
+                rc = sb.cmd_stage2_sign(system, system.config(), args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(order, ['staged', 'directory', 'installed'])
+        self.assertTrue(target.read_bytes().endswith(b'SIGNED'))
 
     def test_loader_does_not_report_success_on_sync_error(self):
         for failure in ('file', 'directory'):
