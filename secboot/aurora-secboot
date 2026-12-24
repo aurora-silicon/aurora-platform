@@ -1370,14 +1370,16 @@ def dt_str(sysobj, rel):
 
 
 def soc(sysobj):
-    """(chip id, board) from the device tree root compatible, e.g. (0x8132, 'j713')."""
+    """(chip id, board) from the device tree root compatible, e.g. (0x8132, 'j713') or (0x6050, 'k114s')."""
     raw = dt_read(sysobj, '/compatible') or b''
     chip, board = None, None
     for c in raw.split(b'\0'):
         m = re.fullmatch(rb'apple,t([0-9a-f]{4})', c)
-        if m and chip is None:
-            chip = int(m.group(1), 16)
-        m = re.fullmatch(rb'apple,(j[0-9a-z]+)', c)
+        if m:
+            if chip is None:
+                chip = int(m.group(1), 16)
+            continue
+        m = re.fullmatch(rb'apple,([a-z][0-9][0-9a-z]*)', c)
         if m and board is None:
             board = m.group(1).decode()
     return chip, board

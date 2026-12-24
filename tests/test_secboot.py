@@ -2536,5 +2536,23 @@ class InstallTests(unittest.TestCase):
             self.assertTrue(os.access(Path(tmp) / 'usr/bin/aurora-secboot', os.X_OK))
 
 
+class SocDetectionTests(TempCase):
+    def test_soc_parses_j_and_k_boards_without_confusing_chip_id(self):
+        cases = [
+            (b'apple,k114s\0apple,t6050\0apple,arm-platform\0', (0x6050, 'k114s')),
+            (b'apple,k116c\0apple,t6050\0apple,arm-platform\0', (0x6050, 'k116c')),
+            (b'apple,j473\0apple,t8112\0apple,arm-platform\0', (0x8112, 'j473')),
+            (b'apple,t8132\0apple,j713\0apple,arm-platform\0', (0x8132, 'j713')),
+            (b'apple,arm-platform\0', (None, None)),
+        ]
+        for compat, expected in cases:
+            with self.subTest(compat=compat):
+                root = Path(self.tmp) / hashlib.sha256(compat).hexdigest()[:12]
+                dt = root / 'proc/device-tree'
+                dt.mkdir(parents=True)
+                (dt / 'compatible').write_bytes(compat)
+                self.assertEqual(sb.soc(sb.System(str(root))), expected)
+
+
 if __name__ == '__main__':
     unittest.main()
