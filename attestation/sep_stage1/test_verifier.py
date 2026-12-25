@@ -1212,6 +1212,7 @@ class _OskaDakFixtureMixin:
         ecid: Optional[int] = None,
         chip: Optional[int] = None,
         bord: Optional[int] = None,
+        aon_security: int = 0x0800002F,
     ) -> Dict[str, bytes]:
         eff_ecid = self.ecid if ecid is None else ecid
         eff_chip = self.chip if chip is None else chip
@@ -1268,7 +1269,7 @@ class _OskaDakFixtureMixin:
                 4: b"\x11",
                 6: slot6_illb,
                 7: slot7_tbpm,
-                8: (0x0800002F).to_bytes(4, "little"),
+                8: aon_security.to_bytes(4, "little"),
                 9: (0xFFFFFFFF).to_bytes(4, "little"),
                 10: slot10_nonce_padded,
             },
