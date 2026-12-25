@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gzip
 import os
 from pathlib import Path
 import shutil
@@ -1348,12 +1349,16 @@ class Stage2DeviceTreeTests(unittest.TestCase):
         return [self._tree(b.removeprefix("apple,"), "t6021", '"apple,t6020-dart", "apple,t8110-dart"', window)
                 for b in T602X_BOARDS]
 
-    def _check(self, trees: list[bytes]) -> dict:
+    def _check(self, trees: list[bytes], uboot: bytes | None = None) -> dict:
         from qa.firstboot.stage2_dt import check_payload
+
+        if uboot is None:
+            uboot = b"U-Boot 2026.07\0" + b"".join(b"apple,t%d\0" % n for n in (6021, 6032, 8103, 9999))
 
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "m1n1").mkdir()
-            (Path(td) / "m1n1/boot.bin").write_bytes(b"aura" * 99 + b"\xd0\x0d\xfe\xedjunk" + b"\0\0".join(trees) + b"tail")
+            (Path(td) / "m1n1/boot.bin").write_bytes(b"aura" * 99 + b"\xd0\x0d\xfe\xedjunk" + b"\0\0".join(trees)
+                                                  + b"\x1f\x8b\x08junk" + gzip.compress(uboot) + b"tail")
             return check_payload(Path(td))
 
     def test_t602x_needs_the_sep_window(self) -> None:
@@ -1372,6 +1377,13 @@ class Stage2DeviceTreeTests(unittest.TestCase):
         self.assertTrue(self._check([*base, self._tree("j999", "t9999", second, handoff=False)])["passed"])
         res = self._check([*base, self._tree("j999", "t9999", second)])
         self.assertEqual(res["failures"], ["no DMA window for the SEP: j999"])
+
+    def test_uboot_must_know_every_chip(self) -> None:
+        trees = [*self._t602x(self.GOOD), self._tree("j575d", "t6032", '"apple,t9999-dart"')]
+        self.assertTrue(self._check(trees)["passed"])
+        res = self._check(trees, b"U-Boot 2026.07\0apple,t6021\0apple,t60320\0")
+        self.assertEqual(res["failures"], ["U-Boot does not support t6032: j575d"])
+        self.assertEqual(self._check(trees, b"something else")["failures"], ["no U-Boot found in Stage 2"])
 
     def test_missing_boards_and_image_fail(self) -> None:
         from qa.firstboot.stage2_dt import check_payload

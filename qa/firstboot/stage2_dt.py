@@ -7,6 +7,9 @@ SEP's DART. On M2 Pro/Max/Ultra a tree without that window makes it stop with
 "Failed to prepare FDT!" before the system starts (aura#956, linux#7407). The
 lab has none of those Macs, so read the trees instead.
 
+U-Boot, in the same image, stops with "Unsupported SoC" on a chip it has no
+memory map for, so every tree's chip must also be named in U-Boot.
+
 Usage: python3 -m qa.firstboot.stage2_dt <boot.bin | directory of .dtb files>...
 """
 
@@ -14,8 +17,10 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
+import re
 import struct
 import sys
+import zlib
 
 FDT_MAGIC = b"\xd0\x0d\xfe\xed"
 HANDOFF = "aurora,sep-handoff-version"
@@ -28,6 +33,9 @@ T602X_OFFSET = [0x100_0000_0000]
 # Pro/Max/Ultra trees declare the same address.
 FIRST_GENERATION_DARTS = ("apple,t8103-dart", "apple,t6000-dart")
 DEFAULT_WINDOW_SOCS = ("apple,t6032",)
+
+GZIP_MAGIC = b"\x1f\x8b\x08"
+SOC = re.compile(rb"apple,t\d{4}(?=\0)")
 
 Node = tuple[str, dict[str, bytes]]
 
@@ -75,12 +83,32 @@ def nodes(tree: bytes) -> list[Node]:
             raise ValueError(f"unexpected device tree token {token}")
 
 
+def uboot_socs(blob: bytes) -> set[str] | None:
+    """Return the chips the U-Boot of a Stage 2 image names, None without a U-Boot."""
+    at = 0
+    while (at := blob.find(GZIP_MAGIC, at)) >= 0:
+        try:
+            data = zlib.decompressobj(31).decompress(memoryview(blob)[at:])
+        except zlib.error:
+            data = b""
+        if b"U-Boot 20" in data:
+            return {soc.decode() for soc in SOC.findall(data)}
+        at += len(GZIP_MAGIC)
+    return None
+
+
 def _strings(value: bytes | None) -> list[str]:
     return value.rstrip(b"\0").decode().split("\0") if value else []
 
 
 def _cells(value: bytes | None, width: int) -> list[int]:
     return [int.from_bytes(value[i : i + width], "big") for i in range(0, len(value), width)] if value else []
+
+
+def tree_soc(tree: bytes) -> str:
+    """Return the chip a device tree is for, such as "apple,t6032"."""
+    socs = SOC.findall(nodes(tree)[0][1].get("compatible", b""))
+    return socs[-1].decode() if socs else ""
 
 
 def check_tree(tree: bytes) -> tuple[str, str]:
@@ -113,14 +141,19 @@ def check_blobs(blobs: list[bytes]) -> list[str]:
     seen: set[str] = set()
     problems: dict[str, set[str]] = {}
     for blob in blobs:
+        supported = uboot_socs(blob)
         for tree in device_trees(blob):
             try:
                 board, problem = check_tree(tree)
+                soc = tree_soc(tree)
             except (IndexError, ValueError, struct.error) as exc:
                 board, problem = "unreadable device tree", str(exc)
+                soc = ""
             seen.add(board)
             if problem:
                 problems.setdefault(problem, set()).add(board)
+            if supported is not None and soc and soc not in supported:
+                problems.setdefault(f"U-Boot does not support {soc.removeprefix('apple,')}", set()).add(board)
     missing = [b for b in T602X_BOARDS if b not in seen]
     if missing:
         problems["no device tree in Stage 2"] = set(missing)
@@ -130,7 +163,11 @@ def check_blobs(blobs: list[bytes]) -> list[str]:
 def check_payload(esp_dir: Path) -> dict:
     """Return a result phase for the Stage 2 on a payload's ESP."""
     image = esp_dir / "m1n1/boot.bin"
-    failures = check_blobs([image.read_bytes()]) if image.is_file() else ["no m1n1/boot.bin on the ESP"]
+    if image.is_file():
+        blob = image.read_bytes()
+        failures = check_blobs([blob]) + ([] if uboot_socs(blob) else ["no U-Boot found in Stage 2"])
+    else:
+        failures = ["no m1n1/boot.bin on the ESP"]
     return {"passed": not failures, "failures": failures}
 
 
