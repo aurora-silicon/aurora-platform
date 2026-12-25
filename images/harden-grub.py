@@ -16,10 +16,13 @@ a Boot UUID search that could miss during first boot and scan other disks.
 Arch layouts with /boot on Root can still probe the unchanged filesystem.
 """
 import argparse
+import errno
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
+import tempfile
 
 MARKER = "# Aurora: look for this installation only on the disk GRUB started from."
 PREAMBLE = f"""\
@@ -138,31 +141,87 @@ def harden_main(text, efi_uuid, boot_uuid=None):
 
 
 def write_if_changed(path, text, changed):
-    if path.is_symlink():
-        raise SystemExit(f"Refusing to replace a symbolic link: {path}")
-    if not path.exists() or path.read_text() != text:
-        path.write_text(text)
-        changed.append(path)
+    try:
+        existing = os.lstat(path)
+    except FileNotFoundError:
+        existing = None
+    else:
+        if stat.S_ISLNK(existing.st_mode):
+            raise SystemExit(f"Refusing to replace a symbolic link: {path}")
+        if path.read_text() == text:
+            return
+
+    fd, staged_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    staged = Path(staged_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            staged_stat = os.fstat(handle.fileno())
+            if existing is not None:
+                if (staged_stat.st_uid, staged_stat.st_gid) != (existing.st_uid, existing.st_gid):
+                    try:
+                        os.fchown(handle.fileno(), existing.st_uid, existing.st_gid)
+                    except PermissionError:
+                        pass
+                try:
+                    label = os.getxattr(path, "security.selinux", follow_symlinks=False)
+                except OSError:
+                    label = None
+                if label is not None:
+                    try:
+                        staged_label = os.getxattr(handle.fileno(), "security.selinux")
+                    except OSError:
+                        staged_label = None
+                    if staged_label != label:
+                        try:
+                            os.setxattr(handle.fileno(), "security.selinux", label)
+                        except OSError:
+                            pass
+                mode = stat.S_IMODE(existing.st_mode)
+            else:
+                mode = 0o644
+            if stat.S_IMODE(staged_stat.st_mode) != mode:
+                try:
+                    os.fchmod(handle.fileno(), mode)
+                except OSError as exc:
+                    if exc.errno not in (errno.EPERM, errno.ENOSYS, errno.EOPNOTSUPP):
+                        raise
+        replace_loader(staged, path)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    changed.append(path)
 
 
 def replace_loader(built, core):
-    """Replace the file U-Boot starts so that a power cut leaves the old or the new one."""
+    """Replace a boot file so that a power cut leaves the old or the new one."""
     with open(built, "rb") as staged:
         os.fsync(staged.fileno())
-        # Keep the old file allocated until the new directory entry is on disk:
-        # on VFAT that entry could otherwise still point at freed clusters.
-        # The directory goes first, so that built's old name is gone from the
-        # disk before core points at its clusters; two names for one file would
-        # let the next run overwrite the live core.
-        previous = os.open(core, os.O_PATH | os.O_NOFOLLOW)
-        directory = os.open(core.parent, os.O_RDONLY | os.O_DIRECTORY)
+        # Keep the old file allocated until both the directory entry and the
+        # moved inode are on disk: on VFAT that entry could otherwise still
+        # point at freed clusters. The directory goes first, so that built's
+        # old name is gone from the disk before core points at its clusters;
+        # two names for one file would let the next run overwrite the live
+        # boot file.
         try:
+            previous = os.open(core, os.O_PATH | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            previous = None
+        if previous is not None and stat.S_ISLNK(os.fstat(previous).st_mode):
+            os.close(previous)
+            raise SystemExit(f"Refusing to replace a symbolic link: {core}")
+        directory = None
+        try:
+            directory = os.open(core.parent, os.O_RDONLY | os.O_DIRECTORY)
             os.replace(built, core)
             os.fsync(directory)
             os.fsync(staged.fileno())
         finally:
-            os.close(directory)
-            os.close(previous)
+            if directory is not None:
+                os.close(directory)
+            if previous is not None:
+                os.close(previous)
 
 
 def harden(root, flavor, boot_uuid, efi_uuid, boot_is_root=False, mkimage=None, modules_dir=None):
