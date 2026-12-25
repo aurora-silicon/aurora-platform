@@ -328,7 +328,7 @@ ln -sf ../aurora-qa-watchdog.timer /run/systemd/system/timers.target.wants/auror
 
 COLLECTOR_SH = r'''#!/bin/sh
 set -u
-export PATH=/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH=/run/wrappers/bin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 WATCHDOG_MODE=0
 if [ "${1:-}" = "--watchdog" ]; then
@@ -616,6 +616,23 @@ fi
 IDS_CHANGED_EXISTS="no"
 [ -e /var/lib/aurora/firstboot/ids-changed ] && IDS_CHANGED_EXISTS="yes"
 
+OWNER_USER=$(getent passwd 2>/dev/null | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ { print $1; exit }' || true)
+OWNER_GROUPS=""
+OWNER_SUDO_ALLOWED=""
+if [ -n "$OWNER_USER" ]; then
+  OWNER_GROUPS=$(id -nG "$OWNER_USER" 2>/dev/null | tr ' ' ',' || true)
+  if command -v sudo >/dev/null 2>&1; then
+    sudo_out=$(sudo -n -l -U "$OWNER_USER" 2>&1 || true)
+    if printf '%s\n' "$sudo_out" | grep -q '(ALL' && ! printf '%s\n' "$sudo_out" | grep -qi 'not allowed'; then
+      OWNER_SUDO_ALLOWED="yes"
+    else
+      OWNER_SUDO_ALLOWED="no"
+    fi
+  else
+    OWNER_SUDO_ALLOWED="no"
+  fi
+fi
+
 PLY_JOURNAL=$(journalctl -b -u plymouth-start.service -u aurora-initrd-root.service --no-pager 2>/dev/null | grep -iE 'plymouth|splash|first-time setup|UUID' | head -n 40 || true)
 if [ -n "$PLY_JOURNAL" ]; then
   PLYMOUTH_SEEN=1
@@ -655,6 +672,7 @@ export TOPBAR_USER_ENABLED TOPBAR_USER_DISABLE_USER
 export SG_STATE SG_RESULT SG_SUB SG_LOG
 export NET_ROUTE NET_ADDRS NET_MANAGER NET_NM_STATE NET_IFACES
 export IDS_APPLIED IDS_CHANGED_EXISTS PLYMOUTH_SEEN PLY_SAMPLES
+export OWNER_USER OWNER_GROUPS OWNER_SUDO_ALLOWED
 export INITRD_ROOT_RESULT="${INITRD_ROOT_RESULT:-unknown}"
 export INITRD_PLYMOUTH_PING="${INITRD_PLYMOUTH_PING:-no}"
 export INITRD_UPTIME="${INITRD_UPTIME:-0}"
@@ -736,14 +754,25 @@ report = {
     "net_manager": e.get("NET_MANAGER", "none"),
     "net_nm_state": e.get("NET_NM_STATE", ""),
     "network_up": bool(e.get("NET_ROUTE")) and bool(e.get("NET_ADDRS")),
+    "owner_user": e.get("OWNER_USER", ""),
+    "owner_groups": [x for x in e.get("OWNER_GROUPS", "").split(",") if x],
+    "owner_sudo_allowed": (
+        True if e.get("OWNER_SUDO_ALLOWED") == "yes"
+        else (False if e.get("OWNER_SUDO_ALLOWED") == "no" else None)
+    ),
 }
 
 Path(sys.argv[1]).write_text(json.dumps(report, indent=2) + "\n")
 PY
 else
   IDS_APPLIED_JSON=$(printf '%s' "$IDS_APPLIED" | tr -d '"\\\r\n')
+  case "${OWNER_SUDO_ALLOWED:-}" in
+    yes) OWNER_SUDO_JSON=true ;;
+    no) OWNER_SUDO_JSON=false ;;
+    *) OWNER_SUDO_JSON=null ;;
+  esac
   cat > "$OUT_DIR/qa-report.json" <<EOF
-{"boot_num":$BOOT_NUM,"watchdog_triggered":$([ "$WATCHDOG_MODE" = "1" ] && echo true || echo false),"boot_seconds":$BOOT_SECS,"kernel_release":"$KERNEL_REL","page_size":$PAGE_SIZE,"root_uuid":"$ROOT_UUID","boot_uuid":"$BOOT_UUID","esp_serial":"$ESP_SERIAL","root_size_bytes":$ROOT_BYTES,"orig_root_bytes":$ORIG_ROOT_BYTES,"aurora_initrd_root_result":"$INITRD_ROOT_RESULT","aurora_firstboot_result":"$FB_RESULT","oobe_mode":"$OOBE_MODE","oobe_ready":$([ "$OOBE_READY" = "1" ] && echo true || echo false),"ids_applied":"$IDS_APPLIED_JSON","ids_changed_pending":$([ "$IDS_CHANGED_EXISTS" = "yes" ] && echo true || echo false),"graphical_target_active":$([ "$G_STATE" = "active" ] && echo true || echo false),"display_manager_active":$([ "$DM_STATE" = "active" ] && echo true || echo false),"failed_units_raw":"$FAILED_UNITS","plymouth_seen":$([ "$PLYMOUTH_SEEN" = "1" ] && echo true || echo false),"network_up":$([ -n "$NET_ROUTE" ] && [ -n "$NET_ADDRS" ] && echo true || echo false),"net_manager":"$NET_MANAGER","net_interfaces_raw":"$NET_IFACES","net_global_addrs_raw":"$NET_ADDRS"}
+{"boot_num":$BOOT_NUM,"watchdog_triggered":$([ "$WATCHDOG_MODE" = "1" ] && echo true || echo false),"boot_seconds":$BOOT_SECS,"kernel_release":"$KERNEL_REL","page_size":$PAGE_SIZE,"root_uuid":"$ROOT_UUID","boot_uuid":"$BOOT_UUID","esp_serial":"$ESP_SERIAL","root_size_bytes":$ROOT_BYTES,"orig_root_bytes":$ORIG_ROOT_BYTES,"aurora_initrd_root_result":"$INITRD_ROOT_RESULT","aurora_firstboot_result":"$FB_RESULT","oobe_mode":"$OOBE_MODE","oobe_ready":$([ "$OOBE_READY" = "1" ] && echo true || echo false),"ids_applied":"$IDS_APPLIED_JSON","ids_changed_pending":$([ "$IDS_CHANGED_EXISTS" = "yes" ] && echo true || echo false),"graphical_target_active":$([ "$G_STATE" = "active" ] && echo true || echo false),"display_manager_active":$([ "$DM_STATE" = "active" ] && echo true || echo false),"failed_units_raw":"$FAILED_UNITS","plymouth_seen":$([ "$PLYMOUTH_SEEN" = "1" ] && echo true || echo false),"network_up":$([ -n "$NET_ROUTE" ] && [ -n "$NET_ADDRS" ] && echo true || echo false),"net_manager":"$NET_MANAGER","net_interfaces_raw":"$NET_IFACES","net_global_addrs_raw":"$NET_ADDRS","owner_user":"${OWNER_USER:-}","owner_groups_raw":"${OWNER_GROUPS:-}","owner_sudo_allowed":$OWNER_SUDO_JSON}
 EOF
 fi
 
