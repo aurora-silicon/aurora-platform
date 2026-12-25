@@ -225,6 +225,77 @@ class KeyboardTests(unittest.TestCase):
                 log = Path(temporary) / 'log'
                 self.assertEqual('dracut' in (log.read_text() if log.exists() else ''), rebuilt)
 
+    def test_nixos_leaves_the_keyboard_on_boot(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary = Path(temporary)
+            (temporary / 'boot/omarchy').mkdir(parents=True)
+            (temporary / 'NIXOS').touch()
+            note = temporary / 'boot/omarchy/keymap'
+            extra = f"""boot_dir={temporary}/boot; nixos_marker={temporary}/NIXOS
+                ckbcomp() {{ echo "keycode 21 = $*"; }}; AURORA_CKBCOMP=ckbcomp"""
+            for vconsole, expected in (
+                    ('KEYMAP=de\nXKBLAYOUT=de\n', 'keycode 21 = -model pc105 -layout de -variant \n'),
+                    ('KEYMAP=us\nXKBLAYOUT=us\n', None),
+                    ('XKBLAYOUT=us\nXKBVARIANT=colemak\nXKBOPTIONS=lv3:ralt_switch\n',
+                     'keycode 21 = -model pc105 -layout us -variant colemak -option lv3:ralt_switch\n')):
+                with self.subTest(vconsole):
+                    result = self.run_keyboard(temporary, 'prompt_follows_keyboard certain', vconsole=vconsole, extra=extra)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(note.read_text() if note.exists() else None, expected)
+            # A failed conversion keeps the key and what was there.
+            result = self.run_keyboard(temporary, 'prompt_follows_keyboard certain', vconsole='XKBLAYOUT=de\n',
+                                       extra=extra + '\nckbcomp() { echo broken; }')
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('colemak', note.read_text())
+            self.assertEqual([p.name for p in note.parent.iterdir()], ['keymap'])
+            # One the initrd would not take keeps the key too.
+            result = self.run_keyboard(temporary, 'prompt_follows_keyboard certain', vconsole='XKBLAYOUT=de\n',
+                                       extra=extra + '\nckbcomp() { echo "keycode 1 = a"; head -c 1048577 /dev/zero; }')
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('colemak', note.read_text())
+            # A layout from the configuration is in the initrd already.
+            result = self.run_keyboard(temporary, 'prompt_follows_keyboard certain', vconsole='KEYMAP=fr\n',
+                                       declared='layout=fr\nvariant=\n', extra=extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(note.exists())
+
+    def test_the_initrd_loads_the_keyboard_from_boot_before_it_asks(self):
+        script = (ROOT / 'libexec/aurora-initrd-root').read_text()
+        load = script[script.index('aurora_load_boot_keymap() {'):script.index('omarchy_mac_encrypt_open_continue() {')]
+        ask = script[script.index('omarchy_mac_encrypt_open_continue() {'):]
+        self.assertLess(ask.index('aurora_load_boot_keymap'), ask.index('systemd-ask-password'))
+        for noted, own, loaded in (
+                ('keycode 21 = z\n', 'KEYMAP=us\n', True), ('keycode 21 = z\n', 'KEYMAP="us"\n', True),
+                ('keycode 21 = z\n', None, True), ('keycode 21 = z\n', 'FONT=x\n', True),
+                # The owner's configuration names a keymap: the initrd was built with it.
+                ('keycode 21 = z\n', 'KEYMAP=fr\n', False),
+                ('keycode 21 = z\n', 'KEYMAP=/nix/store/0-xkb-console-keymap\n', False),
+                # "de e2" is 309491 bytes.
+                ('x' * 309491, 'KEYMAP=us\n', True), ('x' * 1048576, 'KEYMAP=us\n', True),
+                ('x' * 1048577, 'KEYMAP=us\n', False), (None, 'KEYMAP=us\n', False), ('', 'KEYMAP=us\n', False),
+                ('link', 'KEYMAP=us\n', False)):
+            for status in (0, 1):
+                with self.subTest(noted=(noted or '')[:20], own=own, status=status), tempfile.TemporaryDirectory() as temporary:
+                    temporary = Path(temporary)
+                    (temporary / 'omarchy').mkdir()
+                    if noted == 'link':
+                        (temporary / 'omarchy/keymap').symlink_to('/etc/hostname')
+                    elif noted is not None:
+                        (temporary / 'omarchy/keymap').write_text(noted)
+                    if own is not None:
+                        (temporary / 'vconsole.conf').write_text(own)
+                    result = subprocess.run(['bash', '-c', f"""
+                        set -euo pipefail
+                        BOOT_MNT={temporary}; AURORA_VCONSOLE_CONF={temporary}/vconsole.conf
+                        omarchy_mac_encrypt_say() {{ :; }}
+                        loadkeys() {{ echo "$*" >> {temporary}/calls; return {status}; }}
+                        {load}
+                        aurora_load_boot_keymap"""], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    calls = temporary / 'calls'
+                    self.assertEqual(calls.read_text() if calls.exists() else '',
+                                     f'-C /dev/tty0 -u {temporary}/omarchy/keymap\n' if loaded else '')
+
     def test_debian_does_not_ask_localed(self):
         with tempfile.TemporaryDirectory() as temporary:
             (Path(temporary) / 'default-keyboard').write_text('XKBLAYOUT="de"\n')
