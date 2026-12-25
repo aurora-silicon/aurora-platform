@@ -75,6 +75,10 @@ install -d -m 0700 "$scratch/root/var/lib/aurora/firstboot"
 printf 'format=1\nroot_uuid=%s\nboot_uuid=%s\nroot_subvolume=root\n' "$root_uuid" "$boot_uuid" > "$scratch/root/etc/aurora/image-layout"
 printf 'aurora-btrfs-v1\n' > "$scratch/root/usr/lib/aurora/image-format"
 touch "$scratch/root/var/lib/aurora/firstboot/pending"
+# Persist boot journals on installed systems without embedding any builder logs.
+install -d -m 0755 "$scratch/root/etc/systemd/journald.conf.d"
+printf '[Journal]\nStorage=persistent\n' > "$scratch/root/etc/systemd/journald.conf.d/10-aurora-persistent.conf"
+
 # Images carry no account, encryption key, machine identity or builder keyring.
 [[ ! -e $scratch/root/boot/omarchy/luks-key ]]
 [[ ! -e $scratch/root/var/lib/aurora/firstboot/luks-key ]]
