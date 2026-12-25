@@ -1018,9 +1018,22 @@ static bool parse_sys_block_majmin(const struct pager_paths *paths,
 				   unsigned int *maj_out,
 				   unsigned int *min_out)
 {
+	/*
+	 * Resolve /dev/... through paths->dev_root so --root fixtures remain
+	 * isolated from the live host's /dev block devices.
+	 */
+	char stat_path[PAGER_PATH_MAX * 2 + 16];
+	if (strncmp(dev_path, "/dev/", 5) == 0 &&
+	    strcmp(paths->dev_root, "/dev") != 0) {
+		snprintf(stat_path, sizeof(stat_path), "%s/%s",
+			 paths->dev_root, dev_path + 5);
+	} else {
+		snprintf(stat_path, sizeof(stat_path), "%s", dev_path);
+	}
+
 	/* Try real block device stat() first (works on live host). */
 	struct stat st;
-	if (stat(dev_path, &st) == 0 && S_ISBLK(st.st_mode)) {
+	if (stat(stat_path, &st) == 0 && S_ISBLK(st.st_mode)) {
 		*maj_out = major(st.st_rdev);
 		*min_out = minor(st.st_rdev);
 		return true;

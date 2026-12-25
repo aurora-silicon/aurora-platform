@@ -463,18 +463,18 @@ static void test_encryption_detection(void)
 	snprintf(p, sizeof(p), "%s/var/swap/aurora-pager", tmp);
 	mkdir_tree(p);
 
-	/* Case 1: Btrfs on LUKS2 (/dev/mapper/root, anonymous 0:26 in mountinfo) */
+	/* Case 1: Btrfs on LUKS2 (synthetic dm path, anonymous 0:26 in mountinfo) */
 	snprintf(p, sizeof(p), "%s/dev/block/254:0/dm", paths.sys_root);
 	mkdir_tree(p);
 	snprintf(p, sizeof(p), "%s/dev/block/254:0/dm/name", paths.sys_root);
-	write_file_str(p, "root\n");
+	write_file_str(p, "aurora-test-root\n");
 	snprintf(p, sizeof(p), "%s/dev/block/254:0/dm/uuid", paths.sys_root);
 	write_file_str(p, "CRYPT-LUKS2-0123456789abcdef0123456789abcdef-root\n");
 
 	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
 	char mi[1024];
 	snprintf(mi, sizeof(mi),
-		 "29 1 0:26 / %s rw,relatime - btrfs /dev/mapper/root rw,compress=zstd:1\n",
+		 "29 1 0:26 / %s rw,relatime - btrfs /dev/mapper/aurora-test-root rw,compress=zstd:1\n",
 		 tmp);
 	write_file_str(p, mi);
 
@@ -482,6 +482,30 @@ static void test_encryption_detection(void)
 	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
 	assert(enc.encrypted == true);
 	assert(enc.kind == ENC_LUKS2);
+
+	/*
+	 * Verify --root isolation even if mountinfo names a device path that
+	 * exists on the live host (such as /dev/mapper/root on LUKS2 systems).
+	 */
+	snprintf(p, sizeof(p), "%s/dev/block/254:0/dm/name", paths.sys_root);
+	write_file_str(p, "root\n");
+	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
+	snprintf(mi, sizeof(mi),
+		 "29 1 0:26 / %s rw,relatime - btrfs /dev/mapper/root rw,compress=zstd:1\n",
+		 tmp);
+	write_file_str(p, mi);
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == true);
+	assert(enc.kind == ENC_LUKS2);
+
+	/* Restore synthetic name for remaining cases. */
+	snprintf(p, sizeof(p), "%s/dev/block/254:0/dm/name", paths.sys_root);
+	write_file_str(p, "aurora-test-root\n");
+	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
+	snprintf(mi, sizeof(mi),
+		 "29 1 0:26 / %s rw,relatime - btrfs /dev/mapper/aurora-test-root rw,compress=zstd:1\n",
+		 tmp);
+	write_file_str(p, mi);
 
 	/* Case 2: dm-inlinecrypt */
 	snprintf(p, sizeof(p), "%s/dev/block/254:0/dm/uuid", paths.sys_root);
@@ -496,7 +520,7 @@ static void test_encryption_detection(void)
 	snprintf(p, sizeof(p), "%s/dev/block/254:1/dm", paths.sys_root);
 	mkdir_tree(p);
 	snprintf(p, sizeof(p), "%s/dev/block/254:1/dm/name", paths.sys_root);
-	write_file_str(p, "vg0-root\n");
+	write_file_str(p, "aurora-test-vg0-root\n");
 	snprintf(p, sizeof(p), "%s/dev/block/254:1/dm/uuid", paths.sys_root);
 	write_file_str(p, "LVM-abcdef123456\n");
 	snprintf(p, sizeof(p), "%s/dev/block/254:1/slaves/dm-0", paths.sys_root);
@@ -506,7 +530,7 @@ static void test_encryption_detection(void)
 
 	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
 	snprintf(mi, sizeof(mi),
-		 "29 1 254:1 / %s rw,relatime - ext4 /dev/mapper/vg0-root rw\n",
+		 "29 1 254:1 / %s rw,relatime - ext4 /dev/mapper/aurora-test-vg0-root rw\n",
 		 tmp);
 	write_file_str(p, mi);
 	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
@@ -516,22 +540,22 @@ static void test_encryption_detection(void)
 	/* Case 4: Mixed LVM (one encrypted slave + one plaintext slave) -> unencrypted! */
 	snprintf(p, sizeof(p), "%s/dev/block/259:2", paths.sys_root);
 	mkdir_tree(p);
-	snprintf(p, sizeof(p), "%s/dev/block/254:1/slaves/nvme0n1p2", paths.sys_root);
+	snprintf(p, sizeof(p), "%s/dev/block/254:1/slaves/aurora-test-nvme0n1p2", paths.sys_root);
 	mkdir_tree(p);
-	snprintf(p, sizeof(p), "%s/dev/block/254:1/slaves/nvme0n1p2/dev", paths.sys_root);
+	snprintf(p, sizeof(p), "%s/dev/block/254:1/slaves/aurora-test-nvme0n1p2/dev", paths.sys_root);
 	write_file_str(p, "259:2\n");
 	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
 	assert(enc.encrypted == false);
 	assert(enc.kind == ENC_NONE);
 
 	/* Case 5: Plain unencrypted NVMe partition */
-	snprintf(p, sizeof(p), "%s/class/block/nvme0n1p2", paths.sys_root);
+	snprintf(p, sizeof(p), "%s/class/block/aurora-test-nvme0n1p2", paths.sys_root);
 	mkdir_tree(p);
-	snprintf(p, sizeof(p), "%s/class/block/nvme0n1p2/dev", paths.sys_root);
+	snprintf(p, sizeof(p), "%s/class/block/aurora-test-nvme0n1p2/dev", paths.sys_root);
 	write_file_str(p, "259:2\n");
 	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
 	snprintf(mi, sizeof(mi),
-		 "29 1 259:2 / %s rw,relatime - ext4 /dev/nvme0n1p2 rw\n",
+		 "29 1 259:2 / %s rw,relatime - ext4 /dev/aurora-test-nvme0n1p2 rw\n",
 		 tmp);
 	write_file_str(p, mi);
 	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);

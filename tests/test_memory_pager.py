@@ -138,13 +138,13 @@ class MemoryPagerTests(unittest.TestCase):
             (mock / 'var' / 'swap' / 'aurora-pager').mkdir(parents=True)
             (mock / 'run' / 'aurora-pagerd').mkdir(parents=True)
 
-            # LUKS2 encrypted root fixture
-            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'name').write_text('root\n')
+            # LUKS2 encrypted root fixture (synthetic dm path isolated from host /dev)
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'name').write_text('aurora-test-root\n')
             (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'uuid').write_text(
                 'CRYPT-LUKS2-deadbeef-root\n'
             )
             (mock / 'proc' / 'self' / 'mountinfo').write_text(
-                f'29 1 0:26 / {mock} rw,relatime - btrfs /dev/mapper/root rw,compress=zstd:1\n'
+                f'29 1 0:26 / {mock} rw,relatime - btrfs /dev/mapper/aurora-test-root rw,compress=zstd:1\n'
             )
             (mock / 'proc' / 'self' / 'status').write_text('VmRSS:\t1800 kB\nVmLck:\t1800 kB\n')
             (mock / 'proc' / 'crypto').write_text('name : wkdm\ntype : acomp\n\nname : zstd\ntype : scomp\n')
