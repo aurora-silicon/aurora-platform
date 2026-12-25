@@ -139,6 +139,16 @@ class ReportTests(unittest.TestCase):
         answer.write_text('yes, and consent=yes')
         self.assertIsNone(self.r.answered())
 
+    def test_an_open_pipe_is_not_an_answer(self):
+        self.r.HANDOFF.mkdir()
+        answer = self.r.HANDOFF / 'answer'
+        os.mkfifo(answer)
+        other = os.open(answer, os.O_RDWR)
+        self.addCleanup(os.close, other)
+        self.assertIsNone(self.r.answered())
+        os.write(other, b'yes')
+        self.assertIsNone(self.r.answered())
+
     def test_a_failed_setup_step_is_reported_while_setup_is_stuck(self):
         self.arm('yes')
         (self.r.STATE / 'pending').touch()
@@ -233,6 +243,8 @@ class ReportTests(unittest.TestCase):
     def test_versions_never_carry_a_private_build(self):
         for text, expected in (('1.0.0b23', '1.0.0b23'), ('1.0.0', '1.0.0'), ('', 'unknown'),
                                ('1.0.0b20-179-gb8c198bd', '1.0.0b20+179'), ('dev-8785b07e4bf4', 'custom'),
+                               ('1.0.0b23.1', '1.0.0b23.1'), ('1.0.0b23.1-1-g839d6986', '1.0.0b23.1+1'),
+                               ('1.0.0b23.100', 'custom'), ('1.0.0b23.1-1-g839d6986-dirty', 'custom'),
                                ('1.0.0b20-179-gb8c198bd-dirty', 'custom'), ('sam', 'custom')):
             self.assertEqual(self.r.aura_version(text), expected)
         for text, expected in (('aura x / U-Boot 2026.07', '2026.07'), ('aura x', 'unknown'),

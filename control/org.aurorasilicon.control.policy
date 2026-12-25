@@ -18,4 +18,40 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/aurora/aurora-control-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">notch</annotate>
   </action>
+  <!-- Turning the indicator on, or choosing its style, never hides it. -->
+  <action id="org.aurorasilicon.control.privacy-on">
+    <description>Turn on the on-screen camera and microphone indicator</description>
+    <message>Authentication is required to turn on the privacy indicator</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/aurora/aurora-control-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">privacy-on</annotate>
+  </action>
+  <!-- Only the styles the kernel draws. -->
+  <action id="org.aurorasilicon.control.privacy-style">
+    <description>Change how the camera and microphone indicator looks</description>
+    <message>Authentication is required to change the privacy indicator</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/aurora/aurora-control-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">privacy-style</annotate>
+  </action>
+  <!-- An administrator password every time, so that no program can do it unseen. -->
+  <action id="org.aurorasilicon.control.privacy-off">
+    <description>Turn off the on-screen camera and microphone indicator</description>
+    <message>Authentication is required to stop showing on the screen when the camera or microphone is in use</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/aurora/aurora-control-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">privacy-off</annotate>
+  </action>
 </policyconfig>

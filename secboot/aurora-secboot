@@ -268,21 +268,28 @@ def atomic_copy(src, dst, mode=0o644):
 
 
 def replace_loader(src, dst):
-    # VFAT dirties the moved inode at its new directory slot. A directory
-    # fsync alone can leave that slot pointing at the previous, freed chain.
-    # Keep the old file allocated until the new slot is written back.
+    # Keep the old file allocated until both the directory entry and the moved
+    # inode are on disk: on VFAT, the old directory entry could otherwise point
+    # at freed clusters. Sync the directory before the moved inode so src's old
+    # name is gone on disk before dst points at its clusters; two names for one
+    # cluster chain would let a later run overwrite the live boot file.
     with open(src, 'rb') as staged:
+        previous = None
+        directory = None
         try:
-            previous = os.open(dst, os.O_PATH | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            previous = None
-        try:
+            try:
+                previous = os.open(dst, os.O_PATH | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                pass
+            directory = os.open(os.path.dirname(dst) or '.', os.O_RDONLY | os.O_DIRECTORY)
             os.replace(src, dst)
+            os.fsync(directory)
             os.fsync(staged.fileno())
         finally:
+            if directory is not None:
+                os.close(directory)
             if previous is not None:
                 os.close(previous)
-    sync_directory(os.path.dirname(dst) or '.')
 
 
 def sync_directory(d):
@@ -666,6 +673,13 @@ def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None, vendorfw=None
             warnings.append(f"removed '{t}' from the secure-path command line: it {why}")
             continue
         tokens.append(t)
+    # The shared kernel has SELinux and AppArmor and starts SELinux when nothing
+    # selects one. Without an SELinux setup that means no policy at all, so select
+    # AppArmor. Looking for the kernel package's GRUB drop-in would be too late:
+    # dpkg puts it in place after the kernel hook has built the image.
+    if source is None and sysobj.read('/etc/selinux/config') is None \
+            and not any(t.strip('"').split('=', 1)[0] in ('security', 'lsm') for t in tokens):
+        tokens.append('security=apparmor')
     if vendorfw:
         tokens.append('aurora.vendorfw=' + vendorfw)
     if init is not None:
@@ -1041,13 +1055,13 @@ def cmd_uki_build(sysobj, cfg, args):
             run(argv + ['--output', final])
         with open(final, 'rb') as f:
             os.fsync(f.fileno())
-        if active and (not is_uki(final) or verdict(final, cert) != 'verified'):
+        # Check the staged file before replacing any previously signed image.
+        if sign and (not is_uki(final) or verdict(final, cert) != 'verified'):
             raise Refusal('the new UKI did not verify with the owner certificate.')
         os.chmod(final, 0o600 if retained else 0o644)
 
         def publish():
-            os.replace(final, out)
-            fsync_dir(outdir)
+            replace_loader(final, out)
         # The first pin is committed only now, with a UKI that carries it ready to go in.
         vendorfw_commit_and_publish(sysobj, cfg, binding, needs_pin, publish)
     finally:
@@ -1356,14 +1370,16 @@ def dt_str(sysobj, rel):
 
 
 def soc(sysobj):
-    """(chip id, board) from the device tree root compatible, e.g. (0x8132, 'j713')."""
+    """(chip id, board) from the device tree root compatible, e.g. (0x8132, 'j713') or (0x6050, 'k114s')."""
     raw = dt_read(sysobj, '/compatible') or b''
     chip, board = None, None
     for c in raw.split(b'\0'):
         m = re.fullmatch(rb'apple,t([0-9a-f]{4})', c)
-        if m and chip is None:
-            chip = int(m.group(1), 16)
-        m = re.fullmatch(rb'apple,(j[0-9a-z]+)', c)
+        if m:
+            if chip is None:
+                chip = int(m.group(1), 16)
+            continue
+        m = re.fullmatch(rb'apple,([a-z][0-9][0-9a-z]*)', c)
         if m and board is None:
             board = m.group(1).decode()
     return chip, board
@@ -1826,7 +1842,7 @@ def cmd_stage2_sign(sysobj, cfg, args):
         if unchanged:
             print(f'{p}: already signed with this key (key id {trailer_key_id(out)}, secver {secver})')
             continue
-        atomic_write(p, out, 0o644)
+        atomic_write(p, out, 0o644, loader=True)
         print(f'{p}: signed, key id {trailer_key_id(out)}, secver {secver}, sha256 {hashlib.sha256(out).hexdigest()}')
     return 0
 
@@ -1850,24 +1866,25 @@ def cmd_stage2_hook(sysobj, cfg, args):
     with open(args.input, 'rb') as f:
         data = f.read()
     key, why = (None, 'no configuration') if not cfg['_present'] else stage2_signing(sysobj, cfg)
+    skipped = False
     if key is not None and TRAILER not in data:
         # A Stage 2 older than aura#133 reads a trailer as an unknown payload when no
         # verifying Stage 1 cut it off first.
         if cfg.get('STAGE2_SIGN') == 'yes':
             raise Refusal('this Stage 2\'s aura does not know image trailers (older than aura 1.0.0b11).')
-        key, why = None, 'this Stage 2\'s aura is older than aura 1.0.0b11'
+        key, why, skipped = None, 'this Stage 2\'s aura is older than aura 1.0.0b11', True
     strand = trailer_strands(sysobj, data) if key is not None else None
     if strand:
         if cfg.get('STAGE2_SIGN') == 'yes':
             raise Refusal(strand)
-        key, why = None, strand
+        key, why, skipped = None, strand, True
     out = data if key is None else sign_stage2_bytes(sysobj, cfg, args, data, key, stage2_secver(cfg))
     check_stage2_update(sysobj, cfg, out if key is not None else None, why)
     atomic_write(args.output, out, 0o644)
-    if key is None:
-        print(f'aurora-secboot: Stage 2 left unsigned ({why})')
-    else:
+    if key is not None:
         print(f'aurora-secboot: Stage 2 signed, key id {trailer_key_id(out)}, secver {stage2_secver(cfg)}')
+    elif skipped:
+        print(f'aurora-secboot: Stage 2 left unsigned ({why})')
     return 0
 
 

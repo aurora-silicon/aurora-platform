@@ -1,9 +1,11 @@
+import contextlib
 import errno
 import gzip
 import hashlib
 import importlib.machinery
 import importlib.util
 import inspect
+import io
 import json
 import os
 from pathlib import Path
@@ -109,6 +111,8 @@ class Fixture:
         (self.root / 'etc/machine-id').write_text(MID + '\n')
         (self.root / 'etc/os-release').write_text('NAME="Fedora Linux"\nID=fedora\nVERSION_ID=44\n')
         (self.root / 'etc/kernel/cmdline').write_text('root=UUID=x ro rhgb quiet systemd.debug_shell=1 panic=10\n')
+        (self.root / 'etc/selinux').mkdir()
+        (self.root / 'etc/selinux/config').write_text('SELINUX=enforcing\nSELINUXTYPE=targeted\n')
         (self.root / 'proc/sys/kernel/osrelease').write_text(KVER + '\n')
         (self.root / 'usr/lib/systemd/boot/efi/linuxaa64.efi.stub').write_bytes(fake_pe(['.text']))
         for k in (KVER, OLD):
@@ -223,8 +227,9 @@ class CmdlineTests(TempCase):
 
         class Sys:
             def read(self, path):
-                return ('root=UUID=x iommu.passthrough=1 sysctl.kernel.kexec_load_disabled=0 ro\n'
-                        if path == '/etc/kernel/cmdline' else None)
+                return {'/etc/kernel/cmdline': 'root=UUID=x iommu.passthrough=1 '
+                                               'sysctl.kernel.kexec_load_disabled=0 ro\n',
+                        '/etc/selinux/config': 'SELINUX=enforcing\n'}.get(path)
         line, warnings = sb.secure_cmdline(Sys(), cfg)
         self.assertEqual(line, 'root=UUID=x ro lockdown=integrity' + SECURE)
         self.assertEqual(len(warnings), 2, warnings)
@@ -251,6 +256,33 @@ class CmdlineTests(TempCase):
         r = fx.run('cmdline')
         self.assertEqual(r.stdout, 'root=UUID=x ro aurora.vendorfw=none lockdown=confidentiality' + SECURE + '\n')
         self.assertEqual(r.stderr.count('removed'), 1)
+
+    def test_apparmor_is_selected_where_selinux_is_not_set_up(self):
+        fx = self.fixture()
+        cmdline, proc = fx.root / 'etc/kernel/cmdline', fx.root / 'proc/cmdline'
+
+        def security():
+            r = fx.run('cmdline')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return [t for t in r.stdout.split() if t.startswith(('security=', 'lsm='))]
+        self.assertEqual(security(), [], 'Fedora keeps the kernel default')
+        (fx.root / 'etc/selinux/config').unlink()
+        self.assertEqual(security(), ['security=apparmor'])
+        for own in ('security=selinux', 'security=apparmor', 'lsm=landlock,yama,bpf'):
+            with self.subTest(own=own):
+                cmdline.write_text(f'root=UUID=x ro {own}\n')
+                self.assertEqual(security(), [own])
+        cmdline.unlink()
+        proc.write_text('BOOT_IMAGE=/vmlinuz-7.3.0 root=UUID=x ro quiet\n')
+        self.assertEqual(security(), ['security=apparmor'], 'an update from a kernel that needed no option')
+        # An image builder's own command line is signed as given.
+        given = fx.base / 'given'
+        given.write_text('root=UUID=x ro\n')
+
+        class Sys:
+            def read(self, path):
+                return None
+        self.assertNotIn('security=', sb.secure_cmdline(Sys(), {'LOCKDOWN': 'integrity'}, source=str(given))[0])
 
     def test_bad_config_value_is_refused(self):
         fx = self.fixture(extra_conf='LOCKDOWN=none\n')
@@ -590,6 +622,22 @@ class UkiTests(TempCase):
             'sys.exit(3)\n')
         r = fx.run('uki', 'build', KVER, env={**fx.env, 'TMPDIR': str(scratch)})
         self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(fx.uki().read_bytes(), previous)
+        self.assertEqual(list(fx.uki().parent.iterdir()), [fx.uki()])
+        self.assertEqual(list(scratch.iterdir()), [])
+
+    def test_verification_failure_preserves_signed_esp_image(self):
+        fx = self.fixture()
+        fx.run('keys', 'create').check_returncode()
+        fx.run('uki', 'build', KVER).check_returncode()
+        previous = fx.uki().read_bytes()
+        (fx.root / 'etc/kernel/cmdline').write_text('root=UUID=x ro quiet\n')
+        scratch = fx.base / 'scratch'
+        scratch.mkdir()
+        (fx.bin / 'sbverify').write_text(f'#!{sys.executable}\nimport sys\nsys.exit(1)\n')
+        r = fx.run('uki', 'build', KVER, env={**fx.env, 'TMPDIR': str(scratch)})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('did not verify', r.stderr)
         self.assertEqual(fx.uki().read_bytes(), previous)
         self.assertEqual(list(fx.uki().parent.iterdir()), [fx.uki()])
         self.assertEqual(list(scratch.iterdir()), [])
@@ -949,7 +997,16 @@ class VendorFirmwareTests(TempCase):
 
 
 class LoaderDurabilityTests(TempCase):
-    def test_loader_syncs_the_moved_inode_before_directory(self):
+    def _held_inodes(self):
+        held = []
+        for name in os.listdir('/proc/self/fd'):
+            try:
+                held.append(os.fstat(int(name)).st_ino)
+            except OSError:
+                pass
+        return held
+
+    def test_loader_syncs_directory_before_moved_inode(self):
         src = Path(self.tmp) / 'new'
         dst = Path(self.tmp) / 'loader'
         src.write_bytes(b'new')
@@ -961,17 +1018,12 @@ class LoaderDurabilityTests(TempCase):
         def record(fd):
             st = os.fstat(fd)
             if stat.S_ISDIR(st.st_mode):
+                # The previous file must still be held open while the directory
+                # entry and moved inode are written back to VFAT.
+                self.assertIn(old, self._held_inodes())
                 order.append('directory')
             elif st.st_ino == dst.stat().st_ino:
-                # The previous file must still have an open reference while
-                # the moved inode is written back to its new FAT slot.
-                held = []
-                for name in os.listdir('/proc/self/fd'):
-                    try:
-                        held.append(os.fstat(int(name)).st_ino)
-                    except OSError:
-                        pass
-                self.assertIn(old, held)
+                self.assertIn(old, self._held_inodes())
                 order.append('installed')
             else:
                 order.append('staged')
@@ -979,8 +1031,95 @@ class LoaderDurabilityTests(TempCase):
 
         with mock.patch.object(sb.os, 'fsync', side_effect=record):
             sb.atomic_copy(str(src), str(dst))
-        self.assertEqual(order, ['staged', 'installed', 'directory'])
+        self.assertEqual(order, ['staged', 'directory', 'installed'])
         self.assertEqual(dst.read_bytes(), b'new')
+
+    def test_replace_loader_creates_missing_target_in_sync_order(self):
+        src = Path(self.tmp) / 'staged'
+        dst = Path(self.tmp) / 'fresh'
+        src.write_bytes(b'fresh-loader')
+        order = []
+        sync = os.fsync
+
+        def record(fd):
+            st = os.fstat(fd)
+            order.append('directory' if stat.S_ISDIR(st.st_mode) else 'installed')
+            sync(fd)
+
+        with mock.patch.object(sb.os, 'fsync', side_effect=record):
+            sb.replace_loader(str(src), str(dst))
+        self.assertEqual(order, ['directory', 'installed'])
+        self.assertEqual(dst.read_bytes(), b'fresh-loader')
+        self.assertFalse(src.exists())
+
+    def test_uki_build_replaces_existing_uki_in_loader_sync_order(self):
+        fx = self.fixture()
+        fx.run('keys', 'create')
+        fx.run('uki', 'build', KVER)
+        out = fx.uki()
+        old = out.stat().st_ino
+        system = sb.System(str(fx.root))
+        args = sb.parser().parse_args(['uki', 'build', KVER, '--no-sign'])
+        order = []
+        sync = os.fsync
+
+        def record(fd):
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                if st.st_ino == out.parent.stat().st_ino:
+                    self.assertIn(old, self._held_inodes())
+                    order.append('directory')
+            elif st.st_ino == out.stat().st_ino:
+                self.assertIn(old, self._held_inodes())
+                order.append('installed')
+            else:
+                order.append('staged')
+            sync(fd)
+
+        with mock.patch.dict(os.environ, fx.env, clear=True), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             contextlib.redirect_stderr(io.StringIO()):
+            with mock.patch.object(sb.os, 'fsync', side_effect=record):
+                rc = sb.cmd_uki_build(system, system.config(), args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(order[-3:], ['staged', 'directory', 'installed'])
+
+    def test_stage2_sign_replaces_stage2_in_loader_sync_order(self):
+        fx = self.fixture()
+        fx.run('keys', 'create')
+        target = fx.esp / 'm1n1/boot.bin'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(stage2_image())
+        old = target.stat().st_ino
+        system = sb.System(str(fx.root))
+        args = sb.parser().parse_args(['stage2', 'sign', '--path', str(target)])
+        order = []
+        sync = os.fsync
+
+        def record(fd):
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                if st.st_ino == target.parent.stat().st_ino:
+                    self.assertIn(old, self._held_inodes())
+                    order.append('directory')
+            elif st.st_ino == target.stat().st_ino:
+                self.assertIn(old, self._held_inodes())
+                order.append('installed')
+            else:
+                order.append('staged')
+            sync(fd)
+
+        with mock.patch.dict(os.environ, fx.env, clear=True), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             contextlib.redirect_stderr(io.StringIO()):
+            with mock.patch.object(sb, 'sign_stage2_bytes', side_effect=lambda s, c, a, d, k, v: d + b'SIGNED'), \
+                 mock.patch.object(sb, 'check_stage2_update', return_value=None), \
+                 mock.patch.object(sb, 'trailer_key_id', return_value='deadbeef'), \
+                 mock.patch.object(sb.os, 'fsync', side_effect=record):
+                rc = sb.cmd_stage2_sign(system, system.config(), args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(order, ['staged', 'directory', 'installed'])
+        self.assertTrue(target.read_bytes().endswith(b'SIGNED'))
 
     def test_loader_does_not_report_success_on_sync_error(self):
         for failure in ('file', 'directory'):
@@ -2314,13 +2453,19 @@ class Stage1Tests(TempCase):
         self.assertEqual(fx.run('stage2', 'hook', '/in.bin', '/out.bin').returncode, 1)
         src.write_bytes(stage2_image())
         fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SIGN=no\n')
-        fx.run('stage2', 'hook', '/in.bin', '/out.bin')
-        self.assertEqual(dst.read_bytes(), src.read_bytes())
+        r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+        self.assertEqual((r.returncode, dst.read_bytes(), r.stdout), (0, src.read_bytes(), ''))
+        fx.write_conf('aurora', 'ESP=/boot/efi\nSTAGE2_SIGN=auto\n')
+        r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+        self.assertEqual((r.returncode, dst.read_bytes(), r.stdout), (0, src.read_bytes(), ''))
         (fx.root / 'etc/aurora/secboot.conf').unlink()
         r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
-        self.assertEqual((r.returncode, dst.read_bytes()), (0, src.read_bytes()))
-        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SIGN=yes\n')
+        self.assertEqual((r.returncode, dst.read_bytes(), r.stdout), (0, src.read_bytes(), ''))
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SIGN=auto\n')
         (fx.keys / 'stage2.key').unlink()
+        r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+        self.assertEqual((r.returncode, dst.read_bytes(), r.stdout), (0, src.read_bytes(), ''))
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SIGN=yes\n')
         self.assertIn('no', fx.run('stage2', 'hook', '/in.bin', '/out.bin').stderr)
 
 
@@ -2389,6 +2534,24 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((Path(tmp) / 'var/lib/aurora/secboot').stat().st_mode), 0o700)
             self.assertTrue(os.access(Path(tmp) / 'usr/bin/aurora-dma-audit', os.X_OK))
             self.assertTrue(os.access(Path(tmp) / 'usr/bin/aurora-secboot', os.X_OK))
+
+
+class SocDetectionTests(TempCase):
+    def test_soc_parses_j_and_k_boards_without_confusing_chip_id(self):
+        cases = [
+            (b'apple,k114s\0apple,t6050\0apple,arm-platform\0', (0x6050, 'k114s')),
+            (b'apple,k116c\0apple,t6050\0apple,arm-platform\0', (0x6050, 'k116c')),
+            (b'apple,j473\0apple,t8112\0apple,arm-platform\0', (0x8112, 'j473')),
+            (b'apple,t8132\0apple,j713\0apple,arm-platform\0', (0x8132, 'j713')),
+            (b'apple,arm-platform\0', (None, None)),
+        ]
+        for compat, expected in cases:
+            with self.subTest(compat=compat):
+                root = Path(self.tmp) / hashlib.sha256(compat).hexdigest()[:12]
+                dt = root / 'proc/device-tree'
+                dt.mkdir(parents=True)
+                (dt / 'compatible').write_bytes(compat)
+                self.assertEqual(sb.soc(sb.System(str(root))), expected)
 
 
 if __name__ == '__main__':
