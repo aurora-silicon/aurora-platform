@@ -1426,6 +1426,9 @@ setup_text() {
         printf 'Use a lowercase username, starting with a letter.\n'
       elif getent passwd "$username" >/dev/null && ! { desktop_setup_failed && is_owner "$username"; }; then
         printf 'That username already exists.\n'
+      elif ! getent passwd "$username" >/dev/null && getent group "$username" >/dev/null; then
+        # useradd refuses it, and the saved name would fail again at every retry.
+        printf 'The system already has a group with that name. Choose another username.\n'
       else
         break
       fi
