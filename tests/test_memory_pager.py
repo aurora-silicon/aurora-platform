@@ -100,10 +100,14 @@ class MemoryPagerTests(unittest.TestCase):
 
             conf = stage / 'etc/aurora/pager.conf'
             conf_text = conf.read_text()
+            conf_lines = _unit_settings(conf)
             for key in ('swap_dir', 'initial_chunk_mib', 'min_free_mib',
                         'min_free_percent', 'shrink_hysteresis_sec',
+                        'grow_cooldown_sec', 'lru_gen_min_ttl_ms',
                         'encrypt_unencrypted', 'zswap_mode'):
                 self.assertIn(key, conf_text)
+            self.assertIn('grow_cooldown_sec = 1', conf_lines)
+            self.assertIn('lru_gen_min_ttl_ms = 0', conf_lines)
 
             self.assertTrue((stage / 'usr/share/doc/aurora-memory-pager/README.md').is_file())
 
@@ -174,6 +178,61 @@ class MemoryPagerTests(unittest.TestCase):
                 capture_output=True, text=True, check=True,
             )
             self.assertTrue((out_masked / 'dev-zram0.swap').exists())
+
+    def test_apply_tuning_shipped_conf_resets_mglru_min_ttl_zero(self):
+        cc = _find_cc()
+        if not cc:
+            self.skipTest('C compiler (cc/gcc) is not installed')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            binary = tdir / 'aurora-pagerd'
+            subprocess.run(
+                ['make', '-s', '-C', str(PAGER_DIR), f'CC={cc}',
+                 f'BUILDDIR={tdir}', 'all'],
+                check=True,
+            )
+
+            mock = tdir / 'root'
+            (mock / 'proc' / 'sys' / 'vm').mkdir(parents=True)
+            (mock / 'sys' / 'kernel' / 'mm' / 'lru_gen').mkdir(parents=True)
+            (mock / 'proc' / 'meminfo').write_text(
+                'MemTotal:        8388608 kB\n'
+                'MemFree:         1048576 kB\n'
+                'MemAvailable:    5242880 kB\n'
+                'SwapTotal:             0 kB\n'
+                'SwapFree:              0 kB\n'
+            )
+            (mock / 'proc' / 'swaps').write_text(
+                'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
+            )
+            (mock / 'proc' / 'crypto').write_text('')
+            for knob, val in (
+                ('page-cluster', '3\n'),
+                ('watermark_boost_factor', '15000\n'),
+                ('watermark_scale_factor', '10\n'),
+                ('swappiness', '60\n'),
+            ):
+                (mock / 'proc' / 'sys' / 'vm' / knob).write_text(val)
+            (mock / 'sys' / 'kernel' / 'mm' / 'lru_gen' / 'enabled').write_text('0x0000\n')
+            (mock / 'sys' / 'kernel' / 'mm' / 'lru_gen' / 'min_ttl_ms').write_text('1000\n')
+
+            res = subprocess.run(
+                [str(binary), 'apply-tuning', '--root', str(mock),
+                 '--config', str(PAGER_DIR / 'pager.conf')],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(res.stderr, '')
+            self.assertIn('mglru=yes', res.stdout)
+            self.assertIn('min_ttl_ms=0', res.stdout)
+            self.assertEqual(
+                (mock / 'sys' / 'kernel' / 'mm' / 'lru_gen' / 'enabled').read_text().strip(),
+                'y',
+            )
+            self.assertEqual(
+                (mock / 'sys' / 'kernel' / 'mm' / 'lru_gen' / 'min_ttl_ms').read_text().strip(),
+                '0',
+            )
 
     def test_live_daemon_mock_root_pressure_transitions_and_rss(self):
         cc = _find_cc()

@@ -12,7 +12,10 @@ pressure management to Aurora Linux:
 - **Stepped swapfiles with strict SSD guardrails.** Allocates stepped chunks
   (`1 GiB`, `2 GiB`, `4 GiB`, ...) in `/var/swap/aurora-pager/swapfile*` up to
   a RAM-relative cap (`2x` RAM, capped at `32 GiB` by default), never allowing
-  the backing filesystem to drop below `max(2 GiB, 10% free)`.
+  the backing filesystem to drop below `max(2 GiB, 10% free)`. Uses a `1 s`
+  default `grow_cooldown_sec` that is bypassed immediately under critical
+  memory pressure (critical PSI, emergency low `MemAvailable`, or nearly
+  exhausted swap) or a `zswap_reject_burst`.
 - **Btrfs-safe and ext4/xfs-safe.** On Btrfs, creates `/var/swap/aurora-pager`
   as a dedicated non-snapshotted subvolume (`BTRFS_IOC_SUBVOL_CREATE`), clears
   any inherited compression flags/xattrs, sets `FS_NOCOW_FL`, allocates
@@ -50,7 +53,9 @@ pressure management to Aurora Linux:
   - Tunes VM knobs for 16 KiB compressed-memory workloads (`vm.page-cluster=0`,
     `vm.watermark_boost_factor=0`, `vm.watermark_scale_factor=200` for proactive
     `kswapd` headroom, MGLRU `/sys/kernel/mm/lru_gen/enabled=y` with
-    `min_ttl_ms=1000`, and `vm.swappiness=180` when compressed swap is active).
+    `min_ttl_ms=0` to prevent premature MGLRU `kswapd` OOM while swap and
+    reclaimable anon remain, and `vm.swappiness=180` when compressed swap is
+    active).
 - **Self-protected and tiny.** Single pure-C11 binary linked only against libc
   and libpthread, protected with `mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)`
   and `OOMScoreAdjust=-1000` (`< 3 MiB` RSS).

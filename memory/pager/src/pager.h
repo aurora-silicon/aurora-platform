@@ -115,7 +115,7 @@ struct pager_config {
 	/* Shrink hysteresis & OOM safety */
 	uint32_t shrink_hysteresis_sec;    /* default: 180 */
 	uint32_t shrink_cooldown_sec;      /* default: 30 */
-	uint32_t grow_cooldown_sec;        /* default: 5 */
+	uint32_t grow_cooldown_sec;        /* default: 1 (bypassed on critical / zswap reject burst) */
 	unsigned int shrink_swap_pct;      /* default: 40 (%) */
 	unsigned int swapoff_headroom_pct; /* default: 15 (% of RAM) */
 	uint64_t swapoff_min_headroom_mib; /* default: 512 (512 MiB) */
@@ -129,7 +129,7 @@ struct pager_config {
 	unsigned int zswap_max_pool_pct;   /* 0 = auto (55 backingless/wkdm+zstd, 50 <=10GiB, 35-40 >10GiB) */
 	int vm_swappiness;                 /* -1 = auto (180 compressed, 100 disk) */
 	unsigned int vm_watermark_scale;   /* default: 200 (~146 MiB kswapd runway on 8 GB) */
-	unsigned int lru_gen_min_ttl_ms;   /* default: 1000 (protect active working set) */
+	unsigned int lru_gen_min_ttl_ms;   /* default: 0 (avoid MGLRU kswapd premature OOM) */
 	bool mlock_daemon;                 /* default: true */
 };
 

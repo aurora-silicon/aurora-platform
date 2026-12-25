@@ -198,10 +198,11 @@ static void test_config_defaults_and_loading(void)
 	assert(cfg.min_free_mib == 2048);
 	assert(cfg.min_free_percent == 10);
 	assert(cfg.shrink_hysteresis_sec == 180);
+	assert(cfg.grow_cooldown_sec == 1);
 	assert(cfg.encrypt_unencrypted == ENCRYPT_MODE_AUTO);
 	assert(cfg.zswap_mode == ZSWAP_MODE_AUTO);
 	assert(cfg.vm_watermark_scale == 200);
-	assert(cfg.lru_gen_min_ttl_ms == 1000);
+	assert(cfg.lru_gen_min_ttl_ms == 0);
 	assert(cfg.mlock_daemon == true);
 
 	char tmp[PAGER_PATH_MAX];
@@ -215,6 +216,7 @@ static void test_config_defaults_and_loading(void)
 		"min_free_mib = 4096\n"
 		"min_free_percent = 15\n"
 		"shrink_hysteresis_sec = 240\n"
+		"grow_cooldown_sec = 4\n"
 		"encrypt_unencrypted = require\n"
 		"zswap_mode = enable\n"
 		"vm_swappiness = 180\n"
@@ -228,12 +230,21 @@ static void test_config_defaults_and_loading(void)
 	assert(cfg.min_free_mib == 4096);
 	assert(cfg.min_free_percent == 15);
 	assert(cfg.shrink_hysteresis_sec == 240);
+	assert(cfg.grow_cooldown_sec == 4);
 	assert(cfg.encrypt_unencrypted == ENCRYPT_MODE_REQUIRE);
 	assert(cfg.zswap_mode == ZSWAP_MODE_ENABLE);
 	assert(cfg.vm_swappiness == 180);
 	assert(cfg.vm_watermark_scale == 250);
 	assert(cfg.lru_gen_min_ttl_ms == 1500);
 	assert(cfg.mlock_daemon == false);
+
+	/* Explicit 0 overrides are accepted for grow_cooldown_sec and lru_gen_min_ttl_ms. */
+	write_file_str(conf,
+		"grow_cooldown_sec = 0\n"
+		"lru_gen_min_ttl_ms = 0\n");
+	assert(pager_config_load(&cfg, conf) == 0);
+	assert(cfg.grow_cooldown_sec == 0);
+	assert(cfg.lru_gen_min_ttl_ms == 0);
 
 	/* Missing config is non-fatal (returns 0, keeps defaults). */
 	assert(pager_config_load(&cfg, "/tmp/does-not-exist-aurora-pager.conf") == 0);
@@ -707,6 +718,148 @@ static void test_policy_growth_and_psi_zswap(void)
 	assert(act.kind == ACTION_GROW);
 }
 
+static void test_policy_grow_cooldown_and_critical_bypass(void)
+{
+	struct pager_config cfg;
+	pager_config_defaults(&cfg);
+	assert(cfg.grow_cooldown_sec == 1);
+
+	struct pager_managed_file files[1];
+	memset(files, 0, sizeof(files));
+	files[0].index = 0;
+	files[0].size_bytes = 1ULL * PAGER_GIB;
+	files[0].used_bytes = 850ULL * PAGER_MIB;
+	files[0].priority = 50;
+
+	struct pager_metrics m;
+	struct pager_policy_state st;
+	struct pager_action act;
+
+	/*
+	 * 1. Default grow_cooldown_sec = 1: non-critical WARN holds at dt=0
+	 *    and grows immediately at dt=1.
+	 */
+	pager_policy_init(&st);
+	memset(&m, 0, sizeof(m));
+	m.page_size = 16384;
+	m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
+	m.mem.mem_available_bytes = 1000ULL * PAGER_MIB; /* ~12.2% -> WARN */
+	m.mem.swap_total_bytes = 1ULL * PAGER_GIB;
+	m.mem.swap_free_bytes = 174ULL * PAGER_MIB;      /* ~83% used */
+	m.psi.available = true;
+	m.disk.available = true;
+	m.disk.total_bytes = 53ULL * PAGER_GIB;
+	m.disk.avail_bytes = 30ULL * PAGER_GIB;
+
+	st.last_grow_sec = 100;
+	m.monotonic_sec = 100; /* dt=0 < 1 */
+	pager_policy_evaluate(&st, &cfg, &m, files, 1, false, &act);
+	assert(st.pressure == PRESSURE_WARN);
+	assert(act.kind == ACTION_NONE);
+
+	m.monotonic_sec = 101; /* dt=1 >= 1 */
+	pager_policy_evaluate(&st, &cfg, &m, files, 1, false, &act);
+	assert(st.pressure == PRESSURE_WARN);
+	assert(act.kind == ACTION_GROW);
+	assert(act.target_index == 1);
+	assert(act.size_bytes == 2ULL * PAGER_GIB);
+
+	/*
+	 * 2. Even with a longer configured grow_cooldown_sec = 5, critical PSI
+	 *    (psi_full_triggered) bypasses the cooldown immediately at dt=0.
+	 */
+	cfg.grow_cooldown_sec = 5;
+	pager_policy_init(&st);
+	st.last_grow_sec = 200;
+	m.monotonic_sec = 202; /* dt=2 < 5, WARN only */
+	m.psi_some_triggered = true;
+	m.psi_full_triggered = false;
+	pager_policy_evaluate(&st, &cfg, &m, files, 1, false, &act);
+	assert(st.pressure == PRESSURE_WARN);
+	assert(act.kind == ACTION_NONE);
+
+	st.last_grow_sec = 202;
+	m.monotonic_sec = 202; /* dt=0, CRITICAL PSI full trigger */
+	m.psi_some_triggered = false;
+	m.psi_full_triggered = true;
+	pager_policy_evaluate(&st, &cfg, &m, files, 1, false, &act);
+	assert(st.pressure == PRESSURE_CRITICAL);
+	assert(act.kind == ACTION_GROW);
+	assert(act.target_index == 1);
+	assert(act.size_bytes == 2ULL * PAGER_GIB);
+
+	/*
+	 * 3. Emergency low RAM (MemAvailable <= crit_avail_pct = 6%) bypasses
+	 *    grow_cooldown_sec immediately at dt=0 without PSI triggers.
+	 */
+	pager_policy_init(&st);
+	st.last_grow_sec = 300;
+	m.monotonic_sec = 300; /* dt=0 */
+	m.psi_some_triggered = false;
+	m.psi_full_triggered = false;
+	m.mem.mem_available_bytes = 400ULL * PAGER_MIB; /* ~4.9% <= 6% -> CRITICAL */
+	pager_policy_evaluate(&st, &cfg, &m, files, 1, false, &act);
+	assert(st.pressure == PRESSURE_CRITICAL);
+	assert(act.kind == ACTION_GROW);
+	assert(act.target_index == 1);
+	assert(act.size_bytes == 2ULL * PAGER_GIB);
+
+	/*
+	 * 4. zswap_reject_burst (e.g. cold 85%-PRNG incompressible flood)
+	 *    bypasses grow_cooldown_sec immediately at dt=0 even while pressure
+	 *    is only WARN (healthy RAM, no critical PSI yet).
+	 */
+	pager_policy_init(&st);
+	memset(&m, 0, sizeof(m));
+	m.page_size = 16384;
+	m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
+	m.mem.mem_available_bytes = 3ULL * PAGER_GIB;    /* healthy 37.5% */
+	m.mem.swap_total_bytes = 1ULL * PAGER_GIB;
+	m.mem.swap_free_bytes = 200ULL * PAGER_MIB;      /* < 512 MiB min headroom */
+	m.zswap.enabled = true;
+	m.zswap.debugfs_present = true;
+	m.zswap.max_pool_percent = 55;
+	m.zswap.reject_compress_poor = 1000;
+	m.disk.available = true;
+	m.disk.total_bytes = 53ULL * PAGER_GIB;
+	m.disk.avail_bytes = 30ULL * PAGER_GIB;
+
+	/* Seed baseline reject counter while swapfile0 was just activated. */
+	m.monotonic_sec = 400;
+	st.last_grow_sec = 400;
+	pager_policy_evaluate(&st, &cfg, &m, files, 1, false, &act);
+	assert(st.pressure == PRESSURE_WARN);
+	assert(act.kind == ACTION_NONE); /* held by grow_cooldown_sec=5, reject_delta=0 */
+
+	/* Burst of +400 incompressible rejects in the same second (dt=0) -> bypass! */
+	m.zswap.reject_compress_poor = 1400;
+	pager_policy_evaluate(&st, &cfg, &m, files, 1, false, &act);
+	assert(st.pressure == PRESSURE_WARN);
+	assert(st.last_reject_delta == 400);
+	assert(act.kind == ACTION_GROW);
+	assert(act.target_index == 1);
+	assert(act.size_bytes == 2ULL * PAGER_GIB);
+
+	/*
+	 * 5. Failed grow backoff still prevents same-second hot loops even under
+	 *    CRITICAL pressure, but caps retry backoff to 1s.
+	 */
+	pager_policy_init(&st);
+	st.last_grow_fail_sec = 500;
+	m.monotonic_sec = 500; /* dt=0 after failure */
+	m.psi.available = true;
+	m.psi_full_triggered = true;
+	pager_policy_evaluate(&st, &cfg, &m, files, 1, false, &act);
+	assert(st.pressure == PRESSURE_CRITICAL);
+	assert(act.kind == ACTION_NONE);
+
+	m.monotonic_sec = 501; /* dt=1 >= 1s capped fail backoff */
+	pager_policy_evaluate(&st, &cfg, &m, files, 1, false, &act);
+	assert(st.pressure == PRESSURE_CRITICAL);
+	assert(act.kind == ACTION_GROW);
+	assert(act.target_index == 1);
+}
+
 static void test_policy_hysteresis_and_oom_safe_swapoff(void)
 {
 	struct pager_config cfg;
@@ -839,7 +992,7 @@ static void test_tuning_wkdm_fallback_zram_and_mglru(void)
 	snprintf(p, sizeof(p), "%s/kernel/mm/lru_gen/enabled", paths.sys_root);
 	write_file_str(p, "0x0000\n");
 	snprintf(p, sizeof(p), "%s/kernel/mm/lru_gen/min_ttl_ms", paths.sys_root);
-	write_file_str(p, "0\n");
+	write_file_str(p, "1000\n");
 
 	snprintf(p, sizeof(p), "%s/crypto", paths.proc_root);
 	write_file_str(p,
@@ -869,7 +1022,7 @@ static void test_tuning_wkdm_fallback_zram_and_mglru(void)
 	assert(rep.active_swappiness == 180);
 	assert(rep.active_max_pool_pct == 55);
 	assert(rep.active_watermark_scale == 200);
-	assert(rep.active_min_ttl_ms == 1000);
+	assert(rep.active_min_ttl_ms == 0);
 
 	char val[64];
 	snprintf(p, sizeof(p), "%s/module/zswap/parameters/compressor", paths.sys_root);
@@ -901,7 +1054,19 @@ static void test_tuning_wkdm_fallback_zram_and_mglru(void)
 	assert(strcmp(val, "y") == 0);
 	snprintf(p, sizeof(p), "%s/kernel/mm/lru_gen/min_ttl_ms", paths.sys_root);
 	read_file_str(p, val, sizeof(val));
-	assert(strcmp(val, "1000") == 0);
+	assert(strcmp(val, "0") == 0);
+
+	/* Explicit non-zero lru_gen_min_ttl_ms override still writes through. */
+	cfg.lru_gen_min_ttl_ms = 500;
+	assert(pager_apply_tuning(&paths, &cfg, &m, &rep) == 0);
+	assert(rep.active_min_ttl_ms == 500);
+	read_file_str(p, val, sizeof(val));
+	assert(strcmp(val, "500") == 0);
+	cfg.lru_gen_min_ttl_ms = 0;
+	assert(pager_apply_tuning(&paths, &cfg, &m, &rep) == 0);
+	assert(rep.active_min_ttl_ms == 0);
+	read_file_str(p, val, sizeof(val));
+	assert(strcmp(val, "0") == 0);
 
 	/*
 	 * Active zram0 MUST skip zswap even when backingless zswap is supported
@@ -1175,6 +1340,7 @@ int main(void)
 	RUN_TEST(test_btrfs_and_ext4_swapfile_creation);
 	RUN_TEST(test_encryption_detection);
 	RUN_TEST(test_policy_growth_and_psi_zswap);
+	RUN_TEST(test_policy_grow_cooldown_and_critical_bypass);
 	RUN_TEST(test_policy_hysteresis_and_oom_safe_swapoff);
 	RUN_TEST(test_tuning_wkdm_fallback_zram_and_mglru);
 	RUN_TEST(test_orphan_cleanup_and_adoption);

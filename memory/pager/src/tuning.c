@@ -223,15 +223,20 @@ int pager_apply_tuning(const struct pager_paths *paths,
 			tuned_any = true;
 		}
 
-		/* Enable MGLRU and protect active desktop/browser working sets. */
+		/*
+		 * Enable MGLRU and explicitly write min_ttl_ms (default 0).
+		 * A non-zero min_ttl_ms can cause MGLRU kswapd to invoke
+		 * out_of_memory() directly during rapid allocation bursts even
+		 * while free disk swap and reclaimable inactive anon remain.
+		 */
 		snprintf(p, sizeof(p), "%s/kernel/mm/lru_gen/enabled", paths->sys_root);
 		if (path_exists(p) && write_sysfs_str(p, "y") == 0) {
 			report->mglru_enabled = true;
 			tuned_any = true;
 
-			if (cfg->lru_gen_min_ttl_ms > 0) {
-				snprintf(p, sizeof(p), "%s/kernel/mm/lru_gen/min_ttl_ms",
-					 paths->sys_root);
+			snprintf(p, sizeof(p), "%s/kernel/mm/lru_gen/min_ttl_ms",
+				 paths->sys_root);
+			if (path_exists(p)) {
 				snprintf(numbuf, sizeof(numbuf), "%u",
 					 cfg->lru_gen_min_ttl_ms);
 				if (write_sysfs_str(p, numbuf) == 0)

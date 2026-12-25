@@ -213,7 +213,7 @@ static uint64_t choose_timer_interval(enum pager_pressure p,
 {
 	uint64_t sec = 15;
 	if (p == PRESSURE_WARN || p == PRESSURE_CRITICAL)
-		sec = 2;
+		sec = 1;
 	else if (file_count > 0)
 		sec = 5;
 

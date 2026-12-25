@@ -283,11 +283,15 @@ void pager_policy_evaluate(struct pager_policy_state *st,
 		bool need_grow = false;
 		const char *grow_why = why;
 
+		bool zswap_reject_burst =
+			(cfg->zswap_reject_burst > 0 &&
+			 reject_delta >= cfg->zswap_reject_burst);
+
 		bool zswap_needs_backing =
 			m->zswap.enabled &&
 			(zswap_fill_pct >= (double)cfg->zswap_warn_pct ||
 			 limit_delta > 0 ||
-			 (cfg->zswap_reject_burst > 0 && reject_delta >= cfg->zswap_reject_burst) ||
+			 zswap_reject_burst ||
 			 (cfg->zswap_reject_burst > 0 && wb_delta >= cfg->zswap_reject_burst));
 
 		if (file_count == 0) {
@@ -326,10 +330,22 @@ void pager_policy_evaluate(struct pager_policy_state *st,
 			}
 		}
 
-		int64_t cooldown = (next_p == PRESSURE_CRITICAL) ?
-				   2 : (int64_t)cfg->grow_cooldown_sec;
+		/*
+		 * Bypass grow_cooldown_sec immediately under critical memory
+		 * pressure (critical PSI, emergency low MemAvailable, or nearly
+		 * exhausted swap) or a zswap incompressible reject burst so
+		 * rapid floods cannot lose a sub-second OOM race waiting to
+		 * activate the next swapfile. Retain a short failure backoff
+		 * (capped at 1s under bypass) to prevent tight retry loops on
+		 * ENOSPC/I/O failures.
+		 */
+		bool bypass_cooldown = (next_p == PRESSURE_CRITICAL) || zswap_reject_burst;
+		int64_t cooldown = bypass_cooldown ? 0 : (int64_t)cfg->grow_cooldown_sec;
+		int64_t fail_cooldown = (int64_t)cfg->grow_cooldown_sec;
+		if (bypass_cooldown && fail_cooldown > 1)
+			fail_cooldown = 1;
 		bool cooled = (m->monotonic_sec - st->last_grow_sec >= cooldown) &&
-			      (m->monotonic_sec - st->last_grow_fail_sec >= (int64_t)cfg->grow_cooldown_sec);
+			      (m->monotonic_sec - st->last_grow_fail_sec >= fail_cooldown);
 
 		if (need_grow && cooled && !shrink_in_progress &&
 		    file_count < cfg->max_files &&

@@ -134,7 +134,7 @@ void pager_config_defaults(struct pager_config *cfg)
 
 	cfg->shrink_hysteresis_sec = 180;
 	cfg->shrink_cooldown_sec = 30;
-	cfg->grow_cooldown_sec = 5;
+	cfg->grow_cooldown_sec = 1;
 	cfg->shrink_swap_pct = 40;
 	cfg->swapoff_headroom_pct = 15;
 	cfg->swapoff_min_headroom_mib = 512;
@@ -145,7 +145,7 @@ void pager_config_defaults(struct pager_config *cfg)
 	cfg->zswap_max_pool_pct = 0; /* auto */
 	cfg->vm_swappiness = -1;     /* auto */
 	cfg->vm_watermark_scale = 200;
-	cfg->lru_gen_min_ttl_ms = 1000;
+	cfg->lru_gen_min_ttl_ms = 0;
 	cfg->mlock_daemon = true;
 }
 
