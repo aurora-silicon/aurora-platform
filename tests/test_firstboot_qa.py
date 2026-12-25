@@ -291,6 +291,11 @@ class TopbarTests(unittest.TestCase):
         self.assertFalse(self._boot(None).passed)
         self.assertTrue(self._boot(None, required=False).passed)
 
+    def test_collector_saves_cpuinfo_and_sound_cards(self) -> None:
+        # Neo rows report hidden SME and the sound cards from the QA boot itself.
+        self.assertIn('cp /proc/cpuinfo "$OUT_DIR/cpuinfo.txt"', COLLECTOR_SH)
+        self.assertIn('cp /proc/asound/cards "$OUT_DIR/asound-cards.txt"', COLLECTOR_SH)
+
     def test_collector_checks_every_shell_and_a_new_user(self) -> None:
         for needle in ("org.gnome.Shell.Extensions.GetExtensionInfo", "--mode=", "GNOME_SHELL_SESSION_MODE",
                        "enabled-extensions", "disable-user-extensions", '"topbar": {'):
