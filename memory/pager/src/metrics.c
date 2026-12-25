@@ -253,6 +253,37 @@ static bool parse_managed_index(const char *path, const char *swap_dir, int *idx
 	return false;
 }
 
+/*
+ * /dev/mapper/<name> is a symlink to /dev/dm-<K>, and /proc/swaps shows the
+ * target.  Put the mapper name back for the pager's own mappings.  The daemon
+ * deactivates and unlinks what matches, so only its exact names do.
+ */
+static void resolve_managed_dm_path(const struct pager_paths *paths,
+				    char *path, size_t path_sz)
+{
+	char p[2 * PAGER_PATH_MAX + 32], name[PAGER_NAME_MAX], own[PAGER_NAME_MAX];
+
+	if (strncmp(path, "/dev/dm-", 8) != 0 || strchr(path + 8, '/'))
+		return;
+	snprintf(p, sizeof(p), "%s/class/block/%s/dm/name", paths->sys_root,
+		 path + strlen("/dev/"));
+	/* Not read_small_file(): it trims spaces, which a mapping name may have. */
+	FILE *fp = fopen(p, "re");
+	if (!fp)
+		return;
+	size_t len = fread(name, 1, sizeof(name) - 1, fp);
+	fclose(fp);
+	name[len] = '\0';
+
+	for (int i = 0; i < PAGER_MAX_SWAPFILES; i++) {
+		snprintf(own, sizeof(own), "aurora-swap%d\n", i);
+		if (strcmp(name, own) == 0) {
+			snprintf(path, path_sz, "/dev/mapper/aurora-swap%d", i);
+			return;
+		}
+	}
+}
+
 int pager_read_swaps(const struct pager_paths *paths,
 		     const char *swap_dir,
 		     struct pager_swaps_snapshot *out)
@@ -281,6 +312,7 @@ int pager_read_swaps(const struct pager_paths *paths,
 		if (sscanf(line, "%511s %31s %llu %llu %d",
 			   fname, type, &size_kib, &used_kib, &prio) != 5)
 			continue;
+		resolve_managed_dm_path(paths, fname, sizeof(fname));
 
 		struct pager_swap_entry *e = &out->entries[out->count++];
 		snprintf(e->path, sizeof(e->path), "%s", fname);

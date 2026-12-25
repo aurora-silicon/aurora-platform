@@ -1174,6 +1174,114 @@ static void test_orphan_cleanup_and_adoption(void)
 	rm_rf_temp(tmp);
 }
 
+/*
+ * swapon("/dev/mapper/aurora-swap<N>") follows the udev symlink, so the kernel
+ * lists the mapping as /dev/dm-<K> in /proc/swaps.
+ */
+static void test_encrypted_swap_listed_as_dm_node(void)
+{
+	char tmp[128];
+	make_temp_dir(tmp, sizeof(tmp));
+
+	struct pager_paths paths;
+	pager_paths_init(&paths, tmp);
+	mkdir_tree(paths.proc_root);
+	mkdir_tree(paths.swap_dir);
+
+	char p[PAGER_PATH_MAX + 128];
+	snprintf(p, sizeof(p), "%s/swaps", paths.proc_root);
+	write_file_str(p,
+		"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+		"/dev/dm-3                               partition\t1048576\t\t65536\t\t50\n"
+		"/dev/dm-4                               partition\t2097152\t\t0\t\t-2\n");
+	snprintf(p, sizeof(p), "%s/class/block/dm-3/dm", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/class/block/dm-3/dm/name", paths.sys_root);
+	write_file_str(p, "aurora-swap0\n");
+	snprintf(p, sizeof(p), "%s/class/block/dm-4/dm", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/class/block/dm-4/dm/name", paths.sys_root);
+	write_file_str(p, "vg0-swap\n");
+
+	struct pager_swaps_snapshot swaps;
+	assert(pager_read_swaps(&paths, paths.swap_dir, &swaps) == 0);
+	assert(swaps.count == 2);
+	assert(swaps.entries[0].is_managed == true);
+	assert(swaps.entries[0].managed_index == 0);
+	/* Somebody else's mapping stays external. */
+	assert(swaps.entries[1].is_managed == false);
+	assert(strcmp(swaps.entries[1].path, "/dev/dm-4") == 0);
+	assert(swaps.external_swap_free_bytes == 2ULL * PAGER_GIB);
+
+	struct pager_fs_ops ops;
+	struct mock_fs_ctx ctx;
+	init_mock_ops(&ops, &ctx, NULL);
+
+	/* A restarted daemon keeps the live backing file ... */
+	char f0[PAGER_PATH_MAX + 32];
+	snprintf(f0, sizeof(f0), "%s/swapfile0", paths.swap_dir);
+	write_file_str(f0, "live");
+	assert(pager_cleanup_orphan_swapfiles(&ops, paths.swap_dir, &swaps) == 0);
+	struct stat st;
+	assert(stat(f0, &st) == 0);
+
+	/* ... and closes the mapping when it shrinks. */
+	struct pager_managed_file adopted[PAGER_MAX_SWAPFILES];
+	assert(pager_adopt_active_swapfiles(paths.swap_dir, &swaps, 500,
+					    adopted, PAGER_MAX_SWAPFILES) == 1);
+	assert(adopted[0].encrypted_ephemeral == true);
+	assert(strcmp(adopted[0].dm_name, "aurora-swap0") == 0);
+	assert(pager_deactivate_and_remove_swapfile(&ops, &adopted[0]) == 0);
+	assert(strcmp(ctx.last_unwrap_dm, "aurora-swap0") == 0);
+	assert(stat(f0, &st) < 0 && errno == ENOENT);
+
+	rm_rf_temp(tmp);
+}
+
+/* The daemon deactivates and unlinks what it takes for its own. */
+static void test_similar_dm_swaps_stay_external(void)
+{
+	static const struct {
+		const char *listed, *node, *name;
+	} cases[] = {
+		{ "/dev/dm-3", "dm-3", "aurora-swap0 \n" },
+		{ "/dev/dm-3", "dm-3", "aurora-swap0\t\n" },
+		{ "/dev/dm-3", "dm-3", "aurora-swap00\n" },
+		/* 63 bytes of it are "aurora-swap0" and spaces */
+		{ "/dev/dm-3", "dm-3",
+		  "aurora-swap0                                                   x\n" },
+		{ "/dev/dm-3\\040(deleted)", "dm-3", "aurora-swap0\n" },
+		{ "/dev/dm-3p1", "dm-3", "aurora-swap0\n" },
+		{ "/dev/dm-03", "dm-3", "aurora-swap0\n" },
+	};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		char tmp[128], p[PAGER_PATH_MAX + 128], line[256];
+		make_temp_dir(tmp, sizeof(tmp));
+		struct pager_paths paths;
+		pager_paths_init(&paths, tmp);
+		mkdir_tree(paths.proc_root);
+		snprintf(p, sizeof(p), "%s/class/block/%s/dm", paths.sys_root, cases[i].node);
+		mkdir_tree(p);
+		snprintf(p, sizeof(p), "%s/class/block/%s/dm/name", paths.sys_root, cases[i].node);
+		write_file_str(p, cases[i].name);
+		snprintf(p, sizeof(p), "%s/swaps", paths.proc_root);
+		snprintf(line, sizeof(line),
+			 "Filename\tType\tSize\tUsed\tPriority\n%s partition\t1048576\t0\t-2\n",
+			 cases[i].listed);
+		write_file_str(p, line);
+
+		struct pager_swaps_snapshot swaps;
+		assert(pager_read_swaps(&paths, paths.swap_dir, &swaps) == 0);
+		assert(swaps.count == 1);
+		if (swaps.entries[0].is_managed)
+			fprintf(stderr, "case %zu: %s taken for the pager's own\n", i, cases[i].listed);
+		assert(swaps.entries[0].is_managed == false);
+		assert(strcmp(swaps.entries[0].path, cases[i].listed) == 0);
+		rm_rf_temp(tmp);
+	}
+}
+
 static void test_status_json_file_and_socket(void)
 {
 	char tmp[PAGER_PATH_MAX];
@@ -1344,6 +1452,8 @@ int main(void)
 	RUN_TEST(test_policy_hysteresis_and_oom_safe_swapoff);
 	RUN_TEST(test_tuning_wkdm_fallback_zram_and_mglru);
 	RUN_TEST(test_orphan_cleanup_and_adoption);
+	RUN_TEST(test_encrypted_swap_listed_as_dm_node);
+	RUN_TEST(test_similar_dm_swaps_stay_external);
 	RUN_TEST(test_status_json_file_and_socket);
 	RUN_TEST(test_metrics_parsers_and_swap_dir);
 	printf("All %d C tests passed.\n", tests_run);
