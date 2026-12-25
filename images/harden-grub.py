@@ -145,6 +145,26 @@ def write_if_changed(path, text, changed):
         changed.append(path)
 
 
+def replace_loader(built, core):
+    """Replace the file U-Boot starts so that a power cut leaves the old or the new one."""
+    with open(built, "rb") as staged:
+        os.fsync(staged.fileno())
+        # Keep the old file allocated until the new directory entry is on disk:
+        # on VFAT that entry could otherwise still point at freed clusters.
+        # The directory goes first, so that built's old name is gone from the
+        # disk before core points at its clusters; two names for one file would
+        # let the next run overwrite the live core.
+        previous = os.open(core, os.O_PATH | os.O_NOFOLLOW)
+        directory = os.open(core.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.replace(built, core)
+            os.fsync(directory)
+            os.fsync(staged.fileno())
+        finally:
+            os.close(directory)
+            os.close(previous)
+
+
 def harden(root, flavor, boot_uuid, efi_uuid, boot_is_root=False, mkimage=None, modules_dir=None):
     changed = []
     boot = root / "boot"
@@ -186,7 +206,7 @@ def harden(root, flavor, boot_uuid, efi_uuid, boot_is_root=False, mkimage=None, 
         if built.read_bytes() == core.read_bytes():
             built.unlink()
         else:
-            os.replace(built, core)
+            replace_loader(built, core)
             changed.append(core)
     if main.is_file():
         write_if_changed(main, harden_main(main.read_text(), efi_uuid, boot_uuid), changed)

@@ -5,7 +5,7 @@ SYSCONFDIR ?= /etc
 LOCALSTATEDIR ?= /var
 SELINUX_DEVEL ?= /usr/share/selinux/devel/Makefile
 
-install: install-common install-dracut install-mkinitcpio install-power install-qos install-charge-full-now install-gamemode install-secboot install-secboot-mkinitcpio install-usb-gadget install-cec
+install: install-common install-dracut install-mkinitcpio install-power install-qos install-charge-full-now install-gamemode install-secboot install-secboot-mkinitcpio install-usb-gadget install-cec install-control install-memory
 
 install-common:
 	install -Dm755 libexec/aurora-initrd-root $(DESTDIR)$(LIBDIR)/aurora/aurora-initrd-root
@@ -55,6 +55,7 @@ install-common:
 	install -Dm644 systemd/aurora-getty.conf $(DESTDIR)$(LIBDIR)/systemd/system/serial-getty@.service.d/aurora-firstboot.conf
 	install -Dm644 systemd/aurora-growfs-root.conf $(DESTDIR)$(LIBDIR)/systemd/system/systemd-growfs-root.service.d/aurora-growfs.conf
 	install -Dm644 systemd/aurora-growfs.conf $(DESTDIR)$(LIBDIR)/systemd/system/systemd-growfs@.service.d/aurora-growfs.conf
+	install -Dm644 udev/85-aurora-hide-apple-partitions.rules $(DESTDIR)$(LIBDIR)/udev/rules.d/85-aurora-hide-apple-partitions.rules
 
 install-power:
 	install -Dm755 power/aurora-power-budget $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-power-budget
@@ -133,6 +134,30 @@ install-cec:
 	install -Dm644 cec/aurora-cec-sleep.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-cec-sleep.service
 	install -Dm644 cec/70-aurora-cec.rules $(DESTDIR)$(LIBDIR)/udev/rules.d/70-aurora-cec.rules
 	install -Dm644 cec/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-cec/README.md
+
+# aurora-control: settings of this Mac, today the notch (control/README.md).
+# Nothing to enable: the restore unit runs only after a choice was made.
+install-control:
+	install -Dm755 control/aurora-control $(DESTDIR)$(PREFIX)/bin/aurora-control
+	install -Dm755 control/aurora-control-helper $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-control-helper
+	install -Dm644 control/org.aurorasilicon.control.policy $(DESTDIR)$(PREFIX)/share/polkit-1/actions/org.aurorasilicon.control.policy
+	install -Dm644 control/aurora-control-restore.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-control-restore.service
+	install -dm755 $(DESTDIR)$(LIBDIR)/systemd/system/multi-user.target.wants
+	ln -sfn ../aurora-control-restore.service $(DESTDIR)$(LIBDIR)/systemd/system/multi-user.target.wants/aurora-control-restore.service
+	install -Dm644 control/aurora-control-plasmalogin.conf $(DESTDIR)$(LIBDIR)/systemd/system/plasmalogin.service.d/zz-aurora-control.conf
+	install -Dm644 control/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-control/README.md
+	sed -i 's|/usr/libexec/aurora|$(PREFIX)/libexec/aurora|g' $(DESTDIR)$(PREFIX)/bin/aurora-control \
+		$(DESTDIR)$(PREFIX)/share/polkit-1/actions/org.aurorasilicon.control.policy \
+		$(DESTDIR)$(LIBDIR)/systemd/system/aurora-control-restore.service \
+		$(DESTDIR)$(LIBDIR)/systemd/system/plasmalogin.service.d/zz-aurora-control.conf
+
+# Compressed swap on Macs with 8 GB of memory (memory/README.md). Nothing to
+# enable: setting up zram0 starts the unit, and its conditions decide.
+install-memory:
+	install -Dm644 memory/zram-8gb.conf $(DESTDIR)$(LIBDIR)/aurora/zram-8gb.conf
+	install -Dm644 memory/aurora-zram-8gb.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-zram-8gb.service
+	install -Dm644 memory/aurora-zram-8gb.conf $(DESTDIR)$(LIBDIR)/systemd/system/systemd-zram-setup@zram0.service.d/50-aurora-zram-8gb.conf
+	install -Dm644 memory/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-memory/README.md
 
 # Optional, not part of install: Thunderbolt/USB4 NVIDIA eGPU bring-up and
 # session environment selection (egpu/README.md). Packaged opt-in so default

@@ -422,6 +422,7 @@ key_file_slot() {{ [[ ! -e {temporary}/slot_removed ]] && echo 0 || true; }}
             _, _, _, _, trace, preamble = self._seal_env(temporary, enroll_rc=1)
             res = subprocess.run(['bash', '-c', preamble + """
                 sep_root_capable() { return 0; }
+                prompt_follows_keyboard() { :; }
                 protect_disk() { echo "protect_disk_called" >> """ + str(trace) + """; }
                 protect_disk_for alice secretpw
             """], capture_output=True, text=True)

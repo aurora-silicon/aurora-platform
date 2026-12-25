@@ -1,9 +1,10 @@
 # Power saver on Apple silicon
 
 `aurora-power-budget` gives the desktop's **Power Saver** profile a real CPU
-power limit, the way macOS Low Power Mode does. Balanced and Performance are
-untouched: outside Power Saver the daemon waits on D-Bus and caps nothing.
-Where the kernel has its own power modes, the daemon hands the profile to
+power limit, the way macOS Low Power Mode does. In Balanced and Performance it
+caps nothing, except on a laptop whose GPU is saturated and short of power or
+cooling (see "GPU headroom in Balanced and Performance"); on a desktop it only
+waits on D-Bus. Where the kernel has its own power modes, the daemon hands the profile to
 them instead (see "When the kernel budgets Power Saver itself").
 
 ## What macOS Low Power Mode does
@@ -88,26 +89,29 @@ ceiling = 0.64
 ```
 
 Machines whose device tree has no energy model get no CPU budget; the daemon
-says so in the journal and stays idle.
+says so in the journal. GPU headroom, below, works without one.
 
 ### When the kernel budgets Power Saver itself
 
-On the M5 Pro and Max (T6050) and the M4 Max (T6041) the kernel's CLPC driver
-registers a platform profile: `/sys/class/platform-profile/*/name` reads
-`apple-clpc` and `choices` reads `low-power balanced performance`. Its
-low-power profile caps the CPU itself: on the T6050 at 2808 MHz and macOS Low
-Power Mode's measured package power, on the T6041 at 2808 MHz only. On the
-14-inch M5 Pro its performance profile sends macOS's High Power mode record
-to the SMC.
+Where the kernel's CLPC driver knows a CPU ceiling for low power, it registers
+a platform profile that applies it: `/sys/class/platform-profile/*/name` reads
+`apple-clpc`. The ceiling comes from the boot loader's device tree
+(`apple,low-power-frequency-max-mhz`) or from the driver's own value for the
+M4 Max (T6041), the M5 (T8142) and the M5 Pro and Max (T6050). On the T6050
+low-power means 2808 MHz and macOS Low Power Mode's measured package power, on
+the T6041 2808 MHz only. `choices` reads `low-power balanced`. Only a Mac with
+High Power mode (`apple,high-power-mode` in its device tree) lists
+`performance` too, which sends macOS's High Power mode record to the SMC.
 
 The daemon hands that handler every profile, by the name its `choices` file
 lists (power-saver: `low-power`, else `quiet`, as power-profiles-daemon 0.30
-picks them). tuned-ppd, on Fedora, drives only ACPI's
-`/sys/firmware/acpi/platform_profile`, which a device tree boot never has, so
-without this the handler would stay at `balanced`. power-profiles-daemon,
-with Aurora's class-device patch on Arch Linux ARM and NixOS, writes the
-handler before it announces a profile; the daemon then finds the value there
-and writes nothing.
+picks them; performance: `performance`, else `balanced`, so that the low-power
+ceiling goes away on a Mac without High Power mode too). tuned-ppd, on Fedora,
+drives only ACPI's `/sys/firmware/acpi/platform_profile`, which a device tree
+boot never has, so without this the handler would stay at `balanced`.
+power-profiles-daemon, with Aurora's class-device patch on Arch Linux ARM and
+NixOS, writes the handler before it announces a profile; the daemon then finds
+the value there and writes nothing.
 
 In Power Saver the daemon does not cap the CPU while the handler reads back
 its power-saver value, since a second budget would cap the CPU twice. If the
@@ -121,6 +125,85 @@ so a low-power ceiling never outlives it (under tuned-ppd nothing else writes
 the class). A handler that reads a value this daemon did not write, such as
 one power-profiles-daemon set, keeps it. aurora-power-modes leaves
 `apple-clpc` alone, so the handler has one writer.
+
+## GPU headroom in Balanced and Performance
+
+A laptop's CPU and GPU share one power and cooling envelope. In a game that
+saturates the GPU, the fastest CPU cores can spend part of it on clocks the
+frame rate does not need, while the GPU drops a performance state.
+
+The evidence so far is one run per row (n=1) of Cyberpunk 2077 on a 16-inch
+MacBook Pro M5 Max, with the Super cluster's maximum set by hand. The daemon's
+own control was not running, and **its A/B on hardware is still to be done**.
+
+| Game threads | Super cluster maximum | Frame rate | Samples at 1620 MHz | System power | Die, maximum |
+| --- | --- | --- | --- | --- | --- |
+| All 18 cores (default) | 4.61 GHz | 67.24 fps | 67 of 70 | 137.3 W | 97.7 °C |
+| All 18 cores (default) | 3.83 GHz (0.83) | 65.97 fps | 64 of 64 | 130.1 W | 92.3 °C |
+| Super cores only, `WINE_CPU_TOPOLOGY=6:12..17` | 4.61 GHz | 70.62 fps | 64 of 72 | 141.0 W | 98.0 °C |
+| Super cores only, `WINE_CPU_TOPOLOGY=6:12..17` | 3.83 GHz (0.83) | 71.17 fps | 73 of 73 | 136.1 W | 93.8 °C |
+
+GPU state, power and temperature come from 1 Hz samples with the GPU at least
+80 % busy. `6:12..17` is short for `6:12,13,14,15,16,17`.
+
+- In both pairs the cap took 5 to 7 W and 4 to 5 °C (maximum) off and kept the
+  GPU at 1620 MHz in every sample.
+- It has not been shown to raise the frame rate. With the default topology the
+  capped run was 1.27 fps slower; both of those runs had the hitches the game
+  shows with threads on all 18 cores (99th percentile frame time 50 ms, against
+  18 ms on six), so one run each cannot tell the cap's effect from noise.
+- The 0.55 fps gain is from the restricted topology, which is not what a player
+  gets by default, and its two runs are from different sessions.
+
+In `balanced` and `performance`, on a Mac with a battery and an `agx_stats`
+file from the GPU driver (`/sys/class/drm/card*/device/`), the daemon
+
+1. samples the GPU every 2 s, and every 0.5 s once it is at least 85 % busy
+   (the average since the last sample where the driver counts `busy_ns`, else
+   `util_device_percent`, which covers only about two frames),
+2. calls it pressure when the `macsmc_soc_die` temperature is 90 °C or more, or
+   when it is 84 °C or more and the busy GPU runs below the highest performance
+   state seen since the profile was selected. On a cooler die a lower state does
+   not count: the GPU is not short of cooling,
+3. under pressure lowers the most power-hungry cluster kind by one operating
+   point per sample, down to the lowest one at or above 0.83 x its maximum. The
+   device tree energy model picks the clusters; without one the highest
+   capacity, then the highest frequency does. Other clusters are never capped,
+   and a machine with only one kind of cluster gets no control,
+4. gives one operating point back for every 5 s with the die below 84 °C, and
+5. drops the caps at once when the GPU is under 75 % busy for two samples
+   (loading, shader compilation, a CPU-bound scene) or its statistics stop, and
+   when the profile changes (also from one of these two to the other, which
+   starts over with its own highest state) or the daemon stops. If the kernel
+   refuses, as it does while a cluster is offline, the daemon keeps trying.
+
+Without a die sensor any state below the highest one seen counts as pressure,
+and a cap is given back only while the GPU is at that state. Such a machine can
+stay capped for as long as the GPU is saturated below its highest state.
+
+Between 84 and 90 °C the caps hold, so they do not come and go with the
+temperature they lower. The caps are the same `scaling_max_freq` requests as in
+Power Saver, and dropping them also removes a maximum someone else wrote there
+by hand; set `gpu_headroom = off` to keep your own. GPU drivers that report no
+`utilisation_status` (M1 and M2) or have no `agx_stats` file get no control.
+
+`status.json` has a `gpu_headroom` object where the control runs: `state`
+(`idle`, `watching` a saturated GPU, or `capping`), the caps and, for a
+saturated GPU, its utilisation, state and highest state and the die
+temperature. Where it does not run, the journal says why. Settings in
+`/etc/aurora/power-budget.conf`:
+
+```
+# auto (default): on Macs with a battery | on: on desktops too | off
+gpu_headroom = auto
+# never cap below this fraction of the cluster's maximum frequency
+gpu_headroom_floor = 0.83
+# die temperatures in degrees Celsius: cap from, give back below (default: 6 less)
+gpu_headroom_temp = 90
+gpu_headroom_release_temp = 84
+# seconds without pressure before each operating point is given back
+gpu_headroom_hold = 5
+```
 
 ## Games
 

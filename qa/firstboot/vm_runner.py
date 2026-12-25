@@ -155,7 +155,10 @@ def _boot_vm_once(
 
     kvm = os.uname().machine == "aarch64" and os.access("/dev/kvm", os.R_OK | os.W_OK)
     accel = "kvm" if kvm else "tcg"
-    cpu = "host" if kvm else "max"
+    # Not "max": on GitHub's Neoverse-N2 runners that is so slow that systemd's own
+    # services run into their 45 s start limit (loading a BPF program took over 50 s).
+    # Neoverse N1 also has 16K pages and passes on N2 and V3 runners.
+    cpu = "host" if kvm else "neoverse-n1"
 
     qemu_base = [
         "qemu-system-aarch64",

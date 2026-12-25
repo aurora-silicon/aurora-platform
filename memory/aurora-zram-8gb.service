@@ -1,0 +1,17 @@
+[Unit]
+Description=Size compressed swap for 8 GB of memory
+Documentation=man:zram-generator.conf(5)
+DefaultDependencies=no
+Before=systemd-zram-setup@zram0.service
+# 8 GB Macs report 7.3 to 7.9 GiB. Larger ones keep the distribution's size.
+ConditionMemory=<=9G
+# zram-generator reads /run before the others, and the owner's file must win.
+ConditionPathExists=!/run/systemd/zram-generator.conf
+ConditionPathExists=!/etc/systemd/zram-generator.conf
+ConditionPathExists=!/usr/local/lib/systemd/zram-generator.conf
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# systemd-zram-setup@.service reads the configuration again when it starts.
+ExecStart=/usr/bin/install -Dm644 /usr/lib/aurora/zram-8gb.conf /run/systemd/zram-generator.conf

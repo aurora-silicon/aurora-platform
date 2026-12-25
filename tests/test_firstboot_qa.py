@@ -13,7 +13,7 @@ import unittest
 
 from qa.firstboot.assertions import evaluate_boot_report, is_ppm_nonblank
 from qa.firstboot.cli import format_matrix_markdown
-from qa.firstboot.overlay import COLLECTOR_SH, STAGE_UNIT, build_newc_cpio, build_qa_overlay_cpio
+from qa.firstboot.overlay import COLLECTOR_SH, INITRD_ATTACH_SH, STAGE_UNIT, build_newc_cpio, build_qa_overlay_cpio
 from qa.firstboot.payload import (
     catalog_path,
     extract_uki,
@@ -290,6 +290,11 @@ class TopbarTests(unittest.TestCase):
         self.assertIn("no gnome-shell", self._boot(dict(self.ON, shells=[])).failures[0])
         self.assertFalse(self._boot(None).passed)
         self.assertTrue(self._boot(None, required=False).passed)
+
+    def test_collector_saves_cpuinfo_and_sound_cards(self) -> None:
+        # Neo rows report hidden SME and the sound cards from the QA boot itself.
+        self.assertIn('cp /proc/cpuinfo "$OUT_DIR/cpuinfo.txt"', COLLECTOR_SH)
+        self.assertIn('cp /proc/asound/cards "$OUT_DIR/asound-cards.txt"', COLLECTOR_SH)
 
     def test_collector_checks_every_shell_and_a_new_user(self) -> None:
         for needle in ("org.gnome.Shell.Extensions.GetExtensionInfo", "--mode=", "GNOME_SHELL_SESSION_MODE",
@@ -812,6 +817,75 @@ class ReceiptTests(unittest.TestCase):
         small = evaluate_boot_report({**rep, "root_size_bytes": rep["orig_root_bytes"]}, **kw)
         self.assertTrue(any("did not grow" in f for f in small.failures))
 
+    def test_shell_fallback_emits_install_ids_oobe_and_unit_results(self) -> None:
+        import json
+        import re
+        import subprocess
+        from qa.firstboot.assertions import evaluate_boot_report
+        from qa.firstboot.overlay import COLLECTOR_SH
+
+        match = re.search(
+            r'(?ms)^else\n(.*?)\nfi\n\n# Persist artifacts',
+            COLLECTOR_SH,
+        )
+        self.assertIsNotNone(match, "shell fallback block not found in COLLECTOR_SH")
+        fallback_body = match.group(1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_env = {
+                "PATH": "/usr/bin:/bin",
+                "OUT_DIR": tmp,
+                "BOOT_NUM": "1",
+                "WATCHDOG_MODE": "0",
+                "BOOT_SECS": "10.13",
+                "KERNEL_REL": "7.3.0-ecd83d78d58a",
+                "PAGE_SIZE": "16384",
+                "ROOT_UUID": "2b089422-ece4-4830-8908-eddbf5648de6",
+                "BOOT_UUID": "17898873-92fa-4650-9480-182c8386089b",
+                "ESP_SERIAL": "A51F-A2D4",
+                "ROOT_BYTES": "13412335616",
+                "ORIG_ROOT_BYTES": "11264851968",
+                "INITRD_ROOT_RESULT": "success",
+                "FB_RESULT": "success",
+                "OOBE_MODE": "text",
+                "OOBE_READY": "1",
+                "IDS_APPLIED": "boot_uuid=17898873-92fa-4650-9480-182c8386089b;root_uuid=2b089422-ece4-4830-8908-eddbf5648de6",
+                "IDS_CHANGED_EXISTS": "no",
+                "G_STATE": "inactive",
+                "DM_STATE": "inactive",
+                "FAILED_UNITS": "",
+                "PLYMOUTH_SEEN": "1",
+                "NET_ROUTE": "default via 10.1.1.1",
+                "NET_ADDRS": "end0=10.1.1.36/24",
+                "NET_MANAGER": "NetworkManager",
+                "NET_IFACES": "end0,wld0",
+            }
+            subprocess.run(["sh", "-eu", "-c", fallback_body], env=base_env, check=True)
+            report = json.loads((Path(tmp) / "qa-report.json").read_text())
+            kw = dict(
+                expect_root_uuid="2b089422-ece4-4830-8908-eddbf5648de6",
+                expect_boot_uuid="17898873-92fa-4650-9480-182c8386089b",
+                expect_esp_serial="A51F-A2D4",
+                boot_num=1,
+                budget_seconds=240,
+                require_ids_applied=True,
+                require_graphical=True,
+                require_network=True,
+            )
+            res = evaluate_boot_report(report, **kw)
+            self.assertTrue(res.passed, res.failures)
+            self.assertFalse(report["ids_changed_pending"])
+
+            # Missing install-ids.applied and failed aurora-firstboot must still fail.
+            bad_env = dict(base_env, IDS_APPLIED="", FB_RESULT="exit-code", IDS_CHANGED_EXISTS="yes")
+            subprocess.run(["sh", "-eu", "-c", fallback_body], env=bad_env, check=True)
+            bad_report = json.loads((Path(tmp) / "qa-report.json").read_text())
+            bad_res = evaluate_boot_report(bad_report, **kw)
+            self.assertFalse(bad_res.passed)
+            self.assertTrue(any("install-ids.applied" in f for f in bad_res.failures))
+            self.assertTrue(any("aurora-firstboot.service" in f for f in bad_res.failures))
+            self.assertTrue(bad_report["ids_changed_pending"])
+
 
 class BootConfigParserTests(unittest.TestCase):
     def test_parse_bls_entry(self) -> None:
@@ -1010,6 +1084,51 @@ class OverlayCpioTests(unittest.TestCase):
             self.assertEqual(os.readlink(want_link), "../aurora-qa-attach.service")
             # Must not touch etc/systemd/system (symlink in NixOS initrd).
             self.assertFalse((out / "etc/systemd/system").exists())
+
+    def _run_lock_step(self, *, named: bool = True, present: bool = True, lock_ok: bool = True):
+        """Run the step of the attach script that locks the Mac's own boot partition, on stand-in files."""
+        start = INITRD_ATTACH_SH.index('own=""\n')
+        end = INITRD_ATTACH_SH.index('esp_part="${loop}p1"\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "chosen").mkdir()
+            (t / "by-partuuid").mkdir()
+            if named:
+                (t / "chosen/asahi,efi-system-partition").write_bytes(b"ABCD-01\0")
+            if present:
+                (t / "nvme0n1p4").touch()
+                (t / "by-partuuid/abcd-01").symlink_to(t / "nvme0n1p4")
+            lock = t / "lock"
+            lock.write_text(f'#!/bin/sh\necho "locked $1"\nexit {0 if lock_ok else 1}\n')
+            lock.chmod(0o755)
+            step = (INITRD_ATTACH_SH[start:end]
+                    .replace("/proc/device-tree/chosen", str(t / "chosen"))
+                    .replace("/dev/disk/by-partuuid", str(t / "by-partuuid"))
+                    .replace("/usr/lib/aurora-qa/bin/aurora-qa-lock-part", str(lock))
+                    .replace("[ -b ", "[ -e ").replace("! -b ", "! -e ")
+                    .replace("/dev/kmsg", "/dev/stdout").replace("sleep 0.25", ":"))
+            proc = subprocess.run(
+                ["sh", "-c", 'set -u\nfail_safe_reboot() { echo "REBOOT: $1"; exit 1; }\nblkid() { :; }\n'
+                 + step + "echo CONTINUES\n"],
+                capture_output=True, text=True, check=False)
+            return proc.stdout.replace(str(t), "")
+
+    def test_macs_own_boot_partition_is_locked_before_the_image_starts(self) -> None:
+        out = self._run_lock_step()
+        self.assertIn("locked /nvme0n1p4", out)
+        self.assertIn("CONTINUES", out)
+
+    def test_image_does_not_start_without_the_lock(self) -> None:
+        for case in ({"named": False}, {"present": False}, {"lock_ok": False}):
+            with self.subTest(case):
+                out = self._run_lock_step(**case)
+                self.assertIn("REBOOT: ", out)
+                self.assertNotIn("CONTINUES", out)
+
+    def test_mac_run_carries_the_lock_tool(self) -> None:
+        source = (Path(__file__).resolve().parents[1] / "qa/firstboot/hw_runner.py").read_text()
+        self.assertIn('build_partition_lock(work_dir / "hw-modules" / "aurora-qa-lock-part")', source)
+        self.assertIn("(losetup_bin, spinner_bin, lock_bin)", source)
 
     def test_vm_mode_omits_hw_esp_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1289,3 +1408,49 @@ class WorkflowProfilesTests(unittest.TestCase):
         block = text.split("workflow_dispatch:", 1)[1].split("options:", 1)[1].split("default:", 1)[0]
         options = [line.strip()[2:] for line in block.splitlines() if line.strip().startswith("- ")]
         self.assertEqual(sorted(options), sorted(KNOWN_PROFILES))
+
+
+class HardwareSshResilienceTests(unittest.TestCase):
+    def test_sudo_ssh_prepends_sbin_to_path(self) -> None:
+        from unittest import mock
+
+        from qa.firstboot.hw_runner import _ssh
+
+        seen: list[str] = []
+
+        def fake_run(cmd, *, input, text, stdout, stderr, check, timeout):
+            seen.append(input)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch("qa.firstboot.hw_runner.subprocess.run", side_effect=fake_run):
+            _ssh("lab-host", "grub-reboot entry", sudo=True)
+            _ssh("lab-host", "uname -r", sudo=False)
+
+        self.assertTrue(seen[0].startswith('export PATH="/usr/sbin:/sbin:$PATH"\n'))
+        self.assertIn("grub-reboot entry", seen[0])
+        self.assertEqual(seen[1], "uname -r")
+
+    def test_wait_return_survives_ssh_timeout(self) -> None:
+        from unittest import mock
+
+        from qa.firstboot.hw_runner import _wait_return_to_production
+
+        calls = 0
+
+        def fake_ssh(host, remote_cmd, *, timeout=60, check=True, sudo=True):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise subprocess.TimeoutExpired(["ssh", host], timeout)
+            out = "boot_id=new-id\nuname=7.4.0-aurora\nsaved=0\nnext=\nselinux=none\nfailed=0\n"
+            return subprocess.CompletedProcess(["ssh", host], 0, out, "")
+
+        with (
+            mock.patch("qa.firstboot.hw_runner._ssh", side_effect=fake_ssh),
+            mock.patch("qa.firstboot.hw_runner.time.sleep"),
+        ):
+            state = _wait_return_to_production("lab-host", "old-id", "7.4.0-aurora", timeout_sec=60)
+
+        self.assertEqual(calls, 2)
+        self.assertEqual(state["boot_id"], "new-id")
+        self.assertEqual(state["uname"], "7.4.0-aurora")

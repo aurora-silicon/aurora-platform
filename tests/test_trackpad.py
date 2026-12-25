@@ -4,9 +4,12 @@
 from contextlib import redirect_stdout
 import importlib.machinery
 import importlib.util
+import fcntl
 import io
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -61,6 +64,26 @@ class TrackpadTests(unittest.TestCase):
         self.assertEqual(self.run_cli('--force'), 'info info\n')
         self.assertFalse(list(self.app.STATE.iterdir()))
         self.assertFalse(self.app.OPTIONS.exists())
+
+    def test_the_lock_is_private_to_the_helper(self):
+        # Everyone may open the state directory, so a lock on the directory
+        # itself does not hold up the helper; its own lock file does.
+        script = ('import fcntl, os, sys\n'
+                  'fd = os.open(sys.argv[1], os.O_RDONLY)\n'
+                  'try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+                  'except BlockingIOError: sys.exit(3)\n')
+        directory = os.open(self.app.STATE, os.O_RDONLY)
+        self.addCleanup(os.close, directory)
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        blocking = self.app.fcntl.flock
+        def flock(fd, operation):
+            blocking(fd, operation | fcntl.LOCK_NB)
+            held = subprocess.run([sys.executable, '-I', '-c', script, str(self.app.STATE / 'lock')])
+            self.assertEqual(held.returncode, 3)
+        with patch.object(self.app.fcntl, 'flock', flock):
+            self.run_cli('firm')
+        self.assertEqual(self.run_cli(), 'firm\n')
+        self.assertEqual((self.app.STATE / 'lock').stat().st_mode & 0o777, 0o600)
 
     def test_presets_boot_and_rebind(self):
         self.run_cli('--restore')
@@ -127,7 +150,7 @@ class TrackpadTests(unittest.TestCase):
             with failure, self.assertRaises(OSError):
                 self.run_cli('firm')
             self.assertEqual(self.run_cli(), 'light\n')
-            self.assertEqual(list(self.app.STATE.iterdir()), [self.saved])
+            self.assertEqual(set(self.app.STATE.iterdir()), {self.saved, self.app.STATE / 'lock'})
             self.assertEqual(self.saved.read_text(), '.AURORA_CLICK_LEVEL=light\n')
 
     def test_key_is_pending_until_module_load(self):

@@ -1,0 +1,158 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""aurora-control: change Aurora settings of this Mac (control/README.md)."""
+import glob
+import os
+import subprocess
+import sys
+
+VERSION = '1.2'
+HELPER = '/usr/libexec/aurora/aurora-control-helper'
+NOTCH = '/sys/class/drm/card*-eDP-*/notch'
+PRIVACY = '/sys/module/capture_privacy/parameters'
+NEXT_START = '/var/lib/aurora/control/privacy'
+DESKTOP = ('/usr/share/wayland-sessions/*.desktop', '/usr/share/xsessions/*.desktop',
+           '/etc/systemd/system/display-manager.service')
+
+OK, FAILED, USAGE, NO_HARDWARE, NO_RIGHTS = range(5)
+
+HELP = """\
+Usage: aurora-control notch on|off|status
+       aurora-control privacy on|off|status
+       aurora-control privacy style NAME|list
+
+  notch on      use the whole screen, including the area beside the notch
+  notch off     keep the desktop below the notch
+  notch status  show the current setting
+                (text consoles always stay below the notch)
+
+  privacy on      show on the screen when the camera or microphone is in use
+  privacy off     stop showing it; needs an administrator and a restart
+  privacy status  show the current setting
+  privacy style   choose how it looks; 'list' names the styles
+
+Changes are kept after a restart, and all but 'privacy off' are immediate.
+
+  --help        show this help
+  --version     show the version
+
+Exit codes: 0 done, 1 failed, 2 wrong arguments, 3 this Mac does not have it,
+4 no permission.
+"""
+
+NOTCH_TEXT = {
+    'shown': 'Notch: on. The desktop uses the whole screen.',
+    'hidden': 'Notch: off. The desktop stays below the notch.',
+}
+CONSOLE_TEXT = {
+    'shown': 'Notch: on, for a desktop. The text console always stays below the notch.',
+    'hidden': 'Notch: off. The text console always stays below the notch.',
+}
+
+STYLES = {
+    'auto': 'a dot next to a notch, otherwise an outline',
+    'dot': 'a small dot next to the camera',
+    'outline': 'a line around the camera area, or along the top edge',
+}
+PRIVACY_WARNING = ('Without the indicator, a program can use the camera or microphone '
+                   'without the screen showing it.')
+
+
+def fail(message, code):
+    print(message, file=sys.stderr)
+    return code
+
+
+def as_root(*args):
+    """Run the helper, through polkit unless this is root already."""
+    command = [HELPER, *args]
+    if os.geteuid() != 0:
+        command.insert(0, 'pkexec')
+    try:
+        code = subprocess.run(command).returncode
+    except FileNotFoundError:
+        return fail(f'{command[0]} is not installed. Try again with sudo.', FAILED)
+    if command[0] == 'pkexec' and code in (126, 127):
+        return fail('No permission. Try again with sudo.', NO_RIGHTS)
+    return code if code in range(5) else FAILED
+
+
+def notch(value):
+    files = glob.glob(NOTCH)
+    if not files:
+        return fail('This Mac has no notch.', NO_HARDWARE)
+    if value != 'status':
+        code = as_root('notch', value)
+        if code != OK:
+            return code
+    try:
+        with open(files[0], encoding='ascii') as file:
+            state = file.read().strip()
+    except OSError as error:
+        return fail(f'Cannot read the notch setting: {error.strerror}.', FAILED)
+    text = NOTCH_TEXT if any(map(glob.glob, DESKTOP)) else CONSOLE_TEXT
+    print(text.get(state, f'Notch: {state}'))
+    return OK
+
+
+def read(path):
+    try:
+        with open(path, encoding='ascii') as file:
+            return file.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def privacy(value, style=None):
+    mode = read(f'{PRIVACY}/mode')
+    if mode is None:
+        return fail('This system has no on-screen privacy indicator.', NO_HARDWARE)
+    if style == 'list':
+        current = read(f'{PRIVACY}/style')
+        for name, text in STYLES.items():
+            print(f"{'*' if name == current else ' '} {name:8} {text}")
+        return OK
+    if value == 'off':
+        print(PRIVACY_WARNING, flush=True)
+    if value != 'status':
+        code = as_root(f'privacy-{value}', *([style] if style else []))
+        if code != OK:
+            return code
+        mode = read(f'{PRIVACY}/mode')
+    state = 'off' if mode == '0' else 'on'
+    print(f"Privacy indicator: {state}, style {read(f'{PRIVACY}/style')}.")
+    if state == 'off':
+        print('Your desktop may show an icon of its own.')
+    elif read(NEXT_START) == 'off':
+        print('It is off after the next restart.')
+    return OK
+
+
+# setting: (function, the arguments it takes)
+SETTINGS = {
+    'notch': (notch, [['on'], ['off'], ['status']]),
+    'privacy': (privacy, [['on'], ['off'], ['status'], *(['style', s] for s in ('list', *STYLES))]),
+}
+
+
+def main(args):
+    if args in (['--help'], ['-h']):
+        print(HELP, end='')
+        return OK
+    if args == ['--version']:
+        print(f'aurora-control {VERSION}')
+        return OK
+    if not args:
+        print(HELP, end='', file=sys.stderr)
+        return USAGE
+    if args[0] not in SETTINGS:
+        return fail(f"Unknown setting '{args[0]}'. See aurora-control --help.", USAGE)
+    function, forms = SETTINGS[args[0]]
+    if args[1:] not in forms:
+        choices = ', '.join(' '.join(form) for form in forms)
+        return fail(f"After 'aurora-control {args[0]}', use one of: {choices}.", USAGE)
+    return function(*args[1:])
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
