@@ -266,3 +266,32 @@ Install `sep_csr_service.py` via the opt-in `install-attestation-stage1`
 target; the default install is unchanged. This verifier checks cryptographic
 attestation evidence only and does not establish DMA isolation, release-key
 custody, or upstream game runtime support.
+
+### Stage 1 hybrid PQ (`alg = 2`, Ed25519 + ML-DSA-65) policy & `prev-stage-N` evidence
+
+Stage 1 verified boot supports both classical `AURSIG01` (`alg = 1`, Ed25519;
+`b21`/`b22`) and hybrid `AURSIG02` (`alg = 2`, Ed25519 + FIPS 204 ML-DSA-65;
+`b23`):
+
+* `sep_stage1/manifest.py` supports FIPS 204 `ml-dsa-65`
+  (`OID 2.16.840.1.101.3.4.3.18`, 1,952 B public key, 3,309 B signature)
+  alongside `ml-dsa-87`, and provides `parse_aura_sig_record()` /
+  `verify_aura_sig_record()` for `AURSIG01` (`alg = 1`) and `AURSIG02`
+  (`alg = 2`, hybrid key ID `SHA-256("AURA-KEY-V2\0" || ed25519_pk || mldsa65_pk)[:8]`).
+* `sep_stage1/verifier.py` authenticates optional `prev_stage_evidence`
+  (`prev-stage-N` strings) by re-hashing each raw string with SHA-384 against
+  the hardware-locked `AURMBL01` entry and verifying its verdict code. Both
+  7-field `b21`/`b22` records (`alg = 1` inferred for signed verdicts) and
+  8-field `b23` records (`;ed25519` / `;ed25519+ml-dsa-65` / `;1` / `;2`) are
+  accepted. `details["measured_boot"]["stage1_info"]` reports `sig_alg`,
+  `sig_alg_name`, `pq_verified`, `min_security_version`, `key_ids`, and
+  `policies`. Enabling `require_pq_stage1=True` (`--require-pq-stage1`) rejects
+  classic `alg = 1` downgrades and unauthenticated chains; `min_stage2_security_version`
+  and `allowed_stage1_key_ids` reject rollbacks and unpinned Stage 1 keys.
+* `reference.py` supports an optional signed `stage1_policy` object on
+  `sep-csr/1` manifests (`min_alg`, `require_pq`, `min_security_version`,
+  `allowed_key_ids`), encoded in CoMID key `5` and verified via
+  `check_sep_csr_policy()`. Omitting `stage1_policy` produces byte-identical
+  `b21`/`b22` CoRIM CBOR and keeps `check_sep_csr()` unchanged.
+  `sep_csr_service.py` enforces the stricter of CoRIM `stage1_policy` and CLI
+  flags (`--require-pq-stage1`, `--min-stage2-security-version`).

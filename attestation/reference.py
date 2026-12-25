@@ -29,6 +29,10 @@ _SEP_CSR_ESP_ONLY = {"esp-dtb", "esp-kernel", "esp-initramfs"}
 _SEP_CSR_COMMON_OPT = {"u-boot", "uki", "payloads", "cmdline"}
 _PREV_STAGE_RE = re.compile(r"^prev-stage-[0-9]+$")
 SEP_CSR_SLOT_UUID = "ebf955d9c5655d26a59babedaafdcc7f"
+STAGE1_SIG_ALG_ED25519 = 1
+STAGE1_SIG_ALG_HYBRID_MLDSA65 = 2
+_STAGE1_POLICY_KEYS = {"min_alg", "require_pq", "min_security_version", "allowed_key_ids"}
+_HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 SHA256_ALG_ID = 1
 SHA384_ALG_ID = 7
 MAX_SECBOOT_VERDICT = 7
@@ -89,6 +93,47 @@ def _check_verdicts(verdicts, keys):
     return out
 
 
+def _check_stage1_policy(policy):
+    """Validate optional Stage 1 PQ/rollback policy block for sep-csr/1 CoRIMs."""
+    require(isinstance(policy, dict) and bool(policy), "stage1_policy must be a non-empty object")
+    require(set(policy) <= _STAGE1_POLICY_KEYS, "unknown stage1_policy keys")
+
+    min_alg = policy.get("min_alg")
+    require_pq = policy.get("require_pq")
+    if min_alg is not None:
+        require(type(min_alg) is int and min_alg in (STAGE1_SIG_ALG_ED25519, STAGE1_SIG_ALG_HYBRID_MLDSA65),
+                "invalid stage1_policy.min_alg")
+    if require_pq is not None:
+        require(type(require_pq) is bool, "invalid stage1_policy.require_pq")
+    if min_alg is not None and require_pq is not None:
+        require(require_pq == (min_alg == STAGE1_SIG_ALG_HYBRID_MLDSA65),
+                "conflicting stage1_policy min_alg and require_pq")
+    if min_alg is None and require_pq is not None:
+        min_alg = STAGE1_SIG_ALG_HYBRID_MLDSA65 if require_pq else STAGE1_SIG_ALG_ED25519
+    elif min_alg is not None and require_pq is None:
+        require_pq = min_alg == STAGE1_SIG_ALG_HYBRID_MLDSA65
+    elif min_alg is None and require_pq is None:
+        min_alg = STAGE1_SIG_ALG_ED25519
+        require_pq = False
+
+    out = {"min_alg": min_alg, "require_pq": require_pq}
+    if "min_security_version" in policy:
+        sv = policy["min_security_version"]
+        require(type(sv) is int and 0 <= sv < (1 << 32), "invalid stage1_policy.min_security_version")
+        out["min_security_version"] = sv
+    if "allowed_key_ids" in policy:
+        kids = policy["allowed_key_ids"]
+        require(isinstance(kids, list) and bool(kids), "invalid stage1_policy.allowed_key_ids")
+        norm = []
+        for kid in kids:
+            require(isinstance(kid, str) and _HEX16_RE.fullmatch(kid),
+                    "stage1_policy.allowed_key_ids entries must be 16 lowercase hex chars")
+            norm.append(kid)
+        require(len(norm) == len(set(norm)), "duplicate stage1_policy.allowed_key_ids")
+        out["allowed_key_ids"] = sorted(norm)
+    return out
+
+
 def is_sep_csr_component_set(keys):
     names = set(keys)
     if not (SEP_CSR_CORE_FIELDS <= names):
@@ -131,9 +176,12 @@ def parts(manifest, signer):
     require(isinstance(manifest, dict) and "values" in manifest
             and isinstance(manifest["values"], dict), "manifest keys")
     uri = profile(manifest["values"])
-    expected_keys = ({"release", "expires", "values", "verdicts"}
-                     if uri == SEP_CSR_PROFILE else {"release", "expires", "values"})
-    require(set(manifest) == expected_keys, "manifest keys")
+    if uri == SEP_CSR_PROFILE:
+        base_keys = {"release", "expires", "values", "verdicts"}
+        extra_keys = set(manifest) - base_keys
+        require(base_keys <= set(manifest) and extra_keys <= {"stage1_policy"}, "manifest keys")
+    else:
+        require(set(manifest) == {"release", "expires", "values"}, "manifest keys")
     name, end, values = (manifest[k] for k in ("release", "expires", "values"))
     require(isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,120}", name),
             "release")
@@ -144,8 +192,11 @@ def parts(manifest, signer):
     # draft-ietf-rats-corim-12, inline COSE_Sign1; SHA-256 alg ID 1, SHA-384 alg ID 7.
     meta = {0: {0: "Aurora lab"}}
     protected = encode({1: -7, 3: "application/rim+cbor", 4: kid, 8: encode(meta)})
+    stage1_policy = None
     if uri == SEP_CSR_PROFILE:
         verdicts = _check_verdicts(manifest["verdicts"], values)
+        if "stage1_policy" in manifest:
+            stage1_policy = _check_stage1_policy(manifest["stage1_policy"])
         claims = [
             {0: k, 1: {2: [[SHA384_ALG_ID, digest384(values[k])]],
                        4: TAG(560, verdicts[k].to_bytes(4, "little"))}}
@@ -159,6 +210,14 @@ def parts(manifest, signer):
         model = "TPM_GUEST combined log" if uri in COMBINED_PROFILES else "TPM_GUEST P1b"
         env = {0: {1: "Aurora Silicon", 2: model}}
     comid = {1: {0: name}, 4: {0: [[env, claims]]}}
+    if stage1_policy is not None:
+        # Canonical extension map signed inside CoMID (omitted for b21/b22 CoRIMs for exact wire compat).
+        policy_cbor = {0: stage1_policy["min_alg"], 1: stage1_policy["require_pq"]}
+        if "min_security_version" in stage1_policy:
+            policy_cbor[2] = stage1_policy["min_security_version"]
+        if "allowed_key_ids" in stage1_policy:
+            policy_cbor[3] = [bytes.fromhex(k) for k in stage1_policy["allowed_key_ids"]]
+        comid[5] = policy_cbor
     payload = encode(TAG(501, {0: name, 1: [TAG(506, encode(comid))],
                                3: TAG(32, uri), 4: {1: TAG(1, end)}}))
     return protected, payload
@@ -190,10 +249,18 @@ def check(manifest, signer, signed):
 
 def check_sep_csr(manifest, signer, signed):
     """Verify a signed sep-csr/1 CoRIM and return (sha384_components, verdicts)."""
+    components, verdicts, _ = check_sep_csr_policy(manifest, signer, signed)
+    return components, verdicts
+
+
+def check_sep_csr_policy(manifest, signer, signed):
+    """Verify a signed sep-csr/1 CoRIM and return (sha384_components, verdicts, stage1_policy)."""
     components = check(manifest, signer, signed)
     require(profile(components) == SEP_CSR_PROFILE, "expected SEP CSR profile")
     verdicts = _check_verdicts(manifest["verdicts"], components)
-    return components, verdicts
+    stage1_policy = (_check_stage1_policy(manifest["stage1_policy"])
+                     if "stage1_policy" in manifest else None)
+    return components, verdicts, stage1_policy
 
 
 def main():

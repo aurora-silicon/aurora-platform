@@ -283,6 +283,87 @@ class SepCsrCorimTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"unexpectedly accepted {sorted(bad_keys)}"):
                 ref.signing_input(bad_m, self.pub_pem)
 
+    def test_stage1_pq_policy_roundtrip_and_tamper_rejection(self):
+        # Legacy b21/b22 manifest without stage1_policy omits CoMID key 5 and returns policy=None.
+        legacy = _sample_sep_csr_manifest(enforcing=True)
+        legacy_corim = self._sign_manifest(legacy)
+        _, _, legacy_policy = ref.check_sep_csr_policy(legacy, self.pub_pem, legacy_corim)
+        self.assertIsNone(legacy_policy)
+        legacy_comid = cbor2.loads(cbor2.loads(cbor2.loads(legacy_corim).value[2]).value[1][0].value)
+        self.assertNotIn(5, legacy_comid)
+
+        # Classic alg=1 explicit policy round-trip.
+        classic_m = _sample_sep_csr_manifest(enforcing=True)
+        classic_m["stage1_policy"] = {"min_alg": 1, "min_security_version": 2}
+        classic_corim = self._sign_manifest(classic_m)
+        _, _, classic_policy = ref.check_sep_csr_policy(classic_m, self.pub_pem, classic_corim)
+        self.assertEqual(classic_policy, {"min_alg": 1, "require_pq": False, "min_security_version": 2})
+
+        # Hybrid alg=2 PQ policy round-trip + CoMID key 5 wire check.
+        pq_m = _sample_sep_csr_manifest(enforcing=True)
+        pq_m["stage1_policy"] = {
+            "min_alg": 2,
+            "require_pq": True,
+            "min_security_version": 5,
+            "allowed_key_ids": ["deadbeefcafebabe", "0123456789abcdef"],
+        }
+        pq_corim = self._sign_manifest(pq_m)
+        _, _, pq_policy = ref.check_sep_csr_policy(pq_m, self.pub_pem, pq_corim)
+        self.assertEqual(
+            pq_policy,
+            {
+                "min_alg": 2,
+                "require_pq": True,
+                "min_security_version": 5,
+                "allowed_key_ids": ["0123456789abcdef", "deadbeefcafebabe"],
+            },
+        )
+        pq_comid = cbor2.loads(cbor2.loads(cbor2.loads(pq_corim).value[2]).value[1][0].value)
+        self.assertEqual(pq_comid[5][0], 2)
+        self.assertIs(pq_comid[5][1], True)
+        self.assertEqual(pq_comid[5][2], 5)
+        self.assertEqual(
+            pq_comid[5][3],
+            [bytes.fromhex("0123456789abcdef"), bytes.fromhex("deadbeefcafebabe")],
+        )
+
+        # Downgrading or stripping signed stage1_policy fails COSE_Sign1 verification.
+        downgraded = copy.deepcopy(pq_m)
+        downgraded["stage1_policy"]["min_alg"] = 1
+        downgraded["stage1_policy"]["require_pq"] = False
+        with self.assertRaises(InvalidSignature):
+            ref.check_sep_csr_policy(downgraded, self.pub_pem, pq_corim)
+
+        stripped = copy.deepcopy(pq_m)
+        del stripped["stage1_policy"]
+        with self.assertRaises(InvalidSignature):
+            ref.check_sep_csr_policy(stripped, self.pub_pem, pq_corim)
+
+        rollback = copy.deepcopy(pq_m)
+        rollback["stage1_policy"]["min_security_version"] = 1
+        with self.assertRaises(InvalidSignature):
+            ref.check_sep_csr_policy(rollback, self.pub_pem, pq_corim)
+
+        # Malformed stage1_policy rejected fail-closed.
+        for bad_policy in (
+            {},
+            {"min_alg": 1, "require_pq": True},
+            {"min_alg": 2, "require_pq": False},
+            {"min_alg": 3},
+            {"min_alg": True},
+            {"require_pq": 1},
+            {"min_security_version": -1},
+            {"min_security_version": True},
+            {"allowed_key_ids": []},
+            {"allowed_key_ids": ["NOTHEX"]},
+            {"allowed_key_ids": ["0123456789abcdef", "0123456789abcdef"]},
+            {"unknown": 1},
+        ):
+            bad_m = _sample_sep_csr_manifest(enforcing=True)
+            bad_m["stage1_policy"] = bad_policy
+            with self.assertRaises(ValueError, msg=f"unexpectedly accepted stage1_policy={bad_policy!r}"):
+                ref.signing_input(bad_m, self.pub_pem)
+
 
 if __name__ == "__main__":
     unittest.main()

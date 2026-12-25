@@ -49,15 +49,20 @@ MANIFEST_SCHEMA_VERSION = "aurora-stage1-manifest-v1"
 MANIFEST_SIGNING_DOMAIN_PREFIX = b"aurora-stage1-manifest-v1\n"
 
 CLASSICAL_ALGS = frozenset({"ed25519", "ecdsa-p384"})
-PQ_ALGS = frozenset({"ml-dsa-87"})
+PQ_ALGS = frozenset({"ml-dsa-65", "ml-dsa-87"})
 SUPPORTED_ALGS = CLASSICAL_ALGS | PQ_ALGS
 
 # Strict SPKI AlgorithmIdentifier OIDs
 OID_ED25519 = "1.3.101.112"
+OID_ML_DSA_65 = "2.16.840.1.101.3.4.3.18"
 OID_ML_DSA_87 = "2.16.840.1.101.3.4.3.19"
 
-# Exact FIPS 204 / RFC 8410 raw signature lengths
+# Exact FIPS 204 / RFC 8410 raw public-key and signature lengths
+ED25519_PK_LEN = 32
 ED25519_SIG_LEN = 64
+ML_DSA_65_PK_LEN = 1952
+ML_DSA_65_SIG_LEN = 3309
+ML_DSA_87_PK_LEN = 2592
 ML_DSA_87_SIG_LEN = 4627
 
 # Canonical 8 KiB binary boot-time signature record framing
@@ -70,8 +75,29 @@ SIGNATURE_RECORD_ALG_TO_ID: Dict[str, int] = {
     "ed25519": 1,
     "ecdsa-p384": 2,
     "ml-dsa-87": 3,
+    "ml-dsa-65": 4,
 }
 SIGNATURE_RECORD_ID_TO_ALG: Dict[int, str] = {v: k for k, v in SIGNATURE_RECORD_ALG_TO_ID.items()}
+
+# Stage 1 Aura boot-time signature records (AURSIG01 alg=1 Ed25519, AURSIG02 alg=2 Ed25519 + ML-DSA-65)
+AURA_SIG_ALG_ED25519 = 1
+AURA_SIG_ALG_HYBRID_MLDSA65 = 2
+AURA_SIG_MAGIC_V1 = b"AURSIG01"
+AURA_SIG_MAGIC_V2 = b"AURSIG02"
+AURA_SIG_DOMAIN_V1 = b"AURA-SIG-V1\x00\x00\x00\x00\x00"
+AURA_SIG_DOMAIN_V2 = b"AURA-SIG-V2\x00\x00\x00\x00\x00"
+AURA_KEY_DOMAIN_V2 = b"AURA-KEY-V2\x00"
+AURA_SIG_HEADER_FMT = "<8sIIIIQ8s"
+AURA_SIG_HEADER_LEN = struct.calcsize(AURA_SIG_HEADER_FMT)  # 40 bytes
+AURA_SIG_BODY_V1_LEN = AURA_SIG_HEADER_LEN + ED25519_SIG_LEN  # 104 bytes
+AURA_SIG_BODY_V2_LEN = AURA_SIG_HEADER_LEN + ED25519_SIG_LEN + ML_DSA_65_SIG_LEN  # 3413 bytes
+AURA_SIG_RECORD_TAG = b"aura_sig"
+AURA_SIG_FORM_MASK = 0xF
+AURA_SIG_FORM_PAYLOADS = 1
+AURA_SIG_FORM_IMAGE = 2
+
+_ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+_ML_DSA_65_SPKI_PREFIX = bytes.fromhex("308207b2300b0609608648016503040312038207a100")
 
 # Default maximum manifest TTL (90 days)
 DEFAULT_MAX_MANIFEST_TTL_SECONDS = 90 * 86400
@@ -227,14 +253,22 @@ def validate_spki_for_algorithm(alg: str, pubkey_bytes: bytes) -> bytes:
                 )
             if len(key_bits) != 32:
                 raise ValueError(f"Ed25519 public key must be 32 bytes, got {len(key_bits)}")
+        elif alg_norm == "ml-dsa-65":
+            if alg_oid != OID_ML_DSA_65 or len(alg_ch) != 1:
+                raise ValueError(
+                    f"SPKI AlgorithmIdentifier mismatch for ml-dsa-65: got OID {alg_oid} "
+                    f"(params={len(alg_ch) - 1}), expected {OID_ML_DSA_65} with absent parameters"
+                )
+            if len(key_bits) != ML_DSA_65_PK_LEN:
+                raise ValueError(f"ML-DSA-65 public key must be {ML_DSA_65_PK_LEN} bytes, got {len(key_bits)}")
         elif alg_norm == "ml-dsa-87":
             if alg_oid != OID_ML_DSA_87 or len(alg_ch) != 1:
                 raise ValueError(
                     f"SPKI AlgorithmIdentifier mismatch for ml-dsa-87: got OID {alg_oid} "
                     f"(params={len(alg_ch) - 1}), expected {OID_ML_DSA_87} with absent parameters"
                 )
-            if len(key_bits) != 2592:
-                raise ValueError(f"ML-DSA-87 public key must be 2592 bytes, got {len(key_bits)}")
+            if len(key_bits) != ML_DSA_87_PK_LEN:
+                raise ValueError(f"ML-DSA-87 public key must be {ML_DSA_87_PK_LEN} bytes, got {len(key_bits)}")
         elif alg_norm == "ecdsa-p384":
             if alg_oid != OID_EC_PUBLIC_KEY or len(alg_ch) != 2:
                 raise ValueError(
@@ -265,6 +299,9 @@ def validate_signature_format(alg: str, signature: bytes) -> None:
     if alg_norm == "ed25519":
         if len(signature) != ED25519_SIG_LEN:
             raise ValueError(f"Ed25519 signature must be exactly {ED25519_SIG_LEN} bytes (got {len(signature)}B)")
+    elif alg_norm == "ml-dsa-65":
+        if len(signature) != ML_DSA_65_SIG_LEN:
+            raise ValueError(f"ML-DSA-65 signature must be exactly {ML_DSA_65_SIG_LEN} bytes (got {len(signature)}B)")
     elif alg_norm == "ml-dsa-87":
         if len(signature) != ML_DSA_87_SIG_LEN:
             raise ValueError(f"ML-DSA-87 signature must be exactly {ML_DSA_87_SIG_LEN} bytes (got {len(signature)}B)")
@@ -577,8 +614,7 @@ def canonical_manifest_bytes(doc: Mapping[str, Any]) -> bytes:
 
 
 @functools.lru_cache(maxsize=1)
-def openssl_supports_ml_dsa_87() -> bool:
-    """Return True if the system OpenSSL CLI advertises FIPS 204 ML-DSA-87 support."""
+def _openssl_signature_algorithms_text() -> str:
     try:
         proc = subprocess.run(
             ["openssl", "list", "-signature-algorithms"],
@@ -587,21 +623,36 @@ def openssl_supports_ml_dsa_87() -> bool:
             check=False,
         )
     except OSError:
-        return False
+        return ""
     if proc.returncode != 0:
-        return False
-    text = proc.stdout.decode("utf-8", errors="ignore").upper()
+        return ""
+    return proc.stdout.decode("utf-8", errors="ignore").upper()
+
+
+@functools.lru_cache(maxsize=1)
+def openssl_supports_ml_dsa_65() -> bool:
+    """Return True if the system OpenSSL CLI advertises FIPS 204 ML-DSA-65 support."""
+    text = _openssl_signature_algorithms_text()
+    return "ML-DSA-65" in text or "MLDSA65" in text
+
+
+@functools.lru_cache(maxsize=1)
+def openssl_supports_ml_dsa_87() -> bool:
+    """Return True if the system OpenSSL CLI advertises FIPS 204 ML-DSA-87 support."""
+    text = _openssl_signature_algorithms_text()
     return "ML-DSA-87" in text or "MLDSA87" in text
 
 
 def openssl_verify_signature(alg: str, pubkey_pem: bytes, message: bytes, signature: bytes) -> bool:
-    """Verify a classical (ed25519, ecdsa-p384) or FIPS 204 (ml-dsa-87) signature via OpenSSL.
+    """Verify a classical (ed25519, ecdsa-p384) or FIPS 204 (ml-dsa-65, ml-dsa-87) signature via OpenSSL.
 
     Strictly validates SPKI AlgorithmIdentifier OID + exact signature format/length BEFORE
     invoking OpenSSL. Returns False cleanly if OpenSSL is unavailable.
     """
     alg_norm = alg.lower()
     if alg_norm not in SUPPORTED_ALGS:
+        return False
+    if alg_norm == "ml-dsa-65" and not openssl_supports_ml_dsa_65():
         return False
     if alg_norm == "ml-dsa-87" and not openssl_supports_ml_dsa_87():
         return False
@@ -1114,6 +1165,11 @@ def verify_hybrid_manifest(
         if fn is not None:
             ok = bool(fn(sig.alg, verify_pub_pem, canonical_msg, raw_sig))
         else:
+            if sig.alg == "ml-dsa-65" and not openssl_supports_ml_dsa_65():
+                errors.append(
+                    "System OpenSSL lacks ML-DSA-65 support and no custom 'ml-dsa-65' verifier callback was supplied"
+                )
+                continue
             if sig.alg == "ml-dsa-87" and not openssl_supports_ml_dsa_87():
                 errors.append(
                     "System OpenSSL lacks ML-DSA-87 support and no custom 'ml-dsa-87' verifier callback was supplied"
@@ -1131,11 +1187,11 @@ def verify_hybrid_manifest(
         elif sig.alg in PQ_ALGS:
             verified_pq.append(tag)
 
-    # Strict hybrid AND policy: BOTH classical and FIPS 204 ML-DSA-87 MUST verify.
+    # Strict hybrid AND policy: BOTH classical and FIPS 204 PQ (ml-dsa-65 / ml-dsa-87) MUST verify.
     if not verified_classical:
         errors.append("Hybrid AND policy failed: no verified classical signature (ed25519 or ecdsa-p384)")
     if not verified_pq:
-        errors.append("Hybrid AND policy failed: no verified post-quantum signature (ml-dsa-87)")
+        errors.append("Hybrid AND policy failed: no verified post-quantum signature (ml-dsa-65 or ml-dsa-87)")
 
     return ManifestVerifyResult(
         valid=(len(errors) == 0),
@@ -1144,3 +1200,186 @@ def verify_hybrid_manifest(
         verified_pq=verified_pq,
         errors=errors,
     )
+
+
+# ---------------------------------------------------------------------------
+# Stage 1 Aura Signature Record (AURSIG01 alg=1 / AURSIG02 alg=2) Verifier
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AuraSigRecord:
+    """Decoded Stage 1 ``AURSIG01`` (alg=1) or hybrid ``AURSIG02`` (alg=2) record body."""
+
+    version: int
+    alg: int
+    security_version: int
+    flags: int
+    covered_len: int
+    key_id: bytes
+    header_bytes: bytes
+    ed25519_sig: bytes
+    mldsa65_sig: Optional[bytes] = None
+
+    @property
+    def is_pq_hybrid(self) -> bool:
+        return self.alg == AURA_SIG_ALG_HYBRID_MLDSA65
+
+    @property
+    def alg_name(self) -> str:
+        return "ed25519+ml-dsa-65" if self.alg == AURA_SIG_ALG_HYBRID_MLDSA65 else "ed25519"
+
+    @property
+    def key_id_hex(self) -> str:
+        return self.key_id.hex()
+
+
+def aura_key_id(ed25519_pub: bytes, mldsa65_pub: Optional[bytes] = None) -> bytes:
+    """Compute the 8-byte Aura key ID (classical Ed25519 or domain-separated hybrid V2)."""
+    if len(ed25519_pub) != ED25519_PK_LEN:
+        raise ValueError(f"Ed25519 raw public key must be {ED25519_PK_LEN} bytes (got {len(ed25519_pub)}B)")
+    if mldsa65_pub is None:
+        return hashlib.sha256(ed25519_pub).digest()[:8]
+    if len(mldsa65_pub) != ML_DSA_65_PK_LEN:
+        raise ValueError(f"ML-DSA-65 raw public key must be {ML_DSA_65_PK_LEN} bytes (got {len(mldsa65_pub)}B)")
+    return hashlib.sha256(AURA_KEY_DOMAIN_V2 + ed25519_pub + mldsa65_pub).digest()[:8]
+
+
+def aura_sig_signing_message(record: AuraSigRecord, payload_sha256: bytes) -> bytes:
+    """Build the 88-byte signed message ``DOMAIN || header[40] || SHA-256(covered)[32]``."""
+    if len(payload_sha256) != 32:
+        raise ValueError(f"payload_sha256 must be 32 bytes (got {len(payload_sha256)}B)")
+    domain = AURA_SIG_DOMAIN_V2 if record.alg == AURA_SIG_ALG_HYBRID_MLDSA65 else AURA_SIG_DOMAIN_V1
+    return domain + record.header_bytes + payload_sha256
+
+
+def parse_aura_sig_record(buf: bytes) -> AuraSigRecord:
+    """Parse an ``AURSIG01`` (alg=1) or ``AURSIG02`` (alg=2) record body or ``aura_sig`` envelope."""
+    body = bytes(buf)
+    if body.startswith(AURA_SIG_RECORD_TAG):
+        if len(body) < 12:
+            raise ValueError("Truncated aura_sig record envelope")
+        rec_size = struct.unpack_from("<I", body, 8)[0]
+        if rec_size != len(body) or rec_size < 12 + AURA_SIG_BODY_V1_LEN:
+            raise ValueError(f"Invalid aura_sig envelope size ({rec_size}B vs {len(body)}B)")
+        body = body[12:]
+        if body.startswith(AURA_SIG_MAGIC_V2):
+            expected_body = AURA_SIG_BODY_V2_LEN
+        elif body.startswith(AURA_SIG_MAGIC_V1):
+            expected_body = AURA_SIG_BODY_V1_LEN
+        else:
+            raise ValueError(f"Unknown aura_sig body magic: {body[:8]!r}")
+        if len(body) < expected_body:
+            raise ValueError(f"Truncated aura_sig body ({len(body)}B < {expected_body}B)")
+        if any(body[expected_body:]):
+            raise ValueError("Non-zero trailing padding in aura_sig envelope")
+        body = body[:expected_body]
+
+    if len(body) < AURA_SIG_HEADER_LEN:
+        raise ValueError(f"Truncated Aura signature header ({len(body)}B)")
+    magic, version, alg, secver, flags, covered_len, key_id = struct.unpack_from(AURA_SIG_HEADER_FMT, body, 0)
+    header_bytes = body[:AURA_SIG_HEADER_LEN]
+    if magic == AURA_SIG_MAGIC_V1:
+        if version != 1 or alg != AURA_SIG_ALG_ED25519 or len(body) != AURA_SIG_BODY_V1_LEN:
+            raise ValueError("Invalid AURSIG01 header or body length")
+        return AuraSigRecord(
+            version=version,
+            alg=alg,
+            security_version=secver,
+            flags=flags,
+            covered_len=covered_len,
+            key_id=key_id,
+            header_bytes=header_bytes,
+            ed25519_sig=body[AURA_SIG_HEADER_LEN:AURA_SIG_BODY_V1_LEN],
+            mldsa65_sig=None,
+        )
+    if magic == AURA_SIG_MAGIC_V2:
+        if version != 2 or alg != AURA_SIG_ALG_HYBRID_MLDSA65 or len(body) != AURA_SIG_BODY_V2_LEN:
+            raise ValueError("Invalid AURSIG02 header or body length")
+        return AuraSigRecord(
+            version=version,
+            alg=alg,
+            security_version=secver,
+            flags=flags,
+            covered_len=covered_len,
+            key_id=key_id,
+            header_bytes=header_bytes,
+            ed25519_sig=body[AURA_SIG_HEADER_LEN : AURA_SIG_HEADER_LEN + ED25519_SIG_LEN],
+            mldsa65_sig=body[AURA_SIG_HEADER_LEN + ED25519_SIG_LEN : AURA_SIG_BODY_V2_LEN],
+        )
+    raise ValueError(f"Unsupported Aura signature magic: {magic!r}")
+
+
+def verify_aura_sig_record(
+    record_bytes: bytes,
+    covered_bytes_or_sha256: bytes,
+    *,
+    ed25519_pub: bytes,
+    mldsa65_pub: Optional[bytes] = None,
+    covered_len: Optional[int] = None,
+    require_pq: bool = False,
+    min_security_version: int = 0,
+    expected_form: Optional[int] = None,
+    is_digest: bool = False,
+    verifiers: Optional[Mapping[str, SignatureVerifierFn]] = None,
+) -> AuraSigRecord:
+    """Verify an ``AURSIG01`` (alg=1) or hybrid ``AURSIG02`` (alg=2) record strictly fail-closed."""
+    if not _is_strict_int(min_security_version) or min_security_version < 0:
+        raise ValueError("min_security_version must be a non-negative integer")
+    rec = parse_aura_sig_record(record_bytes)
+    if require_pq and not rec.is_pq_hybrid:
+        raise ValueError("Classic alg=1 (AURSIG01) signature rejected under require_pq policy")
+    if expected_form is not None and (rec.flags & AURA_SIG_FORM_MASK) != expected_form:
+        raise ValueError(
+            f"Aura signature form mismatch: flags=0x{rec.flags:x}, expected form {expected_form}"
+        )
+
+    if is_digest:
+        payload_sha256 = bytes(covered_bytes_or_sha256)
+        if covered_len is not None and rec.covered_len != covered_len:
+            raise ValueError(f"Aura signature covered_len ({rec.covered_len}) != expected ({covered_len})")
+    else:
+        if rec.covered_len != len(covered_bytes_or_sha256):
+            raise ValueError(
+                f"Aura signature covered_len ({rec.covered_len}) != payload length ({len(covered_bytes_or_sha256)})"
+            )
+        payload_sha256 = hashlib.sha256(covered_bytes_or_sha256).digest()
+
+    expected_kid = aura_key_id(ed25519_pub, mldsa65_pub if rec.is_pq_hybrid else None)
+    if not hmac.compare_digest(rec.key_id, expected_kid):
+        raise ValueError(
+            f"Aura signature key_id mismatch: got {rec.key_id.hex()}, expected {expected_kid.hex()}"
+        )
+
+    msg = aura_sig_signing_message(rec, payload_sha256)
+    custom = {k.lower(): v for k, v in (verifiers or {}).items()}
+
+    ed_pem = pubkey_bytes_to_pem(_ED25519_SPKI_PREFIX + ed25519_pub)
+    ed_fn = custom.get("ed25519")
+    ed_ok = bool(ed_fn("ed25519", ed_pem, msg, rec.ed25519_sig)) if ed_fn else openssl_verify_signature(
+        "ed25519", ed_pem, msg, rec.ed25519_sig
+    )
+    if not ed_ok:
+        raise ValueError("Ed25519 signature verification failed")
+
+    if rec.is_pq_hybrid:
+        if mldsa65_pub is None or rec.mldsa65_sig is None:
+            raise ValueError("ML-DSA-65 public key and signature required for AURSIG02")
+        pq_pem = pubkey_bytes_to_pem(_ML_DSA_65_SPKI_PREFIX + mldsa65_pub)
+        pq_fn = custom.get("ml-dsa-65")
+        if pq_fn is not None:
+            pq_ok = bool(pq_fn("ml-dsa-65", pq_pem, msg, rec.mldsa65_sig))
+        else:
+            if not openssl_supports_ml_dsa_65():
+                raise ValueError(
+                    "System OpenSSL lacks ML-DSA-65 support and no custom 'ml-dsa-65' verifier callback was supplied"
+                )
+            pq_ok = openssl_verify_signature("ml-dsa-65", pq_pem, msg, rec.mldsa65_sig)
+        if not pq_ok:
+            raise ValueError("ML-DSA-65 signature verification failed")
+
+    if rec.security_version < min_security_version:
+        raise ValueError(
+            f"Aura signature rollback: security_version ({rec.security_version}) < minimum ({min_security_version})"
+        )
+    return rec
