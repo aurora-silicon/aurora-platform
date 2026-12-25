@@ -1014,6 +1014,10 @@ prompt_keyboard_file() {
   if follows_debian_keyboard; then printf '%s\n' "$debian_keyboard"; else printf '%s\n' "$vconsole_conf"; fi
 }
 
+prompt_keyboard() {
+  keyboard_settings < <(cat -- "$(prompt_keyboard_file)" 2>/dev/null)
+}
+
 # The same settings in an initrd image (dracut's lsinitrd, mkinitcpio's
 # lsinitcpio). Status 1: the image can't be read. Status 2: it carries no such
 # file, so its prompt types US and no rebuild changes that.
@@ -1080,25 +1084,28 @@ rebuild_initrds() {
 # Rebuild the initrds when the keyboard they carry is not the system's, and
 # read them back. Status 1: the prompt still has another keyboard. With
 # "certain", initrds that can't be read are rebuilt too.
+# The settings can change meanwhile, and systemd doesn't watch their file while
+# the service that it started runs. Debian's tools also write it twice for one
+# change. So they are read again after each rebuild, and before the end.
 # NixOS builds its initrd from its configuration.
 prompt_follows_keyboard() {
-  local wanted status=0
+  local wanted round status
   [[ ! -e ${nixos_marker:-/etc/NIXOS} ]] || return 0
   exec 8> "$run_dir/aurora-initrd-keymap.lock" || return 1
   flock 8 || { exec 8>&-; return 1; }
-  wanted=$(keyboard_settings < <(cat -- "$(prompt_keyboard_file)" 2>/dev/null))
-  initrds_have_keyboard "$wanted" || status=$?
-  if (( status == 1 )) || { (( status == 2 )) && [[ ${1:-} == certain ]]; }; then
-    status=0
-    if rebuild_initrds; then
-      initrds_have_keyboard "$wanted" || status=$?
-      (( status != 2 )) || status=0
-    else
+  # Three rebuilds at most, and a last look: a file that never settles, or an
+  # initrd that no rebuild reaches, must not keep the Mac busy.
+  for round in 1 2 3 4; do
+    wanted=$(prompt_keyboard) status=0
+    initrds_have_keyboard "$wanted" || status=$?
+    if (( status == 2 )) && [[ ${1:-} != certain || $round != 1 ]]; then status=0; fi
+    if (( status == 0 )); then
+      [[ $(prompt_keyboard) != "$wanted" ]] || break
       status=1
+    elif (( round < 4 )); then
+      rebuild_initrds || { status=1; break; }
     fi
-  else
-    status=0
-  fi
+  done
   exec 8>&-
   (( status == 0 )) && return 0
   warn "could not rebuild the initrd with the keyboard '$wanted'; the disk password prompt still uses the previous one"
