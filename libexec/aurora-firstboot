@@ -1357,6 +1357,8 @@ rekey_from_owner_password() {
 
 # Ask twice for the disk password: on the splash when it is up, otherwise on
 # the console. The person at the first boot is the owner.
+# Console reads keep spaces at the ends, but not tabs: systemd-ask-password,
+# which asks at the next boot, takes a tab as "hide the input".
 ask_disk_password() {
   local confirmation
   while :; do
@@ -1366,9 +1368,9 @@ ask_disk_password() {
       confirmation=$(plymouth ask-for-password --prompt='Retype the disk password') || fail 'The disk password prompt was closed'
     else
       printf '\nChoose a password for this Mac'"'"'s disk. You will enter it whenever the Mac starts.\n'
-      read -r -s -p 'Disk password: ' password
+      IFS=$'\t' read -r -s -p 'Disk password: ' password
       printf '\n'
-      read -r -s -p 'Retype disk password: ' confirmation
+      IFS=$'\t' read -r -s -p 'Retype disk password: ' confirmation
       printf '\n'
     fi
     [[ -z $password || $password != "$confirmation" ]] || break
@@ -1445,9 +1447,9 @@ setup_text() {
   fi
   local password confirmation
   while :; do
-    read -r -s -p 'Linux password (also unlocks an encrypted root): ' password
+    IFS=$'\t' read -r -s -p 'Linux password (also unlocks an encrypted root): ' password
     printf '\n'
-    read -r -s -p 'Retype password: ' confirmation
+    IFS=$'\t' read -r -s -p 'Retype password: ' confirmation
     printf '\n'
     [[ -z $password || $password != "$confirmation" ]] || break
     printf 'The passwords do not match or are empty. Try again.\n'

@@ -816,6 +816,92 @@ class UnitTests(unittest.TestCase):
                     self.assertNotIn('arm_password_hooks', ran)
                     self.assertFalse((state / 'desktop').exists())
 
+    def test_console_password_prompts_keep_leading_and_trailing_spaces(self):
+        script = (ROOT / 'libexec/aurora-firstboot').read_text()
+        ask_fn = re.search(r'(?ms)^ask_disk_password\(\) \{.*?^\}$', script).group(0)
+        setup_fn = script[script.index('setup_text() {'):script.index('# BEGIN authorized_key')]
+
+        # systemd-ask-password drops a typed tab, so one at the ends must not be enrolled.
+        for sample, kept in ((' secret', ' secret'), ('secret ', 'secret '), ('  my secret  ', '  my secret  '),
+                             ('   ', '   '), (' a\\b ', ' a\\b '), ('secret\t', 'secret'), ('\tsecret', 'secret')):
+            with self.subTest(prompt='ask_disk_password', sample=sample):
+                result = subprocess.run(['bash', '-c', f"""
+                    set -euo pipefail
+                    splash_up() {{ return 1; }}
+                    say() {{ printf '%s\\n' "$*" >&2; }}
+                    fail() {{ printf 'FAIL: %s\\n' "$*" >&2; exit 1; }}
+                    {ask_fn}
+                    password=''
+                    ask_disk_password >/dev/null
+                    printf '<%s>' "$password"
+                """], input=f'{sample}\n{sample}\n', capture_output=True, text=True, check=True)
+                self.assertEqual(result.stdout, f'<{kept}>')
+
+        # A leading or trailing space typo on the confirmation must not match.
+        result = subprocess.run(['bash', '-c', f"""
+            set -euo pipefail
+            splash_up() {{ return 1; }}
+            say() {{ printf '%s\\n' "$*" >&2; }}
+            fail() {{ printf 'FAIL: %s\\n' "$*" >&2; exit 1; }}
+            {ask_fn}
+            password=''
+            ask_disk_password >/dev/null
+            printf '<%s>' "$password"
+        """], input='secret\n secret \nfinal \nfinal \n', capture_output=True, text=True, check=True)
+        self.assertIn('did not match', result.stderr)
+        self.assertEqual(result.stdout, '<final >')
+
+        # setup_text passes the verbatim password to both protect_disk and chpasswd,
+        # and rejects a space-only mismatch on confirmation.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = root / 'state'
+            state.mkdir()
+            (state / 'pending').write_text('')
+            (state / 'owner').write_text('alice\naurora\n')
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            disk_pw = root / 'disk-password'
+            chpasswd_in = root / 'chpasswd-input'
+            (bin_dir / 'chpasswd').write_text(f'#!/bin/bash\ncat > {chpasswd_in}\n')
+            (bin_dir / 'chpasswd').chmod(0o755)
+            # Patch fixed /etc and /proc paths inside setup_text so it runs unprivileged.
+            local_setup = (setup_fn
+                           .replace('/etc/hostname', str(root / 'hostname'))
+                           .replace('/proc/sys/kernel/hostname', str(root / 'kernel-hostname'))
+                           .replace('/etc/NIXOS', str(root / 'no-nixos'))
+                           .replace('/etc/gshadow', str(root / 'no-gshadow'))
+                           .replace('/etc/passwd', str(root / 'passwd'))
+                           .replace('/etc/shadow', str(root / 'shadow'))
+                           .replace('/etc/group', str(root / 'group'))
+                           .replace('"$(dirname -- "${BASH_SOURCE[0]}")/aurora-install-report"', 'true'))
+            for name in ('passwd', 'shadow', 'group'):
+                (root / name).write_text('')
+            res = subprocess.run(['bash', '-c', f"""
+                set -euo pipefail
+                PATH={bin_dir}:$PATH
+                state={state}
+                recovery_key={state}/recovery-key
+                phase=configured
+                prepare() {{ :; }}
+                read_journal() {{ :; }}
+                disk_sealed() {{ return 1; }}
+                disk_needs_password() {{ return 0; }}
+                sep_root_capable() {{ return 1; }}
+                protect_disk() {{ printf '%s' "$1" > {disk_pw}; }}
+                id() {{ if [[ ${{1:-}} == -u ]]; then echo 1000; else return 0; fi; }}
+                usermod() {{ :; }}
+                label() {{ :; }}
+                allow_wheel() {{ :; }}
+                install_authorized_key() {{ :; }}
+                fail() {{ printf 'FAIL: %s\\n' "$*" >&2; exit 1; }}
+                {local_setup}
+                setup_text
+            """], input='secret\nsecret \n my pass \n my pass \n', capture_output=True, text=True, check=True)
+            self.assertIn('do not match', res.stdout)
+            self.assertEqual(disk_pw.read_text(), ' my pass ')
+            self.assertEqual(chpasswd_in.read_text(), 'alice: my pass \n')
+
 
 if __name__ == '__main__':
     unittest.main()
