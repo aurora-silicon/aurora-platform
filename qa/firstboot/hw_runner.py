@@ -10,7 +10,7 @@ import shlex
 import subprocess
 import time
 
-from .assertions import count_plymouth_redraws, evaluate_boot_report, evaluate_spinner
+from .assertions import count_plymouth_redraws, evaluate_boot_report, evaluate_spinner, read_audio_alarms
 from .overlay import build_partition_lock, build_qa_overlay_cpio, build_spinner_sampler, concat_initrd
 from .payload import (
     BootArtifacts,
@@ -408,6 +408,21 @@ def _wait_return_to_production(host: str, prev_boot_id: str, expect_uname: str, 
     )
 
 
+def _qa_login(profile: str) -> bool:
+    """AURORA_QA_LOGIN=1 (GNOME): boot 1 adds a user on the disposable disk and logs it in; boot 2 shows the greeter."""
+    return os.environ.get("AURORA_QA_LOGIN", "0") == "1" and "gnome" in profile
+
+
+def _silent(profile: str) -> bool:
+    """Rows in which speakerguardd can open the speakers run muted and prove it."""
+    return _qa_login(profile) or _require_speakers()
+
+
+def _require_speakers() -> bool:
+    """AURORA_QA_REQUIRE_SPEAKERS=1: hold each boot for the speaker upgrade and fail without speakerguardd."""
+    return os.environ.get("AURORA_QA_REQUIRE_SPEAKERS", "0") == "1"
+
+
 def _build_hw_cmdline(
     base_cmdline: str,
     disk: TestDisk,
@@ -417,6 +432,7 @@ def _build_hw_cmdline(
     budget: int,
     ram_copy: bool = False,
     allow_host_esp_writers: bool = False,
+    profile: str = "",
 ) -> str:
     tokens = [
         t
@@ -453,6 +469,12 @@ def _build_hw_cmdline(
         "ftrace=function",
         "ftrace_filter=drm_mode_dirtyfb_ioctl",
     ]
+    if _qa_login(profile):
+        extra.append("aurora.qa.login=1")
+    if _silent(profile):
+        extra.append("aurora.qa.silent=1")
+    if _require_speakers():
+        extra.append("aurora.qa.speakers=1")
     if not allow_host_esp_writers:
         extra.extend(f"systemd.mask={unit}" for unit in HOST_ESP_WRITERS)
     if backing.get("opts"):
@@ -799,6 +821,7 @@ def run_hw_qa(
             budget=budget,
             ram_copy=ram_copy,
             allow_host_esp_writers=allow_host_esp_writers,
+            profile=info.profile,
         )
         prod_after_b1, b1_wall = _stage_and_oneshot_boot(
             host=host,
@@ -830,6 +853,10 @@ def run_hw_qa(
             require_16k=True,
             require_graphical=not info.profile.endswith("-minimal"),
             require_topbar="gnome" in info.profile,
+            require_speakers=_require_speakers(),
+            require_login=_qa_login(info.profile),
+            require_silent=_silent(info.profile),
+            audio_alarms=read_audio_alarms(b1_out_dir / "audio-watch.txt"),
             require_plymouth_animation=_shows_spinner(info.profile),
             spinner=b1_spinner,
             display_connected=_display_connected(pre, b1_out_dir),
@@ -877,6 +904,7 @@ def run_hw_qa(
                 budget=budget,
                 ram_copy=False,
                 allow_host_esp_writers=allow_host_esp_writers,
+                profile=info.profile,
             )
             prod_after_b2, b2_wall = _stage_and_oneshot_boot(
                 host=host,
@@ -912,6 +940,10 @@ def run_hw_qa(
                 require_16k=True,
                 require_graphical=not info.profile.endswith("-minimal"),
                 require_topbar="gnome" in info.profile,
+                require_speakers=_require_speakers(),
+                require_silent=_silent(info.profile),
+                audio_alarms=read_audio_alarms(b2_out_dir / "audio-watch.txt"),
+                require_login=_qa_login(info.profile),
                 require_plymouth_animation=_shows_spinner(info.profile),
                 spinner=b2_spinner,
                 display_connected=_display_connected(pre, b2_out_dir),

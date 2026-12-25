@@ -231,6 +231,187 @@ echo "aurora-qa-attach: isolated aurora-initrd-root to $esp_part ($esp_partuuid)
 '''
 
 
+SILENCE_LUA = r'''-- Aurora first-boot QA: every output stays muted at 30 %, for every user.
+cutils = require ("common-utils")
+log = Log.open_topic ("s-aurora-qa")
+
+local function mute (node, why)
+  local n = tonumber (node.properties ["audio.channels"]) or 2
+  for p in node:iterate_params ("Props") do
+    local props = cutils.parseParam (p, "Props")
+    if props and type (props.channelVolumes) == "table" and #props.channelVolumes > 0 then
+      if why == "changed" and props.mute == true then
+        return
+      end
+      n = #props.channelVolumes
+    end
+  end
+  local vols = {}
+  for i = 1, n do
+    vols [i] = 0.027
+  end
+  node:set_param ("Props", Pod.Object {
+    "Spa:Pod:Object:Param:Props", "Props",
+    mute = true,
+    channelVolumes = Pod.Array ({ "Spa:Float", table.unpack (vols) }),
+  })
+  log:warning (node, "aurora-qa: muted " .. tostring (node.properties ["node.name"]) .. " (" .. why .. ")")
+end
+
+SimpleEventHook {
+  name = "node/aurora-qa-mute",
+  after = { "node/restore-stream", "node/aurora-speaker-default" },
+  interests = {
+    EventInterest {
+      Constraint { "event.type", "=", "node-added" },
+      Constraint { "media.class", "=", "Audio/Sink" },
+    },
+  },
+  execute = function (event)
+    mute (event:get_subject (), "added")
+  end
+}:register ()
+
+SimpleEventHook {
+  name = "node/aurora-qa-keep-muted",
+  interests = {
+    EventInterest {
+      Constraint { "event.type", "=", "node-params-changed" },
+      Constraint { "event.subject.param-id", "=", "Props" },
+      Constraint { "media.class", "=", "Audio/Sink" },
+    },
+  },
+  execute = function (event)
+    mute (event:get_subject (), "changed")
+  end
+}:register ()
+'''
+
+SILENCE_CONF = '''wireplumber.components = [
+    {
+        name = node/aurora-qa-mute.lua, type = script/lua,
+        provides = hooks.aurora.qa-mute
+        before = [ support.standard-event-source ]
+    }
+]
+wireplumber.profiles = {
+    main = { hooks.aurora.qa-mute = required }
+}
+'''
+
+# Runs before the display manager, which does not start if this fails.
+SILENCE_SH = r'''#!/bin/sh
+set -eu
+export PATH=/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+q=/run/aurora-qa
+command -v python3 >/dev/null
+command -v pw-dump >/dev/null
+mkdir -p /etc/wireplumber/wireplumber.conf.d /usr/share/wireplumber/scripts/node
+# No network speakers: a mistake there would play in somebody's room.
+mkdir -p /etc/pipewire/pipewire.conf.d
+printf 'context.properties = {\n    module.raop = false\n}\n' > /etc/pipewire/pipewire.conf.d/90-aurora-qa-raop-off.conf
+chmod -R u=rwX,go=rX /etc/pipewire
+cp "$q/silence.conf" /etc/wireplumber/wireplumber.conf.d/99-zz-aurora-qa-mute.conf
+cp "$q/silence.lua" /usr/share/wireplumber/scripts/node/aurora-qa-mute.lua
+# GNOME's event sounds, off as the schema default: distros name their dconf databases differently.
+schemas=/usr/share/glib-2.0/schemas
+if [ -e "$schemas/org.gnome.desktop.sound.gschema.xml" ]; then
+  printf '[org.gnome.desktop.sound]\nevent-sounds=false\n' > "$schemas/zz-aurora-qa.gschema.override"
+  for c in glib-compile-schemas /usr/lib/*/glib-2.0/glib-compile-schemas /usr/libexec/glib-2.0/glib-compile-schemas; do
+    command -v "$c" >/dev/null || continue
+    "$c" "$schemas"
+    break
+  done
+  chmod 644 "$schemas/zz-aurora-qa.gschema.override" "$schemas/gschemas.compiled"
+  [ "$(GSETTINGS_BACKEND=memory gsettings get org.gnome.desktop.sound event-sounds)" = false ]
+fi
+chmod -R u=rwX,go=rX /etc/wireplumber
+chmod 644 /usr/share/wireplumber/scripts/node/aurora-qa-mute.lua
+if command -v restorecon >/dev/null; then restorecon -RF /etc/pipewire /etc/wireplumber /usr/share/wireplumber /usr/share/glib-2.0/schemas; fi
+# Sound themes: unreadable for every user, whatever a program asks for.
+chmod 000 /usr/share/sounds
+touch "$q/silent"
+'''
+
+# Follows every user's PipeWire. A stream linked to a running, unmuted output ends
+# the boot, and so does a network speaker. A new output is unmuted for a few ms
+# until WirePlumber mutes it; WirePlumber links streams only after that.
+SILENCE_WATCH_PY = r'''import glob, json, os, subprocess, threading, time
+RUN = "/run/aurora-qa"
+lock = threading.Lock()
+
+
+def say(text):
+    with lock, open(RUN + "/audio-watch.txt", "a") as f:
+        f.write("%.2f %s\n" % (time.monotonic(), text))
+
+
+def loud(text):
+    say(text)
+    open(RUN + "/unmuted", "w").close()
+    subprocess.run(["systemctl", "--no-block", "stop", "display-manager.service"])
+
+
+def check(sock, nodes, batch):
+    for obj in batch:
+        if obj.get("info") is None:
+            nodes.pop(obj.get("id"), None)
+            continue
+        info = obj["info"]
+        if "input-node-id" in info:
+            nodes[obj["id"]] = {"into": info["input-node-id"], "from": info.get("output-node-id")}
+            continue
+        node = nodes.setdefault(obj["id"], {})
+        props = info.get("props") or {}
+        for key, name in (("class", "media.class"), ("name", "node.name")):
+            if name in props:
+                node[key] = props[name]
+        if "state" in info:
+            node["state"] = info["state"]
+        for p in (info.get("params") or {}).get("Props") or []:
+            if "mute" in p:
+                node["mute"], node["vol"] = p["mute"], p.get("channelVolumes")
+        if node.get("class") not in ("Audio/Sink", "Stream/Output/Audio"):
+            continue
+        now = (node.get("state"), node.get("mute"), node.get("vol"))
+        if now != node.get("said"):
+            node["said"] = now
+            say("%s %s %s state=%s mute=%s vol=%s" % (sock, node["class"], node.get("name"), *now))
+    for node in nodes.values():
+        if node.get("class") == "Audio/Sink" and str(node.get("name")).startswith("raop_sink."):
+            return loud("NETWORK OUTPUT %s %s" % (sock, node["name"]))
+    for link in [n for n in nodes.values() if "into" in n]:
+        node = nodes.get(link["into"]) or {}
+        if node.get("class") == "Audio/Sink" and node.get("state") == "running" and node.get("mute") is not True:
+            source = (nodes.get(link["from"]) or {}).get("name")
+            loud("UNMUTED %s %s played by %s" % (sock, node.get("name"), source))
+            return
+
+
+def follow(sock):
+    say("follow " + sock)
+    proc = subprocess.Popen(["pw-dump", "-m", "-N"], stdout=subprocess.PIPE, text=True,
+                            env=dict(os.environ, PIPEWIRE_REMOTE=sock))
+    nodes, buf, dec = {}, "", json.JSONDecoder()
+    for line in proc.stdout:
+        buf += line
+        if line.rstrip() == "]" or line.rstrip() == "[]":
+            check(sock, nodes, dec.decode(buf))
+            buf = ""
+    say("end %s rc=%s" % (sock, proc.wait()))
+
+
+if __name__ == "__main__":
+    live = {}
+    while True:
+        for sock in glob.glob("/run/user/*/pipewire-0"):
+            if sock not in live or not live[sock].is_alive():
+                live[sock] = threading.Thread(target=follow, args=(sock,), daemon=True)
+                live[sock].start()
+        time.sleep(0.2)
+'''
+
+
 INITRD_STAGE_SH = r'''#!/bin/sh
 set -eu
 export PATH=/usr/lib/aurora-qa/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -299,6 +480,39 @@ StandardError=journal
 WantedBy=multi-user.target
 EOF
 ln -sf ../aurora-qa-collector.service /run/systemd/system/multi-user.target.wants/aurora-qa-collector.service
+
+# aurora.qa.silent=1: nothing may be heard. No silence, no display manager.
+if [ "$(get_arg aurora.qa.silent || echo 0)" = 1 ]; then
+  for f in silence.sh silence.lua silence.conf silence-watch.py; do
+    cp "/usr/lib/aurora-qa/$f" "/run/aurora-qa/$f"
+  done
+  cat > /run/systemd/system/aurora-qa-silence.service <<'EOF'
+[Unit]
+Description=Aurora First-Boot QA: keep this Mac silent
+After=local-fs.target
+Before=display-manager.service systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh /run/aurora-qa/silence.sh
+EOF
+  cat > /run/systemd/system/aurora-qa-audio-watch.service <<'EOF'
+[Unit]
+Description=Aurora First-Boot QA: record every audio output
+After=aurora-qa-silence.service
+Requires=aurora-qa-silence.service
+
+[Service]
+Environment=PATH=/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env python3 -I /run/aurora-qa/silence-watch.py
+EOF
+  for u in display-manager.service systemd-user-sessions.service; do
+    mkdir -p "/run/systemd/system/$u.d"
+    printf '[Unit]\nRequires=aurora-qa-silence.service aurora-qa-audio-watch.service\nAfter=aurora-qa-silence.service aurora-qa-audio-watch.service\n' \
+      > "/run/systemd/system/$u.d/99-aurora-qa-silence.conf"
+  done
+fi
 
 cat > /run/systemd/system/aurora-qa-watchdog.service <<'EOF'
 [Unit]
@@ -471,55 +685,6 @@ DM_UNIT=$(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null ||
 DM_STATE=$(systemctl is-active display-manager.service 2>/dev/null || echo inactive)
 G_STATE=$(systemctl is-active graphical.target 2>/dev/null || echo inactive)
 
-# Network: wait (bounded) for a default route with a global address, then record
-# who manages it. Lab Macs may have no configured network; the VM always has a NIC.
-NET_ROUTE=""
-NET_ADDRS=""
-for _ in $(seq 1 30); do
-  NET_ROUTE=$(ip -o route show default 2>/dev/null | head -n 1 || true)
-  NET_ADDRS=$(ip -o addr show scope global 2>/dev/null | awk '{print $2"="$4}' | paste -sd, - || true)
-  [ -n "$NET_ROUTE" ] && [ -n "$NET_ADDRS" ] && break
-  [ "$WATCHDOG_MODE" = "1" ] && break
-  sleep 2
-done
-NET_MANAGER=none
-for u in NetworkManager.service systemd-networkd.service iwd.service connman.service; do
-  if [ "$(systemctl is-active "$u" 2>/dev/null)" = "active" ]; then
-    NET_MANAGER="${u%.service}"
-    break
-  fi
-done
-NET_NM_STATE=$(nmcli -t -f STATE general 2>/dev/null | head -n 1 || true)
-NET_IFACES=$(ls /sys/class/net 2>/dev/null | grep -v '^lo$' | paste -sd, - || true)
-
-# The greeter can appear while the transient ID rebuild is still writing
-# /boot. Keep BOOT_SECS at readiness, then let the writer finish within the
-# original budget. An absent or failed unit must not stall other profiles.
-wait_for_id_rebuild() {
-  [ "$WATCHDOG_MODE" = 0 ] && [ -z "$PCUT" ] || return 0
-  while [ -e "$1" ]; do
-    now=$(cut -d. -f1 /proc/uptime) || return 0
-    [ "$now" -lt "$BUDGET" ] || return 0
-    case "$(systemctl is-active aurora-initrd-ids.service 2>/dev/null)" in
-      active|activating|reloading) sleep 1 ;;
-      *) return 0 ;;
-    esac
-  done
-}
-wait_for_id_rebuild /var/lib/aurora/firstboot/ids-changed
-
-FAILED_UNITS=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | paste -sd, - || true)
-SG_UNIT="speakerguardd-v2.service"
-if ! systemctl cat speakerguardd-v2.service >/dev/null 2>&1; then
-  SG_UNIT="speakerguardd.service"
-fi
-SG_STATE=$(systemctl is-active "$SG_UNIT" 2>/dev/null) || SG_STATE="${SG_STATE:-inactive}"
-SG_RESULT=$(systemctl show "$SG_UNIT" -p Result --value 2>/dev/null || echo unknown)
-SG_SUB=$(systemctl show "$SG_UNIT" -p SubState --value 2>/dev/null || echo unknown)
-SG_LOG=$(journalctl -b -u speakerguardd-v2.service -u speakerguardd-v2-provision.service -u aurora-speaker-upgrade.service -u speakerguardd.service --no-pager -n 20 2>/dev/null | tr '\n' ' ' | cut -c1-1200 || true)
-DRM_ENABLED=$(grep -l '^enabled$' /sys/class/drm/card*-*/enabled 2>/dev/null | paste -sd, - || true)
-DM_PROCS=$(ps -eo comm= 2>/dev/null | grep -E '^(sddm|plasmalogin|plasma-login|gdm|gdm3|gdm-wayland|greetd|kwin_wayland|gnome-shell|Hyprland|plasma-setup|gnome-initial-setup)$' | sort -u | paste -sd, - || true)
-
 # GNOME images ship aurora-topbar on in every shell a new install shows (GDM
 # greeter, GNOME Initial Setup, the user session) and for new users. Record
 # what each running gnome-shell reports and what dconf gives a new user; the
@@ -567,8 +732,8 @@ topbar_state() {
     --object-path /org/gnome/Shell --method org.gnome.Shell.Extensions.GetExtensionInfo "$TOPBAR_UUID" \
     | sed -n "s/.*'state': <\([0-9.]*\)>.*/\1/p" | head -n 1 | cut -d. -f1
 }
-first=""
-if [ -n "$(pgrep -x gnome-shell 2>/dev/null)" ]; then
+# Every running gnome-shell as mode:user:state in TOPBAR_SHELLS.
+topbar_scan() {
   # A shell enables extensions a moment after it maps; give them 20 s.
   n=0
   while :; do
@@ -584,6 +749,151 @@ if [ -n "$(pgrep -x gnome-shell 2>/dev/null)" ]; then
     n=$((n + 1)); [ "$n" -ge 20 ] && break
     sleep 1
   done
+}
+
+# aurora.qa.login=1 (GNOME): once boot 1 has shown Initial Setup, add a throwaway
+# user on the disposable disk and log it in, as Initial Setup does for a new user.
+# The next boot must show the greeter and have speaker protection again.
+QA_USER=fbqa
+LOGIN=$(get_arg aurora.qa.login || echo 0)
+LOGIN_RESULT=off
+TOPBAR_GREETER_SHELLS=""
+qa_silent() {
+  # Set by silence.sh; the watcher writes unmuted and must still be running.
+  [ -e /run/aurora-qa/silent ] && [ ! -e /run/aurora-qa/unmuted ] &&
+    [ "$(systemctl is-active aurora-qa-audio-watch.service 2>/dev/null)" = active ]
+}
+qa_add_login() {
+  # No silence, no login.
+  qa_silent && useradd -m "$QA_USER"
+}
+qa_autologin_off() {
+  for f in /etc/gdm/custom.conf /etc/gdm3/custom.conf /etc/gdm3/daemon.conf; do
+    [ ! -f "$f" ] || sed -i '/^AutomaticLogin/d' "$f"
+  done
+}
+qa_autologin() {
+  qa_silent || return 1
+  conf=""
+  for f in /etc/gdm/custom.conf /etc/gdm3/custom.conf /etc/gdm3/daemon.conf; do
+    [ -f "$f" ] && { conf=$f; break; }
+  done
+  [ -n "$conf" ] && grep -q '^\[daemon\]' "$conf" || return 1
+  sed '/^\[daemon\]/a InitialSetupEnable=false\nAutomaticLoginEnable=true\nAutomaticLogin='"$QA_USER" \
+    "$conf" > /run/aurora-qa/gdm.conf && cat /run/aurora-qa/gdm.conf > "$conf"
+  # GDM logs in automatically only on its first start in a boot.
+  systemctl stop display-manager.service
+  rm -f /run/gdm/*ran-once* /run/gdm3/*ran-once*
+  systemctl start display-manager.service
+}
+qa_has_session() {
+  for p in $(pgrep -u "$QA_USER" -x gnome-shell 2>/dev/null); do return 0; done
+  return 1
+}
+if [ "$WATCHDOG_MODE" = 0 ] && [ "$LOGIN" = 1 ] && [ "$BOOT_NUM" = 1 ]; then
+  topbar_scan
+  TOPBAR_GREETER_SHELLS=$TOPBAR_SHELLS
+  LOGIN_RESULT=refused
+  # Log in when a quick person would: about 90 s after the start.
+  while [ "$(cut -d. -f1 /proc/uptime)" -lt 90 ]; do sleep 1; done
+  if qa_add_login && qa_autologin; then
+    LOGIN_RESULT=no-session
+    n=0
+    while [ "$n" -lt 120 ]; do
+      qa_has_session && { LOGIN_RESULT=session; break; }
+      n=$((n + 1)); sleep 1
+    done
+  fi
+fi
+
+# Network: wait (bounded) for a default route with a global address, then record
+# who manages it. Lab Macs may have no configured network; the VM always has a NIC.
+NET_ROUTE=""
+NET_ADDRS=""
+for _ in $(seq 1 30); do
+  NET_ROUTE=$(ip -o route show default 2>/dev/null | head -n 1 || true)
+  NET_ADDRS=$(ip -o addr show scope global 2>/dev/null | awk '{print $2"="$4}' | paste -sd, - || true)
+  [ -n "$NET_ROUTE" ] && [ -n "$NET_ADDRS" ] && break
+  [ "$WATCHDOG_MODE" = "1" ] && break
+  sleep 2
+done
+NET_MANAGER=none
+for u in NetworkManager.service systemd-networkd.service iwd.service connman.service; do
+  if [ "$(systemctl is-active "$u" 2>/dev/null)" = "active" ]; then
+    NET_MANAGER="${u%.service}"
+    break
+  fi
+done
+NET_NM_STATE=$(nmcli -t -f STATE general 2>/dev/null | head -n 1 || true)
+NET_IFACES=$(ls /sys/class/net 2>/dev/null | grep -v '^lo$' | paste -sd, - || true)
+
+# The greeter can appear while the transient ID rebuild is still writing
+# /boot. Keep BOOT_SECS at readiness, then let the writer finish within the
+# original budget. An absent or failed unit must not stall other profiles.
+wait_for_id_rebuild() {
+  [ "$WATCHDOG_MODE" = 0 ] && [ -z "$PCUT" ] || return 0
+  while [ -e "$1" ]; do
+    now=$(cut -d. -f1 /proc/uptime) || return 0
+    [ "$now" -lt "$BUDGET" ] || return 0
+    case "$(systemctl is-active aurora-initrd-ids.service 2>/dev/null)" in
+      active|activating|reloading) sleep 1 ;;
+      *) return 0 ;;
+    esac
+  done
+}
+wait_for_id_rebuild /var/lib/aurora/firstboot/ids-changed
+
+# aurora.qa.speakers=1: a fresh image fetches this Mac's speaker tuning after
+# login is up, which takes minutes. Stay up until that unit has finished, then
+# give speakerguardd up to 120 s to start. BOOT_SECS is already taken. Stop 90 s
+# before the budget so that the report is written before the watchdog fires.
+SG_WAIT=off
+SG_WAIT_SECS=0
+wait_for_speakers() {
+  [ "$WATCHDOG_MODE" = 0 ] && [ -z "$PCUT" ] || return 0
+  [ "$(get_arg aurora.qa.speakers || echo 0)" = 1 ] || return 0
+  up=$(systemctl show aurora-speaker-upgrade.service -p LoadState --value 2>/dev/null || true)
+  [ "$up" = loaded ] || { SG_WAIT=no-unit; return 0; }
+  t0=$(cut -d. -f1 /proc/uptime)
+  SG_WAIT=timeout
+  done_at=""
+  while :; do
+    now=$(cut -d. -f1 /proc/uptime)
+    SG_WAIT_SECS=$((now - t0))
+    if [ -z "$done_at" ]; then
+      # The exit time stays 0 until the unit has run in this boot.
+      x=$(systemctl show aurora-speaker-upgrade.service -p ExecMainExitTimestampMonotonic --value 2>/dev/null || true)
+      [ "${x:-0}" = 0 ] || { done_at=$now; SG_WAIT=finished; }
+    fi
+    if [ -n "$done_at" ]; then
+      [ "$(systemctl is-active speakerguardd-v2.service 2>/dev/null)" != active ] || return 0
+      [ $((now - done_at)) -lt 120 ] || return 0
+    fi
+    [ "$now" -lt $((BUDGET - 90)) ] || return 0
+    sleep 2
+  done
+}
+wait_for_speakers
+SG_UPGRADE_RC=$(systemctl show aurora-speaker-upgrade.service -p ExecMainStatus --value 2>/dev/null || true)
+SG_INTERFACE=$(head -c 40 /var/lib/aurora-speaker-upgrade/interface 2>/dev/null | tr -d '\n' || true)
+
+FAILED_UNITS=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | paste -sd, - || true)
+SG_UNIT="speakerguardd-v2.service"
+if ! systemctl cat speakerguardd-v2.service >/dev/null 2>&1; then
+  SG_UNIT="speakerguardd.service"
+fi
+SG_STATE=$(systemctl is-active "$SG_UNIT" 2>/dev/null) || SG_STATE="${SG_STATE:-inactive}"
+SG_RESULT=$(systemctl show "$SG_UNIT" -p Result --value 2>/dev/null || echo unknown)
+SG_SUB=$(systemctl show "$SG_UNIT" -p SubState --value 2>/dev/null || echo unknown)
+SG_LOG=$(journalctl -b -u speakerguardd-v2.service -u speakerguardd-v2-provision.service -u aurora-speaker-upgrade.service -u speakerguardd.service --no-pager -n 20 2>/dev/null | tr '\n' ' ' | cut -c1-1200 || true)
+DRM_ENABLED=$(grep -l '^enabled$' /sys/class/drm/card*-*/enabled 2>/dev/null | paste -sd, - || true)
+DM_PROCS=$(ps -eo comm= 2>/dev/null | grep -E '^(sddm|plasmalogin|plasma-login|gdm|gdm3|gdm-wayland|greetd|kwin_wayland|gnome-shell|Hyprland|plasma-setup|gnome-initial-setup)$' | sort -u | paste -sd, - || true)
+
+# Top bar: helpers are above, next to the login step.
+first=""
+if [ -n "$(pgrep -x gnome-shell 2>/dev/null)" ]; then
+  topbar_scan
+  [ -z "$TOPBAR_GREETER_SHELLS" ] || TOPBAR_SHELLS="$TOPBAR_GREETER_SHELLS,$TOPBAR_SHELLS"
   [ -n "$first" ] || first=$(pgrep -x gnome-shell 2>/dev/null | head -n 1)
   if [ -n "$first" ]; then
     TOPBAR_FIRST_ENABLED=$(topbar_as_shell "$first" gsettings get org.gnome.shell enabled-extensions | tr -d '\n' || true)
@@ -644,15 +954,23 @@ if grep -q 'ftrace=function' /proc/cmdline 2>/dev/null; then
   done
 fi
 
+# Last, so that a stream during the checks above still counts. The host reads the log too.
+[ -r /run/aurora-qa/audio-watch.txt ] && cp /run/aurora-qa/audio-watch.txt "$OUT_DIR/audio-watch.txt" || true
+AUDIO_SILENT=off
+if [ "$(get_arg aurora.qa.silent || echo 0)" = 1 ]; then
+  AUDIO_SILENT=no
+  qa_silent && AUDIO_SILENT=yes
+fi
+
 # Serialize structured JSON using python3 if available, else minimal safe JSON.
 export WATCHDOG_MODE BOOT_NUM BOOT_SECS KERNEL_REL PAGE_SIZE SELINUX_MODE
 export ROOT_SRC BOOT_SRC ESP_SRC ROOT_UUID BOOT_UUID ESP_SERIAL ROOT_BYTES ORIG_ROOT_BYTES
 export EXPECT_ROOT EXPECT_BOOT EXPECT_ESP
 export FB_RESULT FB_SUB GROWFS_RESULT DM_UNIT DM_STATE G_STATE FAILED_UNITS DRM_ENABLED DM_PROCS
 export OOBE_MODE OOBE_READY
-export TOPBAR_DIR TOPBAR_SHELLS TOPBAR_FIRST_MODE TOPBAR_FIRST_ENABLED TOPBAR_FIRST_DISABLE_USER
+export AUDIO_SILENT LOGIN_RESULT TOPBAR_DIR TOPBAR_SHELLS TOPBAR_FIRST_MODE TOPBAR_FIRST_ENABLED TOPBAR_FIRST_DISABLE_USER
 export TOPBAR_USER_ENABLED TOPBAR_USER_DISABLE_USER
-export SG_STATE SG_RESULT SG_SUB SG_LOG
+export SG_STATE SG_RESULT SG_SUB SG_LOG SG_WAIT SG_WAIT_SECS SG_UPGRADE_RC SG_INTERFACE
 export NET_ROUTE NET_ADDRS NET_MANAGER NET_NM_STATE NET_IFACES
 export IDS_APPLIED IDS_CHANGED_EXISTS PLYMOUTH_SEEN PLY_SAMPLES
 export INITRD_ROOT_RESULT="${INITRD_ROOT_RESULT:-unknown}"
@@ -710,6 +1028,8 @@ report = {
     "display_manager_unit": e.get("DM_UNIT", ""),
     "display_manager_active": e.get("DM_STATE") == "active",
     "display_manager_procs": [x for x in e.get("DM_PROCS", "").split(",") if x],
+    "login": e.get("LOGIN_RESULT", ""),
+    "audio_silent": e.get("AUDIO_SILENT", ""),
     "topbar": {
         "installed": bool(e.get("TOPBAR_DIR")),
         "shells": [x for x in e.get("TOPBAR_SHELLS", "").split(",") if x],
@@ -729,6 +1049,10 @@ report = {
     "speakerguardd_result": e.get("SG_RESULT", ""),
     "speakerguardd_substate": e.get("SG_SUB", ""),
     "speakerguardd_log_excerpt": e.get("SG_LOG", ""),
+    "speaker_upgrade_wait": e.get("SG_WAIT", ""),
+    "speaker_upgrade_wait_seconds": int(e.get("SG_WAIT_SECS") or 0),
+    "speaker_upgrade_exit_status": e.get("SG_UPGRADE_RC", ""),
+    "speaker_interface": e.get("SG_INTERFACE", ""),
     "failed_units": failed,
     "net_interfaces": [x for x in e.get("NET_IFACES", "").split(",") if x],
     "net_default_route": e.get("NET_ROUTE", ""),
@@ -769,6 +1093,10 @@ for cons in /dev/ttyAMA0 /dev/console; do
     break
   fi
 done
+
+if [ "$WATCHDOG_MODE" = 0 ] && [ "$LOGIN" = 1 ] && [ "$BOOT_NUM" = 1 ]; then
+  qa_autologin_off
+fi
 
 sync
 sleep 1
@@ -937,6 +1265,10 @@ def build_qa_overlay_cpio(
         ("usr/lib/aurora-qa/initrd-attach.sh", INITRD_ATTACH_SH, file_exec),
         ("usr/lib/aurora-qa/initrd-stage.sh", INITRD_STAGE_SH, file_exec),
         ("usr/lib/aurora-qa/collector.sh", COLLECTOR_SH, file_exec),
+        ("usr/lib/aurora-qa/silence.sh", SILENCE_SH, file_exec),
+        ("usr/lib/aurora-qa/silence.lua", SILENCE_LUA, file_ro),
+        ("usr/lib/aurora-qa/silence.conf", SILENCE_CONF, file_ro),
+        ("usr/lib/aurora-qa/silence-watch.py", SILENCE_WATCH_PY, file_ro),
         ("usr/lib/systemd/system/aurora-qa-attach.service", ATTACH_UNIT, file_ro),
         ("usr/lib/systemd/system/aurora-qa-stage.service", STAGE_UNIT, file_ro),
         (
