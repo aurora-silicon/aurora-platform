@@ -302,6 +302,88 @@ class TopbarTests(unittest.TestCase):
             self.assertIn(needle, COLLECTOR_SH)
 
 
+class RestartSpacingTests(unittest.TestCase):
+    """B13: at most 3 restarts in 10 min on M4 Pro/Max and M5 Pro."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = {k: os.environ.get(k) for k in ("AURORA_QA_STATE_DIR", "AURORA_QA_RESTART_SPACING")}
+        os.environ["AURORA_QA_STATE_DIR"] = self.tmp.name
+        os.environ.pop("AURORA_QA_RESTART_SPACING", None)
+
+    def tearDown(self) -> None:
+        for k, v in self.env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def test_spaced_socs_only_unless_overridden(self) -> None:
+        from qa.firstboot.hw_runner import RESTART_SPACING_SECONDS, restart_spacing_for
+
+        self.assertGreater(RESTART_SPACING_SECONDS, 600)
+        for soc in ("t6040", "t6041", "t6050", "t6051"):
+            self.assertEqual(restart_spacing_for(soc), RESTART_SPACING_SECONDS)
+        self.assertEqual(restart_spacing_for("t8112"), 0)
+        os.environ["AURORA_QA_RESTART_SPACING"] = "120"
+        self.assertEqual(restart_spacing_for("t8112"), 120)
+
+    def test_wait_counts_from_the_last_restart_across_rows(self) -> None:
+        from qa.firstboot.hw_runner import record_restart, restart_wait_seconds
+
+        self.assertEqual(restart_wait_seconds("mac", 630, now=1000.0), 0.0)
+        record_restart("mac", now=1000.0)
+        self.assertEqual(restart_wait_seconds("mac", 630, now=1100.0), 530.0)
+        self.assertEqual(restart_wait_seconds("mac", 630, now=1700.0), 0.0)
+        self.assertEqual(restart_wait_seconds("mac", 0, now=1100.0), 0.0)
+        self.assertEqual(restart_wait_seconds("other", 630, now=1100.0), 0.0)
+        # A clock step backwards never means more than one spacing of waiting.
+        self.assertEqual(restart_wait_seconds("mac", 630, now=0.0), 630.0)
+
+    def test_two_runner_restarts_plus_guest_restarts_stay_three_in_ten_minutes(self) -> None:
+        from qa.firstboot.hw_runner import RESTART_SPACING_SECONDS as gap
+
+        # Runner restarts at 0, gap, 2*gap...; each guest restart follows ~90 s later.
+        restarts = sorted([i * gap for i in range(4)] + [i * gap + 90 for i in range(4)])
+        worst = max(sum(1 for t in restarts if s <= t < s + 600) for s in restarts)
+        self.assertLessEqual(worst, 3)
+
+    def _boot_after_wait(self, after_wait: str) -> tuple[list[str], str]:
+        from unittest import mock
+        from qa.firstboot import hw_runner as hw
+
+        hw.record_restart("mac", now=1000.0)
+        steps: list[str] = []
+
+        def ssh(_host, cmd, **_kw):
+            check = "boot_id=$(cat" in cmd
+            steps.append("check" if check else "arm" if "aura-try" in cmd else "reboot" if "reboot" in cmd else "other")
+            return mock.Mock(stdout=after_wait if check else "", returncode=0)
+
+        with (mock.patch.object(hw, "_ssh", ssh), mock.patch.object(hw, "_scp_to"),
+              mock.patch.object(hw, "_disarm_trial", return_value={}),
+              mock.patch.object(hw, "_wait_return_to_production", return_value={}),
+              mock.patch.object(hw.time, "time", return_value=1100.0),
+              mock.patch.object(hw.time, "sleep", side_effect=lambda s: steps.append(f"sleep {s:.0f}"))):
+            try:
+                hw._stage_and_oneshot_boot(
+                    host="mac", run_id="r", boot_num=1, kernel_local=Path("k"), initrd_local=Path("i"), cmdline="c",
+                    prev_boot_id="old", expect_uname="u", budget=100, stage2_slot="s", stage2_sha="0",
+                    restart_spacing=630)
+            except hw.BootSafetyRefusal as err:
+                return steps, str(err)
+        return steps, ""
+
+    def test_waits_and_checks_the_mac_again_before_arming(self) -> None:
+        self.assertEqual(self._boot_after_wait("boot_id=old\n"),
+                         (["other", "sleep 530", "check", "arm", "reboot"], ""))
+        for state, why in (("boot_id=new\n", "restarted during"), ("boot_id=old\nbusy=dnf\n", "dnf started")):
+            steps, err = self._boot_after_wait(state)
+            self.assertEqual(steps, ["other", "sleep 530", "check"])
+            self.assertIn(why, err)
+
+
 class DefaultBootEntryTests(unittest.TestCase):
     def test_follows_grub_not_the_alphabet(self) -> None:
         from qa.firstboot.payload import default_bls_entry
