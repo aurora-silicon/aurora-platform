@@ -166,7 +166,7 @@ printf '%s\\n' '{{"device_bytes":"370","device_size":"1000"}}' 'cryptsetup notic
             result = subprocess.run(['bash', '-c', script], env=environment, capture_output=True, text=True, check=True)
             self.assertEqual(result.stdout, 'cryptsetup notice\n')
             calls = [line for line in log.read_text().splitlines() if line != '--ping']
-            KEEP_ON = "Don't turn off your Mac."
+            KEEP_ON = "This takes a few minutes and happens only once. Don't turn off your Mac."
             self.assertEqual(calls, [
                 'system-update --progress=0',
                 'display-message --text=Encrypting your drive... 0%. ' + KEEP_ON,
@@ -421,6 +421,63 @@ class UnitTests(unittest.TestCase):
         self.assertIn('ConditionPathExists=|/var/lib/aurora/firstboot/pending', service)
         self.assertIn('ConditionKernelCommandLine=|aurora.firstboot=text', service)
 
+    def test_text_wizard_finishes_an_account_that_the_desktop_setup_left(self):
+        script = (ROOT / 'libexec/aurora-firstboot').read_text()
+        functions = '\n'.join(
+            re.search(r'(?ms)^' + name + r'\(\) \{.*?^\}$', script).group(0)
+            for name in ('owner_exists', 'is_owner', 'never_had_password', 'desktop_setup_failed', 'wheel_owner',
+                         'choose_mode'))
+        ask_name = re.search(r"(?ms)^    while :; do\n      read -r -p 'Linux username: '.*?^    done$", script).group(0)
+        gate = re.search(r'(?m)^  \[\[ \$\{1:-\} != --attempt \]\] && text_requested .*$', script).group(0)
+
+        def run_case(hashes, files=('desktop',), wheel=''):
+            with tempfile.TemporaryDirectory() as temporary:
+                for name in files:
+                    (Path(temporary) / name).touch()
+                users = {f'user{number}': value for number, value in enumerate(hashes)}
+                passwd = '\n'.join(['root:x:0:0::/root:/bin/bash'] + [
+                    f'{name}:x:{1000 + number}:1000::/home/{name}:/bin/bash' for number, name in enumerate(users)])
+                shadow = '\n'.join(f'{name}:{value}:20812:0:99999:7:::' for name, value in users.items())
+                result = subprocess.run(['bash', '-c', f"""
+                    set -euo pipefail
+                    state=$1 passwd=$2 shadow=$3 wheel=$4
+                    text_requested() {{ return 0; }}
+                    systemctl() {{ return 1; }}
+                    getent() {{
+                      case $1 in
+                        passwd) if (( $# == 1 )); then printf '%s\\n' "$passwd"; else grep "^$2:" <<< "$passwd"; fi ;;
+                        shadow) grep "^$2:" <<< "$shadow" ;;
+                        group) printf 'wheel:x:10:%s\\n' "$wheel" ;;
+                      esac
+                    }}
+                    {functions}
+                    choose_mode
+                    {ask_name} > /dev/null <<< $'user0\\nfresh'
+                    echo "$username"
+                    set --
+                    {gate}
+                    echo wizard
+                """, 'test', temporary, passwd, shadow, wheel], capture_output=True, text=True, check=True)
+                return result.stdout.split()
+
+        # The setup made the account and never set its password: nobody can
+        # sign in, so the wizard starts and takes the account's name, also when
+        # the account is in wheel.
+        for never_set in ('!', '!!', '*', '!*'):
+            self.assertEqual(run_case([never_set]), ['text', 'user0', 'wizard'], never_set)
+        self.assertEqual(run_case(['!'], wheel='user0'), ['text', 'user0', 'wizard'])
+        # Somebody can sign in, or could until the account was locked.
+        self.assertEqual(run_case(['$y$hash'], wheel='user0'), ['preprovisioned', 'fresh'])
+        self.assertEqual(run_case(['!$y$hash'], wheel='user0'), ['preprovisioned', 'fresh'])
+        self.assertEqual(run_case(['!', '$y$hash'], wheel='user1'), ['preprovisioned', 'fresh'])
+        # PAM can let an account with an empty password in.
+        self.assertEqual(run_case([''], wheel='user0'), ['preprovisioned', 'fresh'])
+        # An owner without a password that no desktop setup made (SSH keys).
+        self.assertEqual(run_case(['!'], (), 'user0'), ['preprovisioned', 'fresh'])
+        self.assertEqual(run_case(['!'], ('desktop', 'complete'), 'user0'), ['preprovisioned', 'fresh'])
+        # Without any account the wizard starts as before.
+        self.assertEqual(run_case([]), ['text', 'user0', 'wizard'])
+
     def test_desktop_setup_protects_the_disk_before_the_greeter(self):
         script = (ROOT / 'libexec/aurora-firstboot').read_text()
         desktop = script[script.index('setup_desktop() {'):script.index('setup_text() {')]
@@ -587,6 +644,7 @@ class UnitTests(unittest.TestCase):
                 set -euo pipefail
                 text_requested() {{ return 1; }}
                 owner_exists() {{ return 1; }}
+                desktop_setup_failed() {{ return 1; }}
                 systemctl() {{ return 1; }}
                 getent() {{
                   if [[ $1 == group && $2 == wheel ]]; then

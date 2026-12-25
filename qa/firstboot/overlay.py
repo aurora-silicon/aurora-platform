@@ -196,6 +196,25 @@ fi
 echo "aurora-qa-attach: attached $target_img -> $loop" >&2
 udevadm settle --timeout=30 2>/dev/null || true
 
+# The image's own update tool finds the Mac's boot partition through the device
+# tree. Make that partition read-only for this boot, or don't start the image.
+own=""
+for prop in /proc/device-tree/chosen/aurora,efi-system-partition /proc/device-tree/chosen/asahi,efi-system-partition; do
+  [ -f "$prop" ] && own=$(tr -d '\000' < "$prop" | tr 'A-F' 'a-f') && [ -n "$own" ] && break
+done
+[ -n "$own" ] || fail_safe_reboot "the Mac's own boot partition is not named in the device tree"
+own_dev=""
+n=0
+while [ ! -b "$own_dev" ] && [ "$n" -lt 40 ]; do
+  own_dev=$(readlink -f "/dev/disk/by-partuuid/$own" 2>/dev/null || true)
+  [ -b "$own_dev" ] || own_dev=$(blkid -c /dev/null -t "PARTUUID=$own" -o device 2>/dev/null | head -n 1 || true)
+  [ -b "$own_dev" ] || sleep 0.25
+  n=$((n + 1))
+done
+[ -b "$own_dev" ] || fail_safe_reboot "the Mac's own boot partition $own was not found"
+/usr/lib/aurora-qa/bin/aurora-qa-lock-part "$own_dev" || fail_safe_reboot "cannot lock $own_dev"
+echo "aurora-qa-attach: the Mac's own boot partition $own_dev is read-only for this boot" > /dev/kmsg
+
 esp_part="${loop}p1"
 i=0
 while [ ! -b "$esp_part" ] && [ "$i" -lt 40 ]; do
@@ -609,6 +628,8 @@ journalctl -b --no-pager > "$OUT_DIR/journal.log" 2>/dev/null || true
 dmesg > "$OUT_DIR/dmesg.log" 2>/dev/null || true
 systemctl list-units --all --no-pager > "$OUT_DIR/units.txt" 2>/dev/null || true
 findmnt --all > "$OUT_DIR/findmnt.txt" 2>/dev/null || true
+cp /proc/cpuinfo "$OUT_DIR/cpuinfo.txt" 2>/dev/null || true
+[ -r /proc/asound/cards ] && cp /proc/asound/cards "$OUT_DIR/asound-cards.txt" || true
 blkid > "$OUT_DIR/blkid.txt" 2>/dev/null || true
 systemd-analyze time > "$OUT_DIR/systemd-analyze.txt" 2>/dev/null || true
 systemd-analyze blame --no-pager | head -n 40 >> "$OUT_DIR/systemd-analyze.txt" 2>/dev/null || true
@@ -720,8 +741,9 @@ report = {
 Path(sys.argv[1]).write_text(json.dumps(report, indent=2) + "\n")
 PY
 else
+  IDS_APPLIED_JSON=$(printf '%s' "$IDS_APPLIED" | tr -d '"\\\r\n')
   cat > "$OUT_DIR/qa-report.json" <<EOF
-{"boot_num":$BOOT_NUM,"watchdog_triggered":$([ "$WATCHDOG_MODE" = "1" ] && echo true || echo false),"boot_seconds":$BOOT_SECS,"kernel_release":"$KERNEL_REL","page_size":$PAGE_SIZE,"root_uuid":"$ROOT_UUID","boot_uuid":"$BOOT_UUID","esp_serial":"$ESP_SERIAL","root_size_bytes":$ROOT_BYTES,"orig_root_bytes":$ORIG_ROOT_BYTES,"graphical_target_active":$([ "$G_STATE" = "active" ] && echo true || echo false),"display_manager_active":$([ "$DM_STATE" = "active" ] && echo true || echo false),"failed_units_raw":"$FAILED_UNITS","plymouth_seen":$([ "$PLYMOUTH_SEEN" = "1" ] && echo true || echo false),"network_up":$([ -n "$NET_ROUTE" ] && [ -n "$NET_ADDRS" ] && echo true || echo false),"net_manager":"$NET_MANAGER","net_interfaces_raw":"$NET_IFACES","net_global_addrs_raw":"$NET_ADDRS"}
+{"boot_num":$BOOT_NUM,"watchdog_triggered":$([ "$WATCHDOG_MODE" = "1" ] && echo true || echo false),"boot_seconds":$BOOT_SECS,"kernel_release":"$KERNEL_REL","page_size":$PAGE_SIZE,"root_uuid":"$ROOT_UUID","boot_uuid":"$BOOT_UUID","esp_serial":"$ESP_SERIAL","root_size_bytes":$ROOT_BYTES,"orig_root_bytes":$ORIG_ROOT_BYTES,"aurora_initrd_root_result":"$INITRD_ROOT_RESULT","aurora_firstboot_result":"$FB_RESULT","oobe_mode":"$OOBE_MODE","oobe_ready":$([ "$OOBE_READY" = "1" ] && echo true || echo false),"ids_applied":"$IDS_APPLIED_JSON","ids_changed_pending":$([ "$IDS_CHANGED_EXISTS" = "yes" ] && echo true || echo false),"graphical_target_active":$([ "$G_STATE" = "active" ] && echo true || echo false),"display_manager_active":$([ "$DM_STATE" = "active" ] && echo true || echo false),"failed_units_raw":"$FAILED_UNITS","plymouth_seen":$([ "$PLYMOUTH_SEEN" = "1" ] && echo true || echo false),"network_up":$([ -n "$NET_ROUTE" ] && [ -n "$NET_ADDRS" ] && echo true || echo false),"net_manager":"$NET_MANAGER","net_interfaces_raw":"$NET_IFACES","net_global_addrs_raw":"$NET_ADDRS"}
 EOF
 fi
 
@@ -869,13 +891,25 @@ ExecStart=@/usr/lib/aurora-qa/bin/aurora-qa-spinner @aurora-qa-spinner /run/auro
 """
 
 
-def build_spinner_sampler(out_path: Path) -> Path:
-    """Compile the static arm64 splash sampler that a lab Mac's initramfs runs."""
+def _build_static_helper(source_name: str, out_path: Path) -> Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     cc = "aarch64-linux-gnu-gcc" if platform.machine() != "aarch64" else "gcc"
-    source = Path(__file__).with_name("spinner-sample.c")
+    source = Path(__file__).with_name(source_name)
     subprocess.run([cc, "-O2", "-Wall", "-static", "-o", str(out_path), str(source)], check=True)
     return out_path
+
+
+def build_spinner_sampler(out_path: Path) -> Path:
+    """Compile the static arm64 splash sampler that a lab Mac's initramfs runs."""
+    return _build_static_helper("spinner-sample.c", out_path)
+
+
+def build_partition_lock(out_path: Path) -> Path:
+    """Build the static aarch64 tool that makes one partition read-only.
+
+    Not every image has blockdev in its initramfs.
+    """
+    return _build_static_helper("lock-part.c", out_path)
 
 
 def build_qa_overlay_cpio(

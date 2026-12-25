@@ -26,6 +26,9 @@ import uuid
 import zipfile
 import zlib
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from qa.firstboot.stage2_dt import check_payload as check_stage2_device_trees  # noqa: E402
+
 CHANGING_FSID = 1 << 35
 CHANGING_FSID_V2 = 1 << 36
 BTRFS_SUPER_OFFSET = 0x10000
@@ -1256,6 +1259,9 @@ def run_suite(
     work_dir.mkdir(parents=True, exist_ok=True)
     print(f'=== Building base disk from {payload_dir} ===', flush=True)
     t_prep = time.monotonic()
+    unpacked = Path(payload_dir) / 'unpacked'
+    stage2 = check_stage2_device_trees((unpacked if unpacked.is_dir() else Path(payload_dir)) / 'esp')
+    print(f"Stage 2 device trees: {'PASS' if stage2['passed'] else 'FAIL ' + '; '.join(stage2['failures'])}", flush=True)
     info = build_base_disk(payload_dir, work_dir, encrypt=encrypt)
     if cleanup_payload_dir:
         shutil.rmtree(payload_dir, ignore_errors=True)
@@ -1272,7 +1278,7 @@ def run_suite(
         'encrypt': encrypt,
         'has_install_ids': info['has_install_ids'],
         'prep_s': prep_s,
-        'scenarios': {},
+        'scenarios': {'stage2_device_trees': {'pass': stage2['passed'], 'failures': stage2['failures']}},
     }
 
     def new_overlay(name):

@@ -11,7 +11,7 @@ import subprocess
 import time
 
 from .assertions import count_plymouth_redraws, evaluate_boot_report, evaluate_spinner
-from .overlay import build_qa_overlay_cpio, build_spinner_sampler, concat_initrd
+from .overlay import build_partition_lock, build_qa_overlay_cpio, build_spinner_sampler, concat_initrd
 from .payload import (
     BootArtifacts,
     PayloadInfo,
@@ -21,6 +21,7 @@ from .payload import (
     extract_hw_helpers,
     run_cmd,
 )
+from .stage2_dt import check_payload as check_stage2_device_trees
 
 # BOOT-SAFETY safe one-shot (traces/boot/20261220-boot-safety/README.md):
 # 1. only the Mac's default stub, never an NVRAM one-shot to another stub;
@@ -145,6 +146,47 @@ def check_pacing(host: str, now: float | None = None) -> None:
         raise BootSafetyRefusal(f"{host}: cooling down after an abnormal return ({wait}s left)")
     if len(recent) >= MAX_ABNORMAL_PER_HOUR:
         raise BootSafetyRefusal(f"{host}: {len(recent)} abnormal returns in the last hour (max {MAX_ABNORMAL_PER_HOUR})")
+
+
+# B13 (12-22, linux#7370): on M4 Pro/Max and M5 Pro a burst of warm restarts
+# makes Apple's boot code refuse the Aurora volume ("The version of macOS on
+# the selected disk needs to be reinstalled"). ORCH5 rule: at most 3 restarts
+# in 10 minutes there. A row restarts twice per QA boot: this runner into the
+# boot, then the guest back to the installed system about a minute later. So
+# this runner's own restarts on these SoCs are at least RESTART_SPACING_SECONDS
+# apart, across rows too, which keeps any 10 minutes to 3 restarts.
+RESTART_SPACED_SOCS = frozenset({"t6040", "t6041", "t6050", "t6051"})
+RESTART_SPACING_SECONDS = 630
+
+
+def restart_spacing_for(soc: str) -> int:
+    raw = os.environ.get("AURORA_QA_RESTART_SPACING")
+    if raw is not None:
+        return max(0, int(raw))
+    return RESTART_SPACING_SECONDS if soc in RESTART_SPACED_SOCS else 0
+
+
+def _restart_log(host: str) -> Path:
+    return _state_dir() / f"last-restart-{host}.json"
+
+
+def restart_wait_seconds(host: str, spacing: int, now: float | None = None) -> float:
+    """Seconds to wait before this runner may restart host again."""
+    if spacing <= 0:
+        return 0.0
+    now = time.time() if now is None else now
+    try:
+        last = float(json.loads(_restart_log(host).read_text()))
+    except (OSError, ValueError, TypeError):
+        return 0.0
+    return max(0.0, min(float(spacing), last + spacing - now))
+
+
+def record_restart(host: str, now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    path = _restart_log(host)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(now))
 
 
 def check_soc_eligible(compatible: str, *, allow_v2_watchdog: bool = False, cable_reboot_ready: bool = False) -> str:
@@ -501,6 +543,20 @@ fi
 """
 
 
+def _check_unchanged_after_wait(host: str, prev_boot_id: str) -> None:
+    """Refuse a restart if, during the wait, the Mac restarted or a package tool started."""
+    out = _ssh(host, """echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
+for tool in rpm dnf dnf5 dpkg apt-get update-grub kernel-install dracut; do
+  if pgrep -x "$tool" >/dev/null; then echo "busy=$tool"; fi
+done
+""", timeout=20).stdout.split()
+    if f"boot_id={prev_boot_id}" not in out:
+        raise BootSafetyRefusal(f"{host} was restarted during the wait; nothing was armed")
+    busy = [x.split("=", 1)[1] for x in out if x.startswith("busy=")]
+    if busy:
+        raise BootSafetyRefusal(f"{host}: {', '.join(busy)} started during the wait; nothing was armed")
+
+
 def _stage_and_oneshot_boot(
     *,
     host: str,
@@ -514,6 +570,7 @@ def _stage_and_oneshot_boot(
     budget: int,
     stage2_slot: str,
     stage2_sha: str,
+    restart_spacing: int = 0,
 ) -> tuple[dict, float]:
     """Stage kernel+initrd+one-shot GRUB entry, reboot Mac, and await production return."""
     boot_dir_remote = f"/boot/firstboot-qa-{run_id}"
@@ -539,8 +596,15 @@ next=$(qa_env next_entry)
 [ "$next" = {shlex.quote(entry_id)} ] || {{ echo "ERR: next_entry mismatch ($next)"; exit 11; }}
 sync
 """
+    wait = restart_wait_seconds(host, restart_spacing)
+    if wait > 0:
+        print(f"[firstboot-qa] {host}: waiting {int(wait)}s so restarts stay at most 3 in 10 min (B13)",
+              flush=True)
+        time.sleep(wait)
+        _check_unchanged_after_wait(host, prev_boot_id)
     _ssh(host, arm_script, timeout=30)
 
+    record_restart(host)
     t0 = time.monotonic()
     # Reboot in background so SSH exits cleanly.
     _ssh(host, "nohup sh -c 'sleep 1; systemctl reboot' >/dev/null 2>&1 &", timeout=20, check=False)
@@ -733,13 +797,14 @@ def run_hw_qa(
 
     loop_mod, losetup_bin = extract_hw_helpers(info.root_img, work_dir / "hw-modules")
     spinner_bin = build_spinner_sampler(work_dir / "hw-modules" / "aurora-qa-spinner")
+    lock_bin = build_partition_lock(work_dir / "hw-modules" / "aurora-qa-lock-part")
     overlay_cpio = build_qa_overlay_cpio(
         work_dir / "qa-overlay-hw.cpio",
         hw_mode=True,
         inject_initrd_root=inject_initrd_root,
         extra_files=initrd_files,
         extra_modules=[loop_mod] if loop_mod else None,
-        extra_bins=[b for b in (losetup_bin, spinner_bin) if b],
+        extra_bins=[b for b in (losetup_bin, spinner_bin, lock_bin) if b],
     )
     boot1_artifacts = extract_boot_artifacts(
         info.boot_img,
@@ -780,7 +845,7 @@ def run_hw_qa(
             "new_boot_uuid": disk.boot_uuid,
             "new_root_uuid": disk.root_uuid,
         },
-        "phases": {},
+        "phases": {"stage2_device_trees": check_stage2_device_trees(info.esp_dir)},
         "passed": False,
     }
 
@@ -811,6 +876,7 @@ def run_hw_qa(
             budget=budget,
             stage2_slot=pre["stage2_slot"],
             stage2_sha=pre["stage2_sha"],
+            restart_spacing=restart_spacing_for(soc),
         )
         b1_out_dir = work_dir / "boot1-out"
         b2_stage_dir = work_dir / "boot2-from-mac"
@@ -889,6 +955,7 @@ def run_hw_qa(
                 budget=budget,
                 stage2_slot=pre["stage2_slot"],
                 stage2_sha=pre["stage2_sha"],
+                restart_spacing=restart_spacing_for(soc),
             )
             b2_out_dir = work_dir / "boot2-out"
             b2_report, _ = _remote_extract_qa_out_and_boot2(

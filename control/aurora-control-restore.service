@@ -2,7 +2,7 @@
 Description=Apply the saved aurora-control settings
 Documentation=https://github.com/aurora-silicon/aurora-platform/blob/main/control/README.md
 # Written by the first aurora-control change; nothing to do before that.
-ConditionPathExists=/var/lib/aurora/control/notch
+ConditionDirectoryNotEmpty=/var/lib/aurora/control
 After=aurora-gpu-ready.service
 Before=display-manager.service greetd.service
 
