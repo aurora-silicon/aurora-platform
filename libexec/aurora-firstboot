@@ -34,6 +34,24 @@ owner_exists() {
   getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ { found = 1 } END { exit !found }'
 }
 
+# An account whose password was never set, so nobody can sign in with it. One
+# that was locked later still has its hash and doesn't count.
+never_had_password() {
+  local entry hash
+  entry=$(getent shadow "$1" 2>/dev/null) || return 1
+  IFS=: read -r _ hash _ <<< "$entry"
+  [[ $hash == '!' || $hash == '!!' || $hash == '*' || $hash == '!*' ]]
+}
+
+# The desktop's setup made an account and stopped before it set the password.
+desktop_setup_failed() {
+  local user
+  [[ -f $state/desktop && ! -e $state/complete ]] && owner_exists || return 1
+  while IFS= read -r user; do
+    never_had_password "$user" || return 1
+  done < <(getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ { print $1 }')
+}
+
 # A pre-provisioned wheel owner: a regular login account whose primary group
 # is wheel or whose username is listed in the wheel group.
 wheel_owner() {
@@ -143,9 +161,9 @@ fi
 # END per-install IDs
 
 if [[ ${1:-} != --password-hook && ${1:-} != --rekey && ${1:-} != --sync-initrd-keymap && ! -f $state/pending ]]; then
-  # Recovery: the text wizard can be asked for while no owner exists, for
-  # example when the desktop's own setup cannot run.
-  [[ ${1:-} != --attempt ]] && text_requested && ! owner_exists || exit 0
+  # Recovery: the text wizard can be asked for while nobody can sign in, for
+  # example when the desktop's own setup cannot run or stopped halfway.
+  [[ ${1:-} != --attempt ]] && text_requested && { ! owner_exists || desktop_setup_failed; } || exit 0
   install -d -m 0700 "$state"
   touch "$state/pending"
   recovering_owner=true
@@ -299,6 +317,8 @@ choose_mode() {
   # Resume an in-progress text wizard before checking wheel_owner: text setup
   # creates the wheel account before sealing and sets its password afterwards.
   if [[ -n ${state:-} && -f $state/owner && ! -L $state/owner ]]; then echo text; return; fi
+  # An account that a failed desktop setup left can be in wheel already.
+  if desktop_setup_failed; then echo text; return; fi
   if wheel_owner >/dev/null; then echo preprovisioned; return; fi
   text_requested && { echo text; return; }
   target=$(systemctl show --property=Id --value default.target 2>/dev/null || true)
@@ -1395,7 +1415,7 @@ setup_text() {
       read -r -p 'Linux username: ' username
       if [[ ! $username =~ ^[a-z][a-z0-9_-]{0,30}$ ]]; then
         printf 'Use a lowercase username, starting with a letter.\n'
-      elif getent passwd "$username" >/dev/null; then
+      elif getent passwd "$username" >/dev/null && ! { desktop_setup_failed && is_owner "$username"; }; then
         printf 'That username already exists.\n'
       else
         break
