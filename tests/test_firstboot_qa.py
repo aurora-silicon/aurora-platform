@@ -1279,3 +1279,49 @@ class HardwareSshResilienceTests(unittest.TestCase):
         self.assertEqual(calls, 2)
         self.assertEqual(state["boot_id"], "new-id")
         self.assertEqual(state["uname"], "7.4.0-aurora")
+
+
+class OwnerSudoAssertionTests(unittest.TestCase):
+    REPORT = HardwareReportTests.REPORT
+
+    def test_no_owner_yet_passes(self) -> None:
+        res = evaluate_boot_report(
+            dict(self.REPORT),
+            expect_root_uuid="r",
+            expect_boot_uuid="b",
+            expect_esp_serial="E",
+            boot_num=1,
+            budget_seconds=100,
+        )
+        self.assertTrue(res.passed, res.failures)
+
+    def test_owner_with_sudo_allowed_passes(self) -> None:
+        rep = {**self.REPORT, "owner_user": "alice", "owner_groups": ["users", "wheel"], "owner_sudo_allowed": True}
+        res = evaluate_boot_report(
+            rep,
+            expect_root_uuid="r",
+            expect_boot_uuid="b",
+            expect_esp_serial="E",
+            boot_num=1,
+            budget_seconds=100,
+        )
+        self.assertTrue(res.passed, res.failures)
+
+    def test_owner_without_sudo_fails(self) -> None:
+        rep = {**self.REPORT, "owner_user": "alice", "owner_groups": ["users"], "owner_sudo_allowed": False}
+        res = evaluate_boot_report(
+            rep,
+            expect_root_uuid="r",
+            expect_boot_uuid="b",
+            expect_esp_serial="E",
+            boot_num=1,
+            budget_seconds=100,
+        )
+        self.assertFalse(res.passed)
+        self.assertTrue(any("cannot use sudo" in f and "alice" in f for f in res.failures), res.failures)
+
+    def test_collector_checks_owner_sudo_including_nixos_wrapper_path(self) -> None:
+        self.assertIn("/run/wrappers/bin:", COLLECTOR_SH)
+        self.assertIn("OWNER_SUDO_ALLOWED", COLLECTOR_SH)
+        self.assertIn("sudo -n -l -U", COLLECTOR_SH)
+        self.assertIn('"owner_sudo_allowed"', COLLECTOR_SH)
