@@ -903,9 +903,10 @@ static void test_tuning_wkdm_fallback_zram_and_mglru(void)
 	read_file_str(p, val, sizeof(val));
 	assert(strcmp(val, "1000") == 0);
 
-	/* Stock kernel with zram0 active and NO backingless zswap: skip zswap, keep swappiness=180 */
-	snprintf(p, sizeof(p), "%s/module/zswap/parameters/backingless", paths.sys_root);
-	unlink(p);
+	/*
+	 * Active zram0 MUST skip zswap even when backingless zswap is supported
+	 * (prevents zswap -> zram0 double-compression and swap-device write errors).
+	 */
 	snprintf(p, sizeof(p), "%s/module/zswap/parameters/enabled", paths.sys_root);
 	write_file_str(p, "N\n");
 	m.swaps.has_zram = true;
@@ -914,6 +915,17 @@ static void test_tuning_wkdm_fallback_zram_and_mglru(void)
 	assert(rep.zswap_skipped_for_zram == true);
 	assert(rep.zswap_configured == false);
 	assert(rep.active_swappiness == 180);
+	read_file_str(p, val, sizeof(val));
+	assert(strcmp(val, "N") == 0);
+
+	/* Stock kernel with zram0 active and NO backingless zswap: still skip zswap */
+	snprintf(p, sizeof(p), "%s/module/zswap/parameters/backingless", paths.sys_root);
+	unlink(p);
+	assert(pager_apply_tuning(&paths, &cfg, &m, &rep) == 0);
+	assert(rep.zswap_skipped_for_zram == true);
+	assert(rep.zswap_configured == false);
+	assert(rep.active_swappiness == 180);
+	snprintf(p, sizeof(p), "%s/module/zswap/parameters/enabled", paths.sys_root);
 	read_file_str(p, val, sizeof(val));
 	assert(strcmp(val, "N") == 0);
 

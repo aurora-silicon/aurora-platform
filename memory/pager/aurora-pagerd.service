@@ -2,6 +2,9 @@
 Description=Dynamic swapfile manager and memory pressure controller
 Documentation=https://github.com/aurora-silicon/aurora-platform/blob/main/memory/pager/README.md
 After=local-fs.target swap.target
+# Prevent zram-generator from activating or resurrecting /dev/zram0 underneath
+# zswap (which causes zswap -> zram0 double-compression and swap write errors).
+Conflicts=dev-zram0.swap systemd-zram-setup@zram0.service
 DefaultDependencies=yes
 
 [Service]

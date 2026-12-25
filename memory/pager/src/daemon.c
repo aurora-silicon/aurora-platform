@@ -390,9 +390,14 @@ int pager_daemon_run(const struct pager_paths *paths,
 	/* Apply capability-based WKdm/zswap/MGLRU/16K VM tuning. */
 	struct pager_tuning_report tuning;
 	memset(&tuning, 0, sizeof(tuning));
-	if (!dry_run)
+	if (!dry_run) {
 		(void)pager_apply_tuning(paths, &cfg, &metrics, &tuning);
-	else {
+		if (tuning.zswap_skipped_for_zram) {
+			fprintf(stderr,
+				"aurora-pagerd: note: skipping zswap because /dev/zram* is active; "
+				"stop dev-zram0.swap and systemd-zram-setup@zram0.service to use zswap\n");
+		}
+	} else {
 		tuning.wkdm_available = pager_crypto_has_alg(paths, "wkdm");
 		tuning.zstd_available = pager_crypto_has_alg(paths, "zstd");
 	}

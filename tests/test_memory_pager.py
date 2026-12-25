@@ -42,6 +42,7 @@ class MemoryPagerTests(unittest.TestCase):
             staged = Path(tmp)
             self.assertFalse((staged / 'usr/bin/aurora-pagerd').exists())
             self.assertFalse((staged / 'usr/lib/systemd/system/aurora-pagerd.service').exists())
+            self.assertFalse((staged / 'usr/lib/systemd/zram-generator.conf.d/90-aurora-pagerd.conf').exists())
 
     def test_c_unit_and_integration_suite(self):
         cc = _find_cc()
@@ -79,6 +80,7 @@ class MemoryPagerTests(unittest.TestCase):
             unit_lines = _unit_settings(unit_path)
             self.assertIn('Type=notify', unit_lines)
             self.assertIn('ExecStart=/usr/bin/aurora-pagerd daemon', unit_lines)
+            self.assertIn('Conflicts=dev-zram0.swap systemd-zram-setup@zram0.service', unit_lines)
             self.assertIn('OOMScoreAdjust=-1000', unit_lines)
             self.assertIn('MemoryMin=8M', unit_lines)
             self.assertIn('LimitMEMLOCK=16M', unit_lines)
@@ -89,6 +91,12 @@ class MemoryPagerTests(unittest.TestCase):
 
             preset = stage / 'usr/lib/systemd/system-preset/90-aurora-pagerd.preset'
             self.assertEqual(_unit_settings(preset), ['enable aurora-pagerd.service'])
+
+            zram_dropin = stage / 'usr/lib/systemd/zram-generator.conf.d/90-aurora-pagerd.conf'
+            self.assertEqual(
+                _unit_settings(zram_dropin),
+                ['[zram0]', 'host-memory-limit = 0', 'zram-size = 0'],
+            )
 
             conf = stage / 'etc/aurora/pager.conf'
             conf_text = conf.read_text()
@@ -114,6 +122,58 @@ class MemoryPagerTests(unittest.TestCase):
                     env={**os.environ, 'LC_ALL': 'C'},
                 )
                 self.assertEqual((res.returncode, res.stderr), (0, ''))
+
+    @unittest.skipUnless(
+        Path('/usr/lib/systemd/system-generators/zram-generator').is_file(),
+        'needs systemd zram-generator',
+    )
+    def test_zram_generator_dropin_suppresses_zram0(self):
+        gen = '/usr/lib/systemd/system-generators/zram-generator'
+        dropin_src = PAGER_DIR / '90-aurora-pagerd-zram.conf'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            root = tdir / 'root'
+            (root / 'proc').mkdir(parents=True)
+            (root / 'usr/lib/systemd/zram-generator.conf.d').mkdir(parents=True)
+            (root / 'run/systemd').mkdir(parents=True)
+            (root / 'proc/meminfo').write_text('MemTotal:        8388608 kB\n')
+
+            # Both modern zram-size (Fedora + aurora-zram-8gb) and legacy zram-fraction
+            # must produce zero dev-zram0.swap units when 90-aurora-pagerd.conf is present.
+            for idx, base_cfg in enumerate((
+                '[zram0]\nzram-size = min(ram, 8192)\n',
+                '[zram0]\nzram-fraction = 0.5\nmax-zram-size = 4096\n',
+            )):
+                (root / 'usr/lib/systemd/zram-generator.conf').write_text(base_cfg)
+                (root / 'run/systemd/zram-generator.conf').write_text(
+                    '[zram0]\nzram-size = ram * 1.5\ncompression-algorithm = zstd\n'
+                )
+                dropin = root / 'usr/lib/systemd/zram-generator.conf.d/90-aurora-pagerd.conf'
+                dropin.write_text(dropin_src.read_text())
+
+                out = tdir / f'out-{idx}'
+                out.mkdir()
+                subprocess.run(
+                    [gen, str(out), str(out), str(out)],
+                    env={**os.environ, 'ZRAM_GENERATOR_ROOT': str(root)},
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertFalse((out / 'dev-zram0.swap').exists())
+
+            # Admin mask in /etc/systemd/zram-generator.conf.d/90-aurora-pagerd.conf -> /dev/null
+            # restores zram0 cleanly.
+            etc_d = root / 'etc/systemd/zram-generator.conf.d'
+            etc_d.mkdir(parents=True)
+            (etc_d / '90-aurora-pagerd.conf').symlink_to('/dev/null')
+            out_masked = tdir / 'out-masked'
+            out_masked.mkdir()
+            subprocess.run(
+                [gen, str(out_masked), str(out_masked), str(out_masked)],
+                env={**os.environ, 'ZRAM_GENERATOR_ROOT': str(root)},
+                capture_output=True, text=True, check=True,
+            )
+            self.assertTrue((out_masked / 'dev-zram0.swap').exists())
 
     def test_live_daemon_mock_root_pressure_transitions_and_rss(self):
         cc = _find_cc()

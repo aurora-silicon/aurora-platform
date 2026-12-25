@@ -97,11 +97,13 @@ int pager_apply_tuning(const struct pager_paths *paths,
 		if (cfg->zswap_mode == ZSWAP_MODE_ENABLE) {
 			want_zswap = true;
 		} else if (cfg->zswap_mode == ZSWAP_MODE_AUTO) {
-			if (metrics->swaps.has_zram && !backingless_param) {
+			if (metrics->swaps.has_zram) {
 				/*
-				 * On kernels without backingless zswap, enabling zswap
-				 * while zram0 is active causes zswap to intercept and
-				 * double-compress pages before writing back to zram0.
+				 * Never enable zswap while /dev/zram* is active
+				 * (even when backingless zswap is supported):
+				 * Linux routes swap-out to zram0 by priority and
+				 * zswap writeback/eviction into zram0 causes
+				 * double-compression and swap-device write errors.
 				 */
 				report->zswap_skipped_for_zram = true;
 				want_zswap = false;

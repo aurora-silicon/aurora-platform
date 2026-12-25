@@ -38,9 +38,15 @@ pressure management to Aurora Linux:
     when exposed, `shrinker_enabled=Y`, backingless mode when exposed,
     RAM-adaptive `max_pool_percent` — `55%` on `<= 10 GiB` with backingless or
     `wkdm+zstd`, `50%` otherwise).
-  - Avoids double-compressing `zram0` on stock kernels where `zram0` is active
-    without backingless `zswap`, while still spilling overflow swap to NVMe
-    before OOM.
+  - Prevents `zswap -> zram0` double-compression and `Write-error on swap-device`
+    both at boot and at runtime: installs
+    `/usr/lib/systemd/zram-generator.conf.d/90-aurora-pagerd.conf`
+    (`host-memory-limit = 0`, `zram-size = 0`) so `zram-generator` does not
+    generate `dev-zram0.swap` on Fedora/Asahi/Arch, sets
+    `Conflicts=dev-zram0.swap systemd-zram-setup@zram0.service` in
+    `aurora-pagerd.service` so `systemd-zram-setup@zram0.service` cannot
+    silently reactivate `/dev/zram0` at runtime, and skips enabling `zswap`
+    in `zswap_mode = auto` whenever any `/dev/zram*` swap is still active.
   - Tunes VM knobs for 16 KiB compressed-memory workloads (`vm.page-cluster=0`,
     `vm.watermark_boost_factor=0`, `vm.watermark_scale_factor=200` for proactive
     `kswapd` headroom, MGLRU `/sys/kernel/mm/lru_gen/enabled=y` with
