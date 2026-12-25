@@ -21,6 +21,7 @@ from .payload import (
     extract_hw_helpers,
     run_cmd,
 )
+from .stage2_dt import check_payload as check_stage2_device_trees
 
 # BOOT-SAFETY safe one-shot (traces/boot/20261220-boot-safety/README.md):
 # 1. only the Mac's default stub, never an NVRAM one-shot to another stub;
@@ -844,7 +845,7 @@ def run_hw_qa(
             "new_boot_uuid": disk.boot_uuid,
             "new_root_uuid": disk.root_uuid,
         },
-        "phases": {},
+        "phases": {"stage2_device_trees": check_stage2_device_trees(info.esp_dir)},
         "passed": False,
     }
 

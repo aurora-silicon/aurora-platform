@@ -27,6 +27,7 @@ from .payload import (
     read_qa_out_partition,
     run_cmd,
 )
+from .stage2_dt import check_payload as check_stage2_device_trees
 
 class _SkipPhase(Exception):
     """A phase that does not apply to this payload."""
@@ -411,7 +412,7 @@ def run_vm_qa(
         "encrypt": encrypt,
         "extra_cmdline": extra_cmdline,
         "plymouth_animation_required": plymouth_animation,
-        "phases": {},
+        "phases": {"stage2_device_trees": check_stage2_device_trees(info.esp_dir)},
         "passed": False,
     }
 
