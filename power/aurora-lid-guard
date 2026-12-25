@@ -1,0 +1,62 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""Watch for a series of refused sleeps after systemd-suspend fails."""
+from pathlib import Path
+import subprocess
+import time
+
+STATS = Path("/sys/power/suspend_stats")
+FAILURES = 5
+WINDOW = 180
+GRACE = 60
+
+
+def sample(final=False):
+    # Require positive evidence for each condition. Unknown power, lid or
+    # dock state must never be interpreted as permission to power off.
+    result = subprocess.run(
+        ["busctl", "--system", "--timeout=3", "get-property",
+         "org.freedesktop.login1", "/org/freedesktop/login1",
+         "org.freedesktop.login1.Manager", "LidClosed", "Docked",
+         "OnExternalPower", "PreparingForSleep"],
+        check=True, text=True, capture_output=True, timeout=5)
+    values = result.stdout.splitlines()
+    if len(values) != 4 or values[:3] != ["b true", "b false", "b false"]:
+        return None
+    # Another attempt may be starting while we count. Never power off
+    # during that attempt.
+    if final and values[3] != "b false":
+        return None
+    return tuple(int((STATS / name).read_text()) for name in ("success", "fail"))
+
+
+def watch():
+    first = sample()
+    if not first:
+        return
+    successes, failures = first
+    deadline = time.monotonic() + WINDOW
+    warned = False
+    while time.monotonic() < deadline:
+        time.sleep(5)
+        current = sample()
+        if not current or current[0] != successes or current[1] < failures:
+            return
+        if time.monotonic() >= deadline:
+            break
+        # The service failure that started us might not have reached the
+        # kernel. Count only new failures observed with the lid closed.
+        if not warned and current[1] - failures >= FAILURES:
+            print("Repeated suspend failure on battery. Open the lid within "
+                  "60 seconds to cancel shutdown.", flush=True)
+            warned = True
+            deadline = time.monotonic() + GRACE
+    if warned:
+        final = sample(final=True)
+        if final and final[0] == successes and final[1] - failures >= FAILURES:
+            subprocess.run(["systemctl", "--check-inhibitors=yes", "poweroff"],
+                           check=True)
+
+
+if __name__ == "__main__":
+    watch()
