@@ -1780,6 +1780,7 @@ INSTALLER = os.environ.get('AURORA_TEST_INSTALLER') or (
     str(ROOT.parent / 'aurora-installer') if (ROOT.parent / 'aurora-installer/macOS/scripts').is_dir() else None)
 HAVE_AURA = all(os.path.exists(os.path.join(AURA, 'tools', n)) for n in
                 ('fill_stage1_config.py', 'secboot_sign.py', 'macho_boot_object.py', 'recovery/enroll-stage1.sh'))
+HAVE_PAYLOAD_TOOLS = HAVE_AURA and 'def sign_enforced_payloads(' in (Path(AURA) / 'tools/secboot_sign.py').read_text()
 ESP_UUID = '5a3c8f1e-2b4d-4c6e-8f00-1234567890ab'
 SEED = bytes(range(32))
 
@@ -1826,6 +1827,13 @@ def stage2_image(old=False, lines=b'chosen.x=1\n', uboot='gzip'):
                'twice': gzip.compress(uboot_image(), mtime=0) * 2,
                'malformed': gzip.compress(uboot_image(8192), mtime=0)}[uboot]
     return bytes(head) + b'\xd0\x0d\xfe\xed' + bytes(60) + payload + lines
+
+
+def enforcing_image(key=SEED, floor=1):
+    image = bytearray(stage2_image())
+    marker = sb.S2_ENFORCE_MAGIC + sb.ed25519_public(key) + struct.pack('<I', floor)
+    image[0x9400:0x9400 + len(marker)] = marker
+    return bytes(image)
 
 
 def uboot_seed(stage2):
@@ -2432,6 +2440,100 @@ class Stage1Tests(TempCase):
         r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(sb.uboot_seed_state((fx.root / 'out.bin').read_bytes()), 'empty')
+
+    def payload_owner(self):
+        fx = self.ready()
+        for cmd in [('keys', 'create'), ('uki', 'build', KVER), ('enable',)]:
+            result = fx.run(*cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        (fx.root / 'in.bin').write_bytes(enforcing_image())
+        (fx.root / 'out.bin').write_bytes(b'previous')
+        return fx
+
+    def test_only_payload_aware_updaters_can_request_enforcing_signatures(self):
+        fx = self.payload_owner()
+        self.record(fx)
+        src, dst = fx.root / 'in.bin', fx.root / 'out.bin'
+        hook = ('stage2', 'hook', '/in.bin', '/out.bin')
+        self.assertEqual(fx.run('stage2', 'sign', '--path', '/in.bin').returncode, 1)
+        self.assertEqual(src.read_bytes(), enforcing_image())
+        self.assertEqual(fx.run(*hook).returncode, 1)
+        with (fx.root / 'usr/share/aura/tools/secboot_sign.py').open('a') as tool:
+            tool.write("\nglobals().pop('sign_enforced_payloads', None)\n")
+        self.assertIn('payload signing and verification', fx.run(*hook, '--require-payloads').stderr)
+        for owner, policy in [('aurora', 'auto'), ('owner', 'no')]:
+            fx.write_conf(owner, f'ESP=/boot/efi\nSTAGE2_SIGN={policy}\n')
+            for opts in [(), ('--require-payloads',)]:
+                self.assertEqual(fx.run(*hook, *opts).returncode, 1)
+        self.assertEqual(dst.read_bytes(), b'previous')
+        # A matching string in appended data does not select a new signing mode.
+        fx.write_conf('owner', 'ESP=/boot/efi\n')
+        src.write_bytes(stage2_image(lines=sb.S2_ENFORCE_MAGIC))
+        self.assertEqual(fx.run(*hook, '--require-payloads').returncode, 1)
+        self.assertEqual(fx.run(*hook).returncode, 0)
+        verify = ('stage2', 'verify', '--path', '/out.bin')
+        self.assertEqual(fx.run(*verify).returncode, 0)
+        self.assertEqual(fx.run(*verify, '--require-payloads').returncode, 1)
+
+    @unittest.skipUnless(HAVE_PAYLOAD_TOOLS, 'needs aura tools with enforced payload signatures')
+    def test_payload_hook_signs_seeded_bytes_in_audit_and_enforce(self):
+        hook = ('stage2', 'hook', '/in.bin', '/out.bin', '--require-payloads')
+        for policy in ('audit', 'enforce'):
+            with self.subTest(policy=policy):
+                fx = self.payload_owner()
+                self.record(fx, policy=policy)
+                src, dst = fx.root / 'in.bin', fx.root / 'out.bin'
+                result = fx.run(*hook)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                first = dst.read_bytes()
+                body = first[:sb.read_trailer(first)[0]]
+                tail = sb.payload_region(body)
+                self.assertEqual(tail[:12], b'aura_sig' + struct.pack('<I', 4096))
+                self.assertEqual(tail[4096:4100], b'\xd0\x0d\xfe\xed')
+                self.assertEqual(sb.uboot_seed_state(body), 'owner keys')
+                for opts in [(), ('--require-payloads',)]:
+                    verify = fx.run('stage2', 'verify', '--path', '/out.bin', *opts)
+                    self.assertEqual(verify.returncode, 0, verify.stderr)
+                self.assertEqual(fx.run(*hook).returncode, 0)
+                self.assertEqual(dst.read_bytes(), first)
+                for invalid in (first, body, enforcing_image(key=bytes(32)), enforcing_image(floor=2)):
+                    src.write_bytes(invalid)
+                    self.assertEqual(fx.run(*hook).returncode, 1)
+                    self.assertEqual(dst.read_bytes(), first)
+
+    @unittest.skipUnless(HAVE_PAYLOAD_TOOLS, 'needs aura tools with enforced payload signatures')
+    def test_payload_hook_requires_measured_owner_and_bootable_uki(self):
+        fx = self.payload_owner()
+        hook = ('stage2', 'hook', '/in.bin', '/out.bin', '--require-payloads')
+        self.assertIn('measured Stage 1', fx.run(*hook).stderr)
+        self.record(fx)
+        node = fx.root / 'proc/device-tree/chosen/aurora,boot-security/measurement@0'
+        fields = [('verdict', b'unverified\0'), ('key-id', bytes(8)), ('security-version', struct.pack('>I', 2))]
+        for field, value in fields:
+            old = (node / field).read_bytes()
+            (node / field).write_bytes(value)
+            self.assertEqual(fx.run(*hook).returncode, 1)
+            (node / field).write_bytes(old)
+        (fx.esp / 'EFI/BOOT/BOOTAA64.EFI').unlink()
+        self.assertIn('BOOTAA64.EFI', fx.run(*hook).stderr)
+        self.assertEqual((fx.root / 'out.bin').read_bytes(), b'previous')
+
+    @unittest.skipUnless(HAVE_PAYLOAD_TOOLS, 'needs aura tools with enforced payload signatures')
+    def test_payload_verification_requires_both_records_at_the_same_version(self):
+        fx = self.ready()
+        mod = sb.aura_signer(sb.System(str(fx.root)), mock.Mock(aura_dir=None))
+        public = sb.ed25519_public(SEED)
+        unsigned = enforcing_image()
+        signed = mod.sign_enforced_payloads(unsigned, SEED, 1)
+        for body, version in [(unsigned, 1), (signed, 2)]:
+            record, _ = mod.make_record(SEED, body, version)
+            self.assertEqual(mod.check_record(public, record, body, mod.FORM_IMAGE)[0], 'verified')
+            image = body + record + struct.pack('<Q', len(body)) + mod.FOOTER
+            (fx.root / 'out.bin').write_bytes(image)
+            for opts in [(), ('--require-payloads',)]:
+                result = fx.run('stage2', 'verify', '--path', '/out.bin', *opts)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('bad-payloads', result.stdout)
 
     def test_stage2_hook(self):
         fx = self.ready()
