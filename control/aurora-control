@@ -6,9 +6,11 @@ import os
 import subprocess
 import sys
 
-VERSION = '1.2'
+VERSION = '1.3'
 HELPER = '/usr/libexec/aurora/aurora-control-helper'
 NOTCH = '/sys/class/drm/card*-eDP-*/notch'
+BOTTOM = '/sys/class/drm/card*-eDP-*/bottom_corners'
+CORNERS = '/sys/class/drm/card*-eDP-*/corner_radius'
 PRIVACY = '/sys/module/capture_privacy/parameters'
 NEXT_START = '/var/lib/aurora/control/privacy'
 DESKTOP = ('/usr/share/wayland-sessions/*.desktop', '/usr/share/xsessions/*.desktop',
@@ -18,6 +20,8 @@ OK, FAILED, USAGE, NO_HARDWARE, NO_RIGHTS = range(5)
 
 HELP = """\
 Usage: aurora-control notch on|off|status
+       aurora-control bottom on|off|status
+       aurora-control rectangle on|off|status
        aurora-control privacy on|off|status
        aurora-control privacy style NAME|list
 
@@ -25,6 +29,14 @@ Usage: aurora-control notch on|off|status
   notch off     keep the desktop below the notch
   notch status  show the current setting
                 (text consoles always stay below the notch)
+
+  bottom on      use the whole screen, down into the rounded bottom corners
+  bottom off     end the desktop just above them, in a straight line
+  bottom status  show the current setting
+
+  rectangle on      both 'off' at once: a picture with four square corners
+  rectangle off     both 'on' at once: the whole screen
+  rectangle status  show the current setting
 
   privacy on      show on the screen when the camera or microphone is in use
   privacy off     stop showing it; needs an administrator and a restart
@@ -47,6 +59,14 @@ NOTCH_TEXT = {
 CONSOLE_TEXT = {
     'shown': 'Notch: on, for a desktop. The text console always stays below the notch.',
     'hidden': 'Notch: off. The text console always stays below the notch.',
+}
+BOTTOM_TEXT = {
+    'shown': 'Bottom: on. The desktop uses the screen down into the rounded corners.',
+    'hidden': 'Bottom: off. The desktop ends in a straight line above the rounded corners.',
+}
+BOTTOM_CONSOLE_TEXT = {
+    'shown': 'Bottom: on, for a desktop. The text console always stays above the rounded corners.',
+    'hidden': 'Bottom: off. The text console always stays above the rounded corners.',
 }
 
 STYLES = {
@@ -77,30 +97,70 @@ def as_root(*args):
     return code if code in range(5) else FAILED
 
 
-def notch(value):
-    files = glob.glob(NOTCH)
-    if not files:
-        return fail('This Mac has no notch.', NO_HARDWARE)
-    if value != 'status':
-        code = as_root('notch', value)
-        if code != OK:
-            return code
-    try:
-        with open(files[0], encoding='ascii') as file:
-            state = file.read().strip()
-    except OSError as error:
-        return fail(f'Cannot read the notch setting: {error.strerror}.', FAILED)
-    text = NOTCH_TEXT if any(map(glob.glob, DESKTOP)) else CONSOLE_TEXT
-    print(text.get(state, f'Notch: {state}'))
-    return OK
-
-
 def read(path):
     try:
         with open(path, encoding='ascii') as file:
             return file.read().strip()
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def edge(setting, pattern, texts, value):
+    """One edge of the built-in screen; the caller has checked that it is there."""
+    if value != 'status':
+        code = as_root(setting, value)
+        if code != OK:
+            return code
+    state = read(glob.glob(pattern)[0])
+    if state is None:
+        return fail(f'Cannot read the {setting} setting.', FAILED)
+    print(texts.get(state, f'{setting.capitalize()}: {state}'))
+    return OK
+
+
+def has_desktop():
+    return any(map(glob.glob, DESKTOP))
+
+
+def notch(value):
+    if not glob.glob(NOTCH):
+        return fail('This Mac has no notch.', NO_HARDWARE)
+    return edge('notch', NOTCH, NOTCH_TEXT if has_desktop() else CONSOLE_TEXT, value)
+
+
+def no_bottom():
+    # Top left, top right, bottom right, bottom left.
+    radius = [(read(path) or '').split() for path in glob.glob(CORNERS)]
+    if any(len(corners) == 4 and corners[2:] != ['0', '0'] for corners in radius):
+        return fail('This kernel cannot hide the rounded bottom corners yet. '
+                    'Install all updates and restart.', NO_HARDWARE)
+    return fail('The bottom corners of this screen are not rounded.', NO_HARDWARE)
+
+
+def bottom(value):
+    if not glob.glob(BOTTOM):
+        return no_bottom()
+    return edge('bottom', BOTTOM, BOTTOM_TEXT if has_desktop() else BOTTOM_CONSOLE_TEXT, value)
+
+
+def rectangle(value):
+    files = glob.glob(NOTCH) + glob.glob(BOTTOM)
+    if not files:
+        return fail('This screen has no notch and no rounded bottom corners to hide.', NO_HARDWARE)
+    if value != 'status':
+        code = as_root('rectangle', value)
+        if code != OK:
+            return code
+    states = {read(path) for path in files}
+    if states == {'hidden'}:
+        print('Rectangle: on. The desktop has four square corners.')
+    elif states == {'shown'}:
+        print('Rectangle: off. The desktop uses the whole screen.')
+    else:
+        for pattern, texts in ((NOTCH, NOTCH_TEXT), (BOTTOM, BOTTOM_TEXT)):
+            for path in glob.glob(pattern):
+                print(texts.get(read(path), 'One setting cannot be read.'))
+    return OK
 
 
 def privacy(value, style=None):
@@ -131,6 +191,8 @@ def privacy(value, style=None):
 # setting: (function, the arguments it takes)
 SETTINGS = {
     'notch': (notch, [['on'], ['off'], ['status']]),
+    'bottom': (bottom, [['on'], ['off'], ['status']]),
+    'rectangle': (rectangle, [['on'], ['off'], ['status']]),
     'privacy': (privacy, [['on'], ['off'], ['status'], *(['style', s] for s in ('list', *STYLES))]),
 }
 

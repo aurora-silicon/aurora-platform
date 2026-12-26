@@ -37,9 +37,12 @@ class FakeMac(unittest.TestCase):
         self.notch = self.drm / 'card1-eDP-1/notch'
         self.notch.write_text('shown\n')
         self.saved = self.root / 'state/notch'
+        self.bottom = self.drm / 'card1-eDP-1/bottom_corners'
         self.cli = load('aurora-control')
         self.helper = load('aurora-control-helper')
         self.cli.NOTCH = self.helper.NOTCH = str(self.drm / 'card*-eDP-*/notch')
+        self.cli.BOTTOM = self.helper.BOTTOM = str(self.drm / 'card*-eDP-*/bottom_corners')
+        self.cli.CORNERS = str(self.drm / 'card*-eDP-*/corner_radius')
         self.session = self.root / 'gnome.desktop'
         self.session.touch()
         self.cli.DESKTOP = (str(self.root / '*.desktop'),)
@@ -169,13 +172,13 @@ class NotchTest(FakeMac):
     def test_restore_writes_only_a_change(self):
         self.saved.parent.mkdir()
         self.saved.write_text('hidden\n')
-        with mock.patch.object(self.helper, 'apply_notch', return_value=0) as apply:
+        with mock.patch.object(self.helper, 'apply_edge', return_value=0) as apply:
             self.notch.write_text('hidden\n')
             self.assertEqual(self.run_main(self.helper, 'restore'), (0, '', ''))
             apply.assert_not_called()
             self.notch.write_text('shown\n')
             self.assertEqual(self.run_main(self.helper, 'restore'), (0, '', ''))
-            apply.assert_called_once_with('hidden')
+            apply.assert_called_once_with([str(self.notch)], 'hidden')
 
     def test_restore_ignores_rubbish_and_other_macs(self):
         self.saved.parent.mkdir()
@@ -192,6 +195,94 @@ class NotchTest(FakeMac):
         other.write_text('shown\n')
         self.control('notch', 'off')
         self.assertEqual(other.read_text(), 'shown\n')
+
+
+class RectangleTest(FakeMac):
+    """A Mac with a notch and rounded bottom corners."""
+
+    def setUp(self):
+        super().setUp()
+        self.bottom.write_text('shown\n')
+        self.saved_bottom = self.root / 'state/bottom'
+
+    def states(self):
+        return self.notch.read_text().strip(), self.bottom.read_text().strip()
+
+    def test_every_combination(self):
+        steps = ((('bottom', 'off'), ('shown', 'hidden'), 'Bottom: off.'),
+                 (('notch', 'off'), ('hidden', 'hidden'), 'Notch: off.'),
+                 (('bottom', 'on'), ('hidden', 'shown'), 'Bottom: on.'),
+                 (('rectangle', 'on'), ('hidden', 'hidden'), 'Rectangle: on.'),
+                 (('notch', 'on'), ('shown', 'hidden'), 'Notch: on.'),
+                 (('rectangle', 'off'), ('shown', 'shown'), 'Rectangle: off.'))
+        for args, states, text in steps:
+            code, out, err = self.control(*args)
+            self.assertEqual((code, err), (0, ''), args)
+            self.assertTrue(out.startswith(text), out)
+            self.assertEqual(self.states(), states, args)
+            self.assertEqual(self.commands[-1], ['pkexec', self.cli.HELPER, *args])
+            for saved, state in ((self.saved, states[0]), (self.saved_bottom, states[1])):
+                if saved.exists():
+                    self.assertEqual(saved.read_text().strip(), state)
+        self.assertTrue(self.saved_bottom.exists())
+
+    def test_restore_after_a_restart(self):
+        for notch in (None, 'shown', 'hidden'):
+            for bottom in (None, 'shown', 'hidden'):
+                self.notch.write_text('shown\n')
+                self.bottom.write_text('shown\n')
+                self.saved.parent.mkdir(exist_ok=True)
+                for file, state in ((self.saved, notch), (self.saved_bottom, bottom)):
+                    file.unlink(missing_ok=True)
+                    if state:
+                        file.write_text(state + '\n')
+                self.assertEqual(self.run_main(self.helper, 'restore'), (0, '', ''))
+                self.assertEqual(self.states(), (notch or 'shown', bottom or 'shown'))
+
+    def test_a_damaged_choice_does_not_stop_the_other(self):
+        self.saved.parent.mkdir()
+        self.saved.write_text('rubbish\n')
+        self.saved_bottom.write_text('hidden\n')
+        self.assertEqual(self.run_main(self.helper, 'restore')[0], 1)
+        self.assertEqual(self.states(), ('shown', 'hidden'))
+
+    def test_status_changes_nothing(self):
+        self.bottom.write_text('hidden\n')
+        code, out, _ = self.control('rectangle', 'status')
+        self.assertEqual(code, 0)
+        self.assertEqual([line.split('.')[0] for line in out.splitlines()], ['Notch: on', 'Bottom: off'])
+        self.assertTrue(self.control('bottom', 'status')[1].startswith('Bottom: off.'))
+        self.session.unlink()
+        self.assertIn('text console', self.control('bottom', 'status')[1])
+        self.assertEqual(self.commands, [])
+        self.assertFalse(self.saved_bottom.exists())
+
+    def test_square_bottom_corners(self):
+        self.bottom.unlink()
+        self.assertEqual(self.control('bottom', 'off'),
+                         (3, '', 'The bottom corners of this screen are not rounded.\n'))
+        self.assertEqual(self.run_main(self.helper, 'bottom', 'off')[0], 3)
+        code, out, _ = self.control('rectangle', 'on')  # the notch is all there is to hide
+        self.assertEqual((code, self.notch.read_text()), (0, 'hidden\n'))
+        self.assertTrue(out.startswith('Rectangle: on.'))
+        self.assertFalse(self.saved_bottom.exists())
+        self.notch.unlink()
+        self.assertEqual(self.control('rectangle', 'on')[0], 3)
+
+    def test_a_kernel_that_cannot_do_it_yet(self):
+        self.bottom.unlink()
+        radius = self.drm / 'card1-eDP-1/corner_radius'
+        radius.write_text('62 62 62 62\n')
+        code, _, err = self.control('bottom', 'off')
+        self.assertEqual(code, 3)
+        self.assertIn('Install all updates', err)
+        radius.write_text('39 39 0 0\n')
+        self.assertIn('not rounded', self.control('bottom', 'off')[2])
+
+    def test_no_rights(self):
+        for setting in ('bottom', 'rectangle'):
+            self.assertEqual(self.control(setting, 'on', pkexec=126)[0], 4)
+        self.assertEqual(self.states(), ('shown', 'shown'))
 
 
 class PrivacyTest(FakeMac):
@@ -506,7 +597,8 @@ class InstallTest(unittest.TestCase):
         rights = {a.get('id').rsplit('.', 1)[1]: [d.text for d in a.find('defaults')]
                   for a in ET.parse(CONTROL / 'org.aurorasilicon.control.policy').findall('action')}
         free = ['auth_admin', 'auth_admin', 'yes']
-        self.assertEqual(rights, {'notch': free, 'privacy-on': free, 'privacy-style': free,
+        self.assertEqual(rights, {'notch': free, 'bottom': free, 'rectangle': free,
+                                  'privacy-on': free, 'privacy-style': free,
                                   'privacy-off': ['auth_admin'] * 3})
 
     def test_the_plasma_drop_in_runs_after_the_one_that_hides_the_notch(self):

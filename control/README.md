@@ -6,6 +6,14 @@ One command for Aurora settings of this Mac:
     aurora-control notch off      keep the desktop below the notch
     aurora-control notch status
 
+    aurora-control bottom on      use the whole screen, down into the rounded corners
+    aurora-control bottom off     end the desktop just above them, in a straight line
+    aurora-control bottom status
+
+    aurora-control rectangle on      both off: a picture with four square corners
+    aurora-control rectangle off     both on: the whole screen
+    aurora-control rectangle status
+
     aurora-control privacy on              show when the camera or microphone is in use
     aurora-control privacy off             stop showing it; administrator and restart needed
     aurora-control privacy status
@@ -16,6 +24,10 @@ Changes are kept after a restart. All but `privacy off` are immediate, without
 logging out. Text consoles always stay below the notch, whatever the setting.
 Without a desktop the command says so. Macs without a notch say `This Mac has no notch.`
 
+Only the MacBook Pro with PROLED XDR display has rounded bottom corners. Hiding
+them takes 54 rows of the screen, about 5 mm. `rectangle` works on every Mac
+with a notch; where the bottom is square already, it changes only the notch.
+
 Exit codes: 0 done, 1 failed, 2 wrong arguments, 3 this Mac does not have it,
 4 no permission.
 
@@ -24,12 +36,16 @@ Exit codes: 0 done, 1 failed, 2 wrong arguments, 3 this Mac does not have it,
 - The kernel offers `/sys/class/drm/card*-eDP-*/notch`
   (`Documentation/ABI/testing/sysfs-class-drm-apple-notch`). `on` writes
   `shown` there, `off` writes `hidden`.
+- `bottom` does the same with `bottom_corners` in that directory: the kernel makes
+  the file only for a screen with rounded bottom corners, and starts with `shown`.
+  `rectangle` writes both files and saves both choices, so `notch` and `bottom`
+  can each be changed again afterwards.
 - Writing needs root. `aurora-control` starts `aurora-control-helper` through
   `pkexec`. The polkit action `org.aurorasilicon.control.notch` lets the person
   at the Mac do it without a password; over ssh an administrator password is
   needed. The action covers only `aurora-control-helper notch`, and the helper
   takes only `on` and `off`. Every other setting has an action of its own.
-- The choice is saved in `/var/lib/aurora/control/notch`.
+- The choices are saved in `/var/lib/aurora/control/notch` and `bottom`.
   `aurora-control-restore.service` applies it before the login screen, and also
   on a system that starts without a desktop. Without
   a saved choice the service does not run. Delete the file to go back to the default
@@ -38,7 +54,9 @@ Exit codes: 0 done, 1 failed, 2 wrong arguments, 3 this Mac does not have it,
   consoles are kmscon, which takes the screen over like a desktop; Aurora's build
   leaves that area out by itself.
 - Plasma Login hides the notch at every start, unless `on` is saved, so the panel
-  is switched at most once at a start.
+  is switched at most once at a start. It leaves the bottom corners alone;
+  `Environment=AURORA_PLASMA_SQUARE_BOTTOM=1` in a drop-in for
+  `plasmalogin.service` makes it hide them together with the notch.
 
 ## The privacy indicator
 
