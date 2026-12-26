@@ -81,8 +81,14 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
 - `keys adopt [--from PATH]`: see above. `PATH` is the directory or the `stage2.key` file; the default is
   `ESP/aurora/secboot/stage2.key`. Running it again does nothing. A key that does not match its public half, or that differs
   from the one already in `KEY_DIR`, is refused and left where it is.
-- `cmdline [--lab]`: the secure-path command line. It starts from `/etc/kernel/cmdline` (else `/proc/cmdline` without
-  `BOOT_IMAGE=` and `initrd=`), removes the tokens below with one warning each, and adds `aurora.vendorfw=` and
+- `cmdline [--lab]`: the secure-path command line. It starts from `/etc/kernel/cmdline`; when that file is absent
+  (Arch/ALARM, Omarchy, Debian, Ubuntu), it derives the installed command line from `/etc/fstab` (`/`) and
+  `/etc/default/grub` + `/etc/default/grub.d/*.cfg`, falling back to `/proc/cmdline` (without `BOOT_IMAGE=` and
+  `initrd=`) only when neither exists. When `--cmdline-file` is not given, it refuses a missing `root=`, a
+  `root=UUID=` (or resolved device) that disagrees with the installed `/etc/fstab` root `UUID=`, or the stale
+  `image_root_uuid` from `ESP/Aurora/install-ids` (non-UUID `root=` forms such as `/dev/mapper/root`, `PARTUUID=`
+  or `LABEL=` warn instead of refusing when the devices cannot be resolved). It removes the tokens below with one
+  warning each, and adds `aurora.vendorfw=` and
   `lockdown=<LOCKDOWN>`.
   Without an SELinux setup (`/etc/selinux/config`) it also adds `security=apparmor`, unless the line already has `security=`
   or `lsm=`. The shared kernel would otherwise start SELinux without a policy.
@@ -121,7 +127,10 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   one `disable` puts back. Then the UKI (`P`, else the newest verified one) is copied to `BOOTAA64.EFI` and
   `SECURE_PATH=yes` is set. Running it again refreshes `BOOTAA64.EFI`.
 - `disable`: puts the saved loader back and sets `SECURE_PATH=no`. When `BOOTAA64.EFI` is already a boot loader, it is kept
-  and the stale saved copy is removed.
+  and the stale saved copy is removed. Refused when an enforcing Stage 2 on the ESP carries U-Boot Secure Boot keys that
+  do not verify the loader being restored or left at `EFI/BOOT/BOOTAA64.EFI`: leaving an unsigned or wrongly-signed
+  `BOOTAA64.EFI` under a committed enforcing Stage 2 causes U-Boot to refuse it and reboot every ~10 s with no OS
+  fallback; restore an unseeded Stage 2 first, or install a signed UKI (`aurora-secboot enable`).
 - `seed -o FILE`: the U-Boot variable seed (`CONFIG_EFI_VAR_SEED_FILE` with `CONFIG_EFI_VARIABLES_PRESEED`) holding PK, KEK
   and db from `KEY_DIR` and an empty dbx (under `KEY_OWNER=both`, db also holds every certificate in `AURORA_DB`). Certificates from Microsoft's UEFI and Windows CAs are refused: they would admit
   every boot loader Microsoft has signed. Signing Stage 2 puts the same seed in Stage 2's U-Boot; this file is for a
