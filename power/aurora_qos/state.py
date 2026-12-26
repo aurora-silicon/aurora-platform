@@ -15,20 +15,40 @@ import json
 import os
 
 from .syscalls import (
+    IOPRIO_CLASS_BE,
+    IOPRIO_CLASS_IDLE,
     IOPRIO_WHO_PROCESS,
+    SCHED_BATCH,
+    SCHED_FLAG_KEEP_ALL,
     SCHED_FLAG_RESET_ON_FORK,
     SCHED_FLAG_UTIL_CLAMP_MAX,
     SCHED_FLAG_UTIL_CLAMP_MIN,
+    SCHED_NORMAL,
     SchedAttr,
     SyscallOps,
     UCLAMP_MAX_DEFAULT,
     UCLAMP_MIN_DEFAULT,
     UCLAMP_RESET,
+    ioprio_prio_class,
+    ioprio_prio_value,
 )
 
 DEFAULT_STATE_PATH = "/run/aurora-qos/state.json"
 DEFAULT_CGROUP_ROOT = "/sys/fs/cgroup"
 STATE_VERSION = 1
+
+TIER3_NICE = 10
+DEFAULT_IOPRIO_BE = ioprio_prio_value(IOPRIO_CLASS_BE, 4)
+# For a slowed thread that nothing is known about.
+DEFAULT_BASELINE = {
+    "policy": SCHED_NORMAL,
+    "nice": 0,
+    "priority": 0,
+    "flags": 0,
+    "uclamp_min": UCLAMP_MIN_DEFAULT,
+    "uclamp_max": UCLAMP_MAX_DEFAULT,
+    "ioprio": DEFAULT_IOPRIO_BE,
+}
 
 
 def read_proc_starttime(tid: int, proc_root: str = "/proc") -> int | None:
@@ -50,6 +70,43 @@ def read_proc_starttime(tid: int, proc_root: str = "/proc") -> int | None:
         return int(fields[19])
     except ValueError:
         return None
+
+
+def read_process_table(proc_root: str = "/proc") -> dict[int, tuple[int, int]]:
+    """Map every process to (parent, start time in clock ticks since boot)."""
+    table: dict[int, tuple[int, int]] = {}
+    try:
+        names = os.listdir(proc_root)
+    except OSError:
+        return table
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc_root, name, "stat"), encoding="utf-8", errors="replace") as fh:
+                fields = fh.read().rpartition(")")[2].split()
+            table[int(name)] = (int(fields[1]), int(fields[19]))
+        except (OSError, ValueError, IndexError):
+            continue
+    return table
+
+
+def read_cgroup_members(cg_dir: str, cgroup_root: str = DEFAULT_CGROUP_ROOT) -> set[int]:
+    """Return the processes in cg_dir and in every cgroup below it.
+
+    Nothing belongs to a path that does not resolve to a cgroup below cgroup_root.
+    """
+    pids: set[int] = set()
+    cg_real = os.path.realpath(cg_dir)
+    if not cg_real.startswith(os.path.realpath(cgroup_root) + os.sep):
+        return pids
+    for root, _dirs, _files in os.walk(cg_real, followlinks=False):
+        try:
+            with open(os.path.join(root, "cgroup.procs"), encoding="utf-8") as fh:
+                pids.update(int(line) for line in fh if line.strip().isdigit())
+        except OSError:
+            continue
+    return pids
 
 
 def read_proc_uids(pid: int, proc_root: str = "/proc") -> tuple[int, int] | None:
@@ -198,6 +255,76 @@ def build_restore_sched_attr(entry: dict, include_uclamp: bool = True) -> SchedA
     return attr
 
 
+def looks_demoted(attr: SchedAttr) -> bool:
+    """True for the policy and nice value that Tier 3 sets."""
+    return attr.sched_policy == SCHED_BATCH and attr.sched_nice >= TIER3_NICE
+
+
+def carries_brake(attr: SchedAttr, cap: int | None) -> bool:
+    """True if attr has something from Tier 3. The E-core cap stays when the policy is changed."""
+    return looks_demoted(attr) or (cap is not None and attr.sched_util_max == cap)
+
+
+def build_release_attr(live: SchedAttr, baseline: dict, include_uclamp: bool = True) -> SchedAttr:
+    """Construct a SchedAttr that gives a slowed thread its baseline back.
+
+    A policy or nice value that Tier 3 does not set is from the program itself or from rtkit, for
+    example for a thread that plays sound, and is kept.
+    """
+    attr = build_restore_sched_attr(baseline, include_uclamp=include_uclamp)
+    attr.sched_flags &= ~SCHED_FLAG_RESET_ON_FORK
+    if live.sched_nice < TIER3_NICE:
+        # Also a realtime thread, which has none.
+        attr.sched_flags |= SCHED_FLAG_KEEP_ALL
+    else:
+        attr.sched_flags |= int(live.sched_flags) & SCHED_FLAG_RESET_ON_FORK
+        if live.sched_policy != SCHED_BATCH:
+            attr.sched_policy = live.sched_policy
+            attr.sched_priority = 0
+    return attr
+
+
+def _changes(live: SchedAttr, attr: SchedAttr) -> bool:
+    if not attr.sched_flags & SCHED_FLAG_KEEP_ALL and (
+        (attr.sched_policy, attr.sched_nice) != (live.sched_policy, live.sched_nice)
+    ):
+        return True
+    if not attr.sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX:
+        return False
+    low = UCLAMP_MIN_DEFAULT if attr.sched_util_min == UCLAMP_RESET else attr.sched_util_min
+    high = UCLAMP_MAX_DEFAULT if attr.sched_util_max == UCLAMP_RESET else attr.sched_util_max
+    return (low, high) != (live.sched_util_min, live.sched_util_max)
+
+
+def release_ioprio(tid: int, baseline: dict, syscalls: SyscallOps) -> bool:
+    """Give a slowed thread its I/O priority back, unless it has changed it. True if that did something."""
+    ioprio = baseline.get("ioprio")
+    ioprio = DEFAULT_IOPRIO_BE if ioprio is None else int(ioprio)
+    current = syscalls.ioprio_get(tid, who=IOPRIO_WHO_PROCESS)
+    if ioprio_prio_class(current) != IOPRIO_CLASS_IDLE or current == ioprio:
+        return False
+    syscalls.ioprio_set(tid, ioprio, who=IOPRIO_WHO_PROCESS)
+    return True
+
+
+def release_thread(tid: int, live: SchedAttr, baseline: dict, syscalls: SyscallOps) -> bool:
+    """Give a slowed thread its baseline back. True if that did something."""
+    # Policy and nice value last: they are what a child that is started in between is found by.
+    changed = release_ioprio(tid, baseline, syscalls)
+    attr = build_release_attr(live, baseline, include_uclamp=syscalls.uclamp_supported)
+    if _changes(live, attr):
+        syscalls.sched_setattr(tid, attr)
+        changed = True
+    return changed
+
+
+def _dict_entries(table: object) -> dict[str, dict]:
+    """Return the entries of a loaded table that are tables themselves."""
+    if not isinstance(table, dict):
+        return {}
+    return {k: dict(v) for k, v in table.items() if isinstance(k, str) and isinstance(v, dict)}
+
+
 class StateStore:
     """Dirty-tracked persistent store of pre-modification baselines."""
 
@@ -205,6 +332,7 @@ class StateStore:
         self.path = path
         self.threads: dict[str, dict] = {}
         self.cgroups: dict[str, dict[str, str]] = {}
+        self.brakes: dict[str, dict] = {}
         self.compositor: dict | None = None
         self.dirty: bool = False
 
@@ -220,11 +348,11 @@ class StateStore:
             return False
         threads = data.get("threads")
         cgroups = data.get("cgroups")
+        brakes = data.get("brakes")
         compositor = data.get("compositor")
-        self.threads = dict(threads) if isinstance(threads, dict) else {}
-        self.cgroups = {
-            k: dict(v) for k, v in cgroups.items() if isinstance(k, str) and isinstance(v, dict)
-        } if isinstance(cgroups, dict) else {}
+        self.threads = _dict_entries(threads)
+        self.cgroups = _dict_entries(cgroups)
+        self.brakes = _dict_entries(brakes)
         self.compositor = dict(compositor) if isinstance(compositor, dict) else None
         self.dirty = False
         return True
@@ -286,6 +414,38 @@ class StateStore:
         if self.threads.pop(str(tid), None) is not None:
             self.dirty = True
 
+    def record_brake(
+        self,
+        pid: int,
+        *,
+        start: int | None,
+        since: int,
+        cgroup: str | None,
+        own_cgroup: bool,
+        nice: int,
+        cap: int | None,
+        baseline: dict,
+    ) -> None:
+        """Remember when and how a hidden app was demoted, for the processes it starts from now on.
+
+        start is the start time of the app itself, own_cgroup tells whether nothing else is in cgroup.
+        """
+        if str(pid) not in self.brakes:
+            self.brakes[str(pid)] = {
+                "start": start,
+                "since": since,
+                "cgroup": cgroup,
+                "own_cgroup": own_cgroup,
+                "nice": nice,
+                "cap": cap,
+                "baseline": dict(baseline),
+            }
+            self.dirty = True
+
+    def forget_brake(self, pid: int) -> None:
+        if self.brakes.pop(str(pid), None) is not None:
+            self.dirty = True
+
     def record_cgroup_attr(self, cgroup_dir: str, attr_name: str, original_value: str) -> None:
         entry = self.cgroups.setdefault(cgroup_dir, {})
         if attr_name not in entry:
@@ -342,7 +502,7 @@ class StateStore:
             self.dirty = True
 
     def is_empty(self) -> bool:
-        return not self.threads and not self.cgroups and self.compositor is None
+        return not self.threads and not self.cgroups and not self.brakes and self.compositor is None
 
     def flush(self, force: bool = False) -> bool:
         if not self.dirty and not force:
@@ -351,6 +511,7 @@ class StateStore:
             "version": STATE_VERSION,
             "threads": self.threads,
             "cgroups": self.cgroups,
+            "brakes": self.brakes,
             "compositor": self.compositor,
         }
         _atomic_write_json(self.path, payload)
@@ -360,6 +521,7 @@ class StateStore:
     def clear_file(self) -> None:
         self.threads.clear()
         self.cgroups.clear()
+        self.brakes.clear()
         self.compositor = None
         self.dirty = False
         try:
@@ -410,31 +572,43 @@ def _restore_single_thread(
     entry: dict,
     syscalls: SyscallOps,
     proc_root: str,
+    *,
+    forced: bool = False,
 ) -> str:
-    """Restore one saved thread. Returns 'restored', 'gone', 'reused', or 'error:<msg>'."""
+    """Restore one saved thread. Returns 'restored', 'gone', 'reused', 'error:<msg>' or 'damaged:<msg>'.
+
+    What the thread has changed itself is kept, unless `forced`.
+    """
     saved_start = entry.get("starttime")
     cur_start = read_proc_starttime(tid, proc_root=proc_root)
     if cur_start is None:
         return "gone"
-    if saved_start is None or cur_start != int(saved_start):
+    if cur_start != saved_start:
         return "reused"
 
-    attr = build_restore_sched_attr(entry, include_uclamp=syscalls.uclamp_supported)
     try:
+        if forced:
+            attr = build_restore_sched_attr(entry, include_uclamp=syscalls.uclamp_supported)
+        else:
+            attr = build_release_attr(
+                syscalls.sched_getattr(tid), entry, include_uclamp=syscalls.uclamp_supported
+            )
         syscalls.sched_setattr(tid, attr)
     except OSError as exc:
         if exc.errno == errno.ESRCH:
             return "gone"
         return f"error:sched_setattr({tid}): {exc}"
+    except (KeyError, OverflowError, TypeError, ValueError) as exc:
+        return f"damaged:record of {tid}: {exc!r}"
 
-    orig_ioprio = entry.get("ioprio")
-    if orig_ioprio is not None:
-        try:
-            syscalls.ioprio_set(tid, int(orig_ioprio), who=IOPRIO_WHO_PROCESS)
-        except OSError as exc:
-            if exc.errno == errno.ESRCH:
-                return "gone"
-            return f"error:ioprio_set({tid}): {exc}"
+    try:
+        release_ioprio(tid, entry, syscalls)
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return "gone"
+        return f"error:ioprio_set({tid}): {exc}"
+    except (OverflowError, TypeError, ValueError) as exc:
+        return f"damaged:record of {tid}: {exc!r}"
 
     return "restored"
 
@@ -473,10 +647,28 @@ def recover_state(
             result.gone_threads += 1
         elif status == "reused":
             result.skipped_reused_threads += 1
+        elif status.startswith("damaged:"):
+            # Kept, it would fail again every time.
+            result.errors.append(status)
         else:
             result.retained_threads += 1
             result.errors.append(status)
             retained_threads[key] = entry
+
+    from .inherit import parse_brake, release_inherited
+
+    # What still carries the brake and has no record left inherited it.
+    store.threads = retained_threads
+    released: dict[int, dict] = {}
+    for key, brake in store.brakes.items():
+        # A damaged record must not keep the others from being released.
+        try:
+            released[int(key)] = parse_brake(brake)
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as exc:
+            result.errors.append(f"inherited brake of {key}: {exc!r}")
+    store.brakes = {}
+    # All at once: with one app started by another, each process has to find the nearer one.
+    release_inherited(released, store, syscalls, proc_root=proc_root, cgroup_root=cgroup_root)
 
     retained_compositor: dict | None = None
     if store.compositor is not None:
@@ -486,11 +678,13 @@ def recover_state(
         except (KeyError, TypeError, ValueError):
             tid = -1
         if tid > 0:
-            status = _restore_single_thread(tid, comp, syscalls, proc_root)
+            status = _restore_single_thread(tid, comp, syscalls, proc_root, forced=True)
             if status == "restored":
                 result.compositor_restored = True
             elif status in ("gone", "reused"):
                 pass
+            elif status.startswith("damaged:"):
+                result.errors.append(f"compositor:{status}")
             else:
                 result.compositor_retained = True
                 result.errors.append(f"compositor:{status}")
@@ -528,7 +722,6 @@ def recover_state(
         if kept_attrs:
             retained_cgroups[cg_dir] = kept_attrs
 
-    store.threads = retained_threads
     store.cgroups = retained_cgroups
     store.compositor = retained_compositor
 

@@ -488,6 +488,7 @@ class QosDaemon:
         )
         self.state.threads.clear()
         self.state.cgroups.clear()
+        self.state.brakes.clear()
         self.state.compositor = None
         self.state.dirty = False
         self.state.load()

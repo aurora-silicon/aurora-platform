@@ -54,6 +54,7 @@ from aurora_qos.adapters.sway import (
 )
 from aurora_qos.enforcer import TIER_FOCUSED, TIER_HIDDEN, TIER_NEUTRAL, classify_apps
 from aurora_qos.pipewire import (
+    AudioClient,
     IncrementalJsonStreamParser,
     PipeWireMonitor,
     PipeWireState,
@@ -61,6 +62,7 @@ from aurora_qos.pipewire import (
     _load_prctl,
     drop_privileges_and_bind_parent,
     make_drop_privs_preexec,
+    resolve_audio_client,
 )
 
 
@@ -122,6 +124,7 @@ class HyprlandAdapterTests(unittest.TestCase):
 
             stop = threading.Event()
             evt_clients = []
+            evt_connected = threading.Event()
 
             def serve_cmd():
                 cmd_srv.settimeout(0.1)
@@ -155,6 +158,7 @@ class HyprlandAdapterTests(unittest.TestCase):
                     except OSError:
                         break
                     evt_clients.append(conn)
+                    evt_connected.set()
 
             t1 = threading.Thread(target=serve_cmd, daemon=True)
             t2 = threading.Thread(target=serve_evt, daemon=True)
@@ -189,7 +193,8 @@ class HyprlandAdapterTests(unittest.TestCase):
                 self.assertFalse(by_pid[1002].visible)
                 self.assertTrue(by_pid[1003].pinned and by_pid[1003].visible)
 
-                # Send focus change event over .socket2.sock.
+                # Send focus change event over .socket2.sock, once the server thread has accepted it.
+                self.assertTrue(evt_connected.wait(5.0))
                 evt_clients[0].sendall(b"activewindowv2>>0x2\n")
                 self.assertTrue(adapter.poll_events(timeout=0.5))
                 adapter.close()
@@ -1100,11 +1105,158 @@ class PipeWireTests(unittest.TestCase):
                 },
             },
         ])
-        self.assertEqual(st.active_audio_pids(), {8888})
+        self.assertEqual(st.active_audio_clients(), {AudioClient(8888)})
 
         # Object removal clears active PID.
         st.apply_dump([{"id": 20, "info": None}])
-        self.assertEqual(st.active_audio_pids(), set())
+        self.assertEqual(st.active_audio_clients(), set())
+
+    def test_pulseaudio_client_is_not_taken_for_pipewire_pulse(self):
+        def stream(node_id, props):
+            return [
+                {
+                    "id": node_id + 1,
+                    "type": "PipeWire:Interface:Client",
+                    "info": {
+                        "props": {"client.api": "pipewire-pulse", "pipewire.sec.pid": 500, **props}
+                    },
+                },
+                {
+                    "id": node_id,
+                    "type": "PipeWire:Interface:Node",
+                    "info": {
+                        "state": "running",
+                        "props": {
+                            "media.class": "Stream/Output/Audio",
+                            "client.id": node_id + 1,
+                            "client.api": "pipewire-pulse",
+                            **props,
+                        },
+                    },
+                },
+            ]
+
+        st = PipeWireState()
+        st.apply_dump(
+            stream(10, {"application.process.id": 4000, "application.process.binary": "browser"})
+            + stream(20, {"application.process.id": 2, "application.process.binary": "player"})
+            + stream(30, {})
+        )
+        host = AudioClient(4000, reported=True, binary="browser")
+        sandboxed = AudioClient(2, reported=True, binary="player")
+        self.assertEqual(st.active_audio_clients(), {host, sandboxed})
+
+        # What the stream does not say, or not as a number, the client does.
+        for on_stream in (
+            {"application.process.id": 4000},
+            {"application.process.id": "", "application.process.binary": "browser"},
+            {"application.process.id": "?"},
+        ):
+            with self.subTest(on_stream=on_stream):
+                split = PipeWireState()
+                split.apply_dump(
+                    stream(10, {"application.process.id": 4000, "application.process.binary": "browser"})
+                )
+                node_props = split.nodes[10]["props"]
+                del node_props["application.process.id"], node_props["application.process.binary"]
+                node_props.update(on_stream)
+                self.assertEqual(split.active_audio_clients(), {host})
+
+        with tempfile.TemporaryDirectory() as td:
+            proc = Path(td)
+
+            def process(pid, program, ns_pids, uid=1000):
+                (proc / str(pid)).mkdir()
+                (proc / str(pid) / "exe").symlink_to(f"/app/bin/{program}")
+                (proc / str(pid) / "status").write_text(
+                    f"Name:\t{program}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
+                    f"NSpid:\t{ns_pids}\n",
+                    encoding="utf-8",
+                )
+
+            process(2, "kthreadd", "2", uid=0)
+            process(500, "pipewire", "500")
+            process(4000, "browser", "4000")
+            process(5000, "bwrap", "5000\t1")
+            process(5001, "player", "5001\t2")
+            process(6001, "editor", "6001\t2")
+            process(7001, "player", "7001\t2", uid=1001)
+
+            def resolve(client):
+                return resolve_audio_client(client, 1000, proc_root=str(proc))
+
+            self.assertEqual(resolve(host), {4000})
+            self.assertEqual(resolve(sandboxed), {5001})
+            # Without a matching program every candidate of the user is kept.
+            self.assertEqual(resolve(AudioClient(2, reported=True)), {5001, 6001})
+            # A host process that calls itself differently is still found.
+            self.assertEqual(resolve(AudioClient(4000, reported=True, binary="x")), {4000})
+            self.assertEqual(resolve(AudioClient(9, reported=True, binary="x")), frozenset())
+            # A program that ended or cannot be read has no name. That is no match for a missing one.
+            process(8001, "gone", "8001\t2")
+            (proc / "8001" / "exe").unlink()
+            self.assertEqual(resolve(AudioClient(2, reported=True)), {5001, 6001, 8001})
+            self.assertEqual(resolve(AudioClient(2, reported=True, binary="x")), {5001, 6001, 8001})
+            self.assertEqual(resolve(sandboxed), {5001})
+            # The same number on the host does not hide the one in the sandbox.
+            process(9001, "player", "9001\t4000")
+            self.assertEqual(resolve(host), {4000})
+            self.assertEqual(resolve(AudioClient(4000, reported=True, binary="player")), {9001})
+            self.assertEqual(resolve(AudioClient(4000, reported=True)), {4000, 9001})
+            # An update replaced the file while the program was running.
+            process(9002, "old (deleted)", "9002\t3")
+            process(9003, "other", "9003\t3")
+            for binary in ("old", "old (deleted)"):
+                self.assertEqual(resolve(AudioClient(3, reported=True, binary=binary)), {9002})
+            # A number that PipeWire itself determined is only checked for its owner.
+            self.assertEqual(resolve(AudioClient(500)), {500})
+            self.assertEqual(resolve(AudioClient(7001)), frozenset())
+
+    def test_audio_client_is_looked_up_once_per_stream(self):
+        looked_up = []
+
+        def resolve(client, _uid, _proc_root):
+            looked_up.append(client.pid)
+            return frozenset({client.pid} if client.pid == 4000 else ())
+
+        def dump(state, *pids):
+            return [
+                {
+                    "id": pid,
+                    "type": "PipeWire:Interface:Node",
+                    "info": {
+                        "state": state,
+                        "props": {
+                            "media.class": "Stream/Output/Audio",
+                            "client.api": "pipewire-pulse",
+                            "application.process.id": pid,
+                        },
+                    },
+                }
+                for pid in pids
+            ]
+
+        mon = PipeWireMonitor(1000, 1000, "/tmp")
+        with mock.patch("aurora_qos.pipewire.resolve_audio_client", resolve):
+            for _ in range(3):
+                mon._state.apply_dump(dump("running", 4000, 9))
+                self.assertEqual(mon._resolve_active_pids(), {4000})
+            # Process 9 does not exist. That is not searched for again at every event.
+            self.assertEqual(sorted(looked_up), [9, 4000])
+            mon._state.apply_dump(dump("suspended", 9))
+            self.assertEqual(mon._resolve_active_pids(), {4000})
+            mon._state.apply_dump(dump("running", 9))
+            self.assertEqual(mon._resolve_active_pids(), {4000})
+            self.assertEqual(sorted(looked_up), [9, 9, 4000])
+
+            # A new connection starts from nothing: the numbers can belong to other processes now.
+            popen = mock.Mock()
+            popen.return_value.stdout.fileno.return_value = -1
+            mon._popen = popen
+            self.assertTrue(mon.start())
+            mon._state.apply_dump(dump("running", 4000))
+            self.assertEqual(mon._resolve_active_pids(), {4000})
+            self.assertEqual(sorted(looked_up), [9, 9, 4000, 4000])
 
     def test_privilege_drop_order(self):
         order = []
@@ -1223,7 +1375,7 @@ class PipeWireTests(unittest.TestCase):
         self.assertLessEqual(len(st.clients), 16)
         self.assertLessEqual(len(st.nodes), 16)
         # Most recent client/node (50 -> pid 1050) is retained and active!
-        self.assertIn(1050, st.active_audio_pids())
+        self.assertIn(AudioClient(1050), st.active_audio_clients())
 
         # 2. PipeWireMonitor.poll_read() caps iterations/bytes even under an endless JSON stream!
         r_fd, w_fd = os.pipe()
