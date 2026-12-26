@@ -3,8 +3,9 @@
 
 Runs `pw-dump --monitor --no-colors` as the active desktop user (dropping
 supplementary groups, GID, and UID, then setting PR_SET_PDEATHSIG and checking
-getppid()) to detect active audio streams and resolve Flatpak host PIDs via
-`pipewire.sec.pid`.
+getppid()) to detect active audio streams and resolve them to host PIDs: via
+`pipewire.sec.pid` for native clients, including Flatpak ones, and via the
+number a PulseAudio client reports for itself.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from .state import is_pid_owned_by_uid
@@ -205,8 +207,64 @@ def _parse_positive_int(val: Any) -> int | None:
     return parsed if parsed > 0 else None
 
 
+@dataclass(frozen=True)
+class AudioClient:
+    """The process behind an active audio stream."""
+
+    pid: int
+    # Set when the client reported the number itself: a sandboxed program knows
+    # only the number it has in its own PID namespace.
+    reported: bool = False
+    binary: str = ""
+
+
+def _program_name(pid: int, proc_root: str) -> str:
+    try:
+        return os.path.basename(os.readlink(os.path.join(proc_root, str(pid), "exe")))
+    except OSError:
+        return ""
+
+
+def _inner_pid(pid: int, proc_root: str) -> int | None:
+    """Return the number pid has in its innermost PID namespace, or None on the host's."""
+    try:
+        with open(os.path.join(proc_root, str(pid), "status"), encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("NSpid:"):
+                    numbers = line.split()[1:]
+                    return int(numbers[-1]) if len(numbers) > 1 else None
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def resolve_audio_client(client: AudioClient, uid: int, proc_root: str = "/proc") -> frozenset[int]:
+    """Return the user's host processes that client stands for.
+
+    If more than one sandboxed process fits, all are returned: the result keeps
+    apps from being slowed down, so one too many does less harm than one missing.
+    """
+    on_host = is_pid_owned_by_uid(client.pid, uid, proc_root=proc_root)
+    if not client.reported or (
+        on_host and _program_name(client.pid, proc_root) in ("", client.binary)
+    ):
+        return frozenset({client.pid}) if on_host else frozenset()
+    try:
+        pids = [int(name) for name in os.listdir(proc_root) if name.isdigit()]
+    except OSError:
+        pids = []
+    inside = {
+        pid
+        for pid in pids
+        if _inner_pid(pid, proc_root) == client.pid
+        and is_pid_owned_by_uid(pid, uid, proc_root=proc_root)
+    }
+    same_program = {pid for pid in inside if _program_name(pid, proc_root) == client.binary}
+    return frozenset(same_program or inside or ({client.pid} if on_host else ()))
+
+
 class PipeWireState:
-    """Tracks PipeWire clients and nodes to compute active audio client host PIDs."""
+    """Tracks PipeWire clients and nodes to find the clients of active audio streams."""
 
     def __init__(self, max_entries: int = MAX_PW_STATE_ENTRIES):
         self.max_entries = max(1, int(max_entries))
@@ -254,8 +312,8 @@ class PipeWireState:
                     "props": props,
                 }
 
-    def active_audio_pids(self) -> set[int]:
-        pids: set[int] = set()
+    def active_audio_clients(self) -> set[AudioClient]:
+        clients: set[AudioClient] = set()
         for node in self.nodes.values():
             if node.get("state") != "running":
                 continue
@@ -277,6 +335,16 @@ class PipeWireState:
             if not is_stream and media_class in ("Audio/Sink", "Audio/Source", "Audio/Duplex"):
                 continue
 
+            # PipeWire sees the peer of its own socket. For a PulseAudio client that is
+            # pipewire-pulse, so the only number of the app is the one it reports itself.
+            if "pipewire-pulse" in (props.get("client.api"), client_props.get("client.api")):
+                source = props if props.get("application.process.id") is not None else client_props
+                pid = _parse_positive_int(source.get("application.process.id"))
+                if pid is not None:
+                    binary = str(source.get("application.process.binary") or "")
+                    clients.add(AudioClient(pid, reported=True, binary=binary))
+                continue
+
             # Prefer pipewire.sec.pid (kernel SO_PEERCRED host PID) over application.process.id
             # so Flatpak/sandboxed apps resolve to their real host PID instead of container PID 2.
             pid = (
@@ -286,8 +354,8 @@ class PipeWireState:
                 or _parse_positive_int(client_props.get("application.process.id"))
             )
             if pid is not None:
-                pids.add(pid)
-        return pids
+                clients.add(AudioClient(pid))
+        return clients
 
 
 class PipeWireMonitor:
@@ -325,6 +393,7 @@ class PipeWireMonitor:
         self._parser = IncrementalJsonStreamParser(max_bytes=max_buffer_bytes)
         self._state = PipeWireState(max_entries=max_state_entries)
         self._last_pids: frozenset[int] = frozenset()
+        self._resolved: dict[AudioClient, frozenset[int]] = {}
         self._eof_since: float | None = None
         self._next_restart_at: float = 0.0
 
@@ -445,16 +514,21 @@ class PipeWireMonitor:
                 saw_docs = True
 
         if saw_docs:
-            new_pids = frozenset(
-                pid
-                for pid in self._state.active_audio_pids()
-                if is_pid_owned_by_uid(pid, self.uid, proc_root=self.proc_root)
-            )
+            new_pids = self._resolve_active_pids()
             if new_pids != self._last_pids:
                 self._last_pids = new_pids
                 changed = True
 
         return changed
+
+    def _resolve_active_pids(self) -> frozenset[int]:
+        # pw-dump reports every change of a stream; look up a client only until it is found.
+        known, self._resolved = self._resolved, {}
+        for client in self._state.active_audio_clients():
+            pids = known.get(client) or resolve_audio_client(client, self.uid, self.proc_root)
+            if pids:
+                self._resolved[client] = pids
+        return frozenset().union(*self._resolved.values())
 
     def active_pids(self, now: float | None = None) -> frozenset[int]:
         """Return currently active PipeWire client host PIDs, honoring 5 s EOF grace."""
