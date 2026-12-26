@@ -85,16 +85,23 @@ def covering_brake(
     return brake
 
 
+def own_baseline(attr: SchedAttr, brake: dict) -> dict:
+    """Return the values a thread that inherited `brake` would have without it.
+
+    What the program added to its nice value itself, for example through nice(1), is kept.
+    """
+    baseline = brake["baseline"]
+    added = max(0, attr.sched_nice - int(brake["nice"]))
+    return {**baseline, "nice": min(19, int(baseline.get("nice", 0)) + added)}
+
+
 def _release_thread(tid: int, brake: dict, syscalls: SyscallOps) -> None:
     attr = carries_brake(tid, syscalls)
     if attr is None:
         return
-    baseline = brake["baseline"]
+    baseline = own_baseline(attr, brake)
     restore = build_restore_sched_attr(baseline, include_uclamp=syscalls.uclamp_supported)
     restore.sched_flags &= ~SCHED_FLAG_RESET_ON_FORK
-    # Keep what the program added itself, for example through nice(1).
-    added = max(0, attr.sched_nice - int(brake["nice"]))
-    restore.sched_nice = min(19, restore.sched_nice + added)
     ioprio = baseline.get("ioprio")
     try:
         syscalls.sched_setattr(tid, restore)

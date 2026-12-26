@@ -499,8 +499,9 @@ class EnforcerTests(unittest.TestCase):
         self.assertEqual(self.syscalls.attrs[6103].sched_util_min, 0)
         self.assertEqual(self.syscalls.attrs[6104].sched_util_min, 0)
 
-    def _hidden_app_with_children(self):
-        """App 100 was hidden at tick 2000 and has started programs since then."""
+    def _hidden_app_with_children(self, game_nice=10):
+        """App 100 was hidden at tick 2000 and has started programs since then. It is tick 3000 now."""
+        ticks = [2000]
         idle = ioprio_prio_value(IOPRIO_CLASS_IDLE, 0)
         app_cg = "user.slice/user-1000.slice/app.slice/app-term-1.scope"
         own_cg = "user.slice/user-1000.slice/app.slice/app-game-2.scope"
@@ -516,7 +517,7 @@ class EnforcerTests(unittest.TestCase):
             demotion_grace_seconds=0.0,
             foreground_busy_fn=lambda _pids: False,
             session_uid=1000,
-            boot_ticks_fn=lambda: 2000,
+            boot_ticks_fn=lambda: ticks[0],
         )
 
         def start(pid, starttime, ppid, cgroup=app_cg, tids=None, nice=None):
@@ -541,15 +542,16 @@ class EnforcerTests(unittest.TestCase):
         # Detached from the app, only the cgroup still tells where it comes from.
         start(104, 2600, 1, nice=10)
         # Moved to a scope of its own by the launcher, with a helper process.
-        start(110, 2700, 100, cgroup=own_cg, nice=10)
-        start(111, 2700, 110, cgroup=own_cg, nice=10)
+        start(110, 2700, 100, cgroup=own_cg, nice=game_nice)
+        start(111, 2700, 110, cgroup=own_cg, nice=game_nice)
+        ticks[0] = 3000
         return enf
 
     @staticmethod
-    def _windows(app, game=None):
-        windows = [WindowInfo("1", 100, "term", focused=False, visible=app)]
+    def _windows(app, game=None, focused=None):
+        windows = [WindowInfo("1", 100, "term", focused=focused == 100, visible=app)]
         if game is not None:
-            windows.append(WindowInfo("2", 110, "game", focused=False, visible=game))
+            windows.append(WindowInfo("2", 110, "game", focused=focused == 110, visible=game))
         return DesktopSnapshot("test", 10, "Hyprland", tuple(windows), has_visibility=True)
 
     def _assert_braked(self, *tids):
@@ -569,13 +571,7 @@ class EnforcerTests(unittest.TestCase):
         on_battery = PowerState(on_ac=False)
         shown = {
             "visible": lambda enf: enf.apply(self._windows(app=True), on_battery, now=2.0),
-            "focused": lambda enf: enf.apply(
-                DesktopSnapshot(
-                    "test", 10, "Hyprland",
-                    (WindowInfo("1", 100, "term", focused=True, visible=True),), has_visibility=True,
-                ),
-                on_battery, now=2.0,
-            ),
+            "focused": lambda enf: enf.apply(self._windows(app=True, focused=100), on_battery, now=2.0),
             "window closed": lambda enf: enf.apply(
                 DesktopSnapshot("test", 10, "Hyprland", (), has_visibility=True), on_battery, now=2.0
             ),
@@ -617,16 +613,35 @@ class EnforcerTests(unittest.TestCase):
         self._assert_released(110, 111)
         self._assert_braked(100, 101, 104)
 
-        # Hidden on its own account it keeps the brake when the app comes back.
-        self.tearDown()
-        self.setUp()
-        enf = self._hidden_app_with_children()
-        enf.apply(self._windows(app=False, game=False), on_battery, now=2.0)
-        enf.apply(self._windows(app=True, game=False), on_battery, now=3.0)
-        self._assert_released(100, 101, 104)
-        self._assert_braked(110, 111)
-        enf.apply(self._windows(app=True, game=True), on_battery, now=4.0)
-        self._assert_released(110, 111)
+        # Hidden on its own account it keeps the brake when the app comes back. Its helper
+        # process was started before that, with the brake of the app.
+        for game_nice in (10, 15):
+            with self.subTest(game_nice=game_nice):
+                self.tearDown()
+                self.setUp()
+                enf = self._hidden_app_with_children(game_nice)
+                enf.apply(self._windows(app=False, game=False), on_battery, now=2.0)
+                enf.apply(self._windows(app=True, game=False), on_battery, now=3.0)
+                self._assert_released(100, 101, 104)
+                self._assert_braked(110, 111)
+                enf.apply(self._windows(app=True, game=True), on_battery, now=4.0)
+                self._assert_released(110, 111, nice=game_nice - 10)
+
+    def test_focused_program_started_by_a_hidden_app_gets_its_own_values_back(self):
+        for power in (PowerState("performance", on_ac=True), PowerState("power-saver", on_ac=False)):
+            for game_nice in (10, 15):
+                with self.subTest(profile=power.profile, game_nice=game_nice):
+                    self.tearDown()
+                    self.setUp()
+                    enf = self._hidden_app_with_children(game_nice)
+                    enf.apply(self._windows(app=False, game=True, focused=110), power, now=2.0)
+                    self._assert_released(110, 111, nice=game_nice - 10)
+                    self._assert_braked(100, 101, 104)
+                    # The values recorded for the time after the boost are its own, too.
+                    enf.apply(self._windows(app=False, game=True), power, now=3.0)
+                    self._assert_released(110, 111, nice=game_nice - 10)
+                    self.assertEqual(self.syscalls.attrs[110].sched_util_min, 0)
+                    self._assert_braked(100, 101, 104)
 
     def test_strict_uid_and_cgroup_ownership_rejects_root_and_foreign_users(self):
         rel_user = "/user.slice/user-1000.slice/app.slice/app-ok.scope"
