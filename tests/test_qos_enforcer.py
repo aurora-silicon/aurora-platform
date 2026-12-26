@@ -643,6 +643,34 @@ class EnforcerTests(unittest.TestCase):
                     self.assertEqual(self.syscalls.attrs[110].sched_util_min, 0)
                     self._assert_braked(100, 101, 104)
 
+    def test_recover_survives_damaged_brake_records(self):
+        self._hidden_app_with_children()
+        # Members of a cgroup outside the cgroup tree are nobody's business.
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "cgroup.procs").write_text("103\n", encoding="utf-8")
+        (self.cg / "link").symlink_to(outside)
+        good = self.state.brakes.pop("100")
+        self.state.brakes = {
+            "1": "text",
+            "2": {},
+            "x": good,
+            "4": {**good, "cgroup": 5},
+            "5": {**good, "cgroup": str(outside), "since": 0},
+            "6": {**good, "cgroup": str(self.cg / "link"), "since": 0},
+            "7": {**good, "cgroup": str(self.cg), "since": 0},
+            "100": good,
+        }
+        self.state.threads["9"] = "text"
+        self.state.flush(force=True)
+        result = recover_state(
+            self.state.path, syscalls=self.syscalls, proc_root=str(self.proc), cgroup_root=str(self.cg)
+        )
+        self._assert_released(100, 101, 201, 104, 110, 111)
+        self._assert_braked(103)
+        self.assertEqual(len(result.errors), 3, result.errors)
+        self.assertFalse(os.path.exists(self.state.path))
+
     def test_strict_uid_and_cgroup_ownership_rejects_root_and_foreign_users(self):
         rel_user = "/user.slice/user-1000.slice/app.slice/app-ok.scope"
         rel_root = "/user.slice/user-0.slice/app.slice/app-ssh.scope"

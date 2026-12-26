@@ -782,6 +782,7 @@ class QosEnforcer:
                 pid, self._current_session_uid, proc_root=self.proc_root
             ),
             proc_root=self.proc_root,
+            cgroup_root=self.cgroup_root,
         )
 
     def _release_passed_on(self) -> None:

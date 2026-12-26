@@ -71,10 +71,16 @@ def read_process_table(proc_root: str = "/proc") -> dict[int, tuple[int, int]]:
     return table
 
 
-def read_cgroup_members(cg_dir: str) -> set[int]:
-    """Return the processes in cg_dir and in every cgroup below it."""
+def read_cgroup_members(cg_dir: str, cgroup_root: str = DEFAULT_CGROUP_ROOT) -> set[int]:
+    """Return the processes in cg_dir and in every cgroup below it.
+
+    Nothing belongs to a path that does not resolve to a cgroup below cgroup_root.
+    """
     pids: set[int] = set()
-    for root, _dirs, _files in os.walk(cg_dir, followlinks=False):
+    cg_real = os.path.realpath(cg_dir)
+    if not cg_real.startswith(os.path.realpath(cgroup_root) + os.sep):
+        return pids
+    for root, _dirs, _files in os.walk(cg_real, followlinks=False):
         try:
             with open(os.path.join(root, "cgroup.procs"), encoding="utf-8") as fh:
                 pids.update(int(line) for line in fh if line.strip().isdigit())
@@ -229,6 +235,13 @@ def build_restore_sched_attr(entry: dict, include_uclamp: bool = True) -> SchedA
     return attr
 
 
+def _dict_entries(table: object) -> dict[str, dict]:
+    """Return the entries of a loaded table that are tables themselves."""
+    if not isinstance(table, dict):
+        return {}
+    return {k: dict(v) for k, v in table.items() if isinstance(k, str) and isinstance(v, dict)}
+
+
 class StateStore:
     """Dirty-tracked persistent store of pre-modification baselines."""
 
@@ -254,11 +267,9 @@ class StateStore:
         cgroups = data.get("cgroups")
         brakes = data.get("brakes")
         compositor = data.get("compositor")
-        self.threads = dict(threads) if isinstance(threads, dict) else {}
-        self.cgroups = {
-            k: dict(v) for k, v in cgroups.items() if isinstance(k, str) and isinstance(v, dict)
-        } if isinstance(cgroups, dict) else {}
-        self.brakes = dict(brakes) if isinstance(brakes, dict) else {}
+        self.threads = _dict_entries(threads)
+        self.cgroups = _dict_entries(cgroups)
+        self.brakes = _dict_entries(brakes)
         self.compositor = dict(compositor) if isinstance(compositor, dict) else None
         self.dirty = False
         return True
@@ -533,15 +544,18 @@ def recover_state(
 
     # What still carries the brake and has no record left inherited it.
     store.threads = retained_threads
-    try:
-        release_inherited(
-            [(int(pid), brake.get("cgroup"), brake) for pid, brake in store.brakes.items()],
-            store,
-            syscalls,
-            proc_root=proc_root,
-        )
-    except (AttributeError, KeyError, TypeError, ValueError) as exc:
-        result.errors.append(f"inherited brakes: {exc!r}")
+    for pid, brake in store.brakes.items():
+        # One at a time: a damaged record must not keep the others from being released.
+        try:
+            release_inherited(
+                [(int(pid), brake.get("cgroup"), brake)],
+                store,
+                syscalls,
+                proc_root=proc_root,
+                cgroup_root=cgroup_root,
+            )
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            result.errors.append(f"inherited brake of {pid}: {exc!r}")
 
     retained_compositor: dict | None = None
     if store.compositor is not None:

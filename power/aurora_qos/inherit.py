@@ -18,6 +18,7 @@ import time
 from typing import AbstractSet, Callable, Iterable
 
 from .state import (
+    DEFAULT_CGROUP_ROOT,
     StateStore,
     build_restore_sched_attr,
     read_cgroup_members,
@@ -125,6 +126,7 @@ def release_inherited(
     hidden: AbstractSet[int] = frozenset(),
     allowed: Callable[[int], bool] | None = None,
     proc_root: str = "/proc",
+    cgroup_root: str = DEFAULT_CGROUP_ROOT,
 ) -> None:
     """Take the brake from everything that belongs to `apps`: (pid, own cgroup, brake).
 
@@ -139,7 +141,7 @@ def release_inherited(
 
     table = read_process_table(proc_root)
     for app, cgroup, brake in apps:
-        members = read_cgroup_members(cgroup) if cgroup else set()
+        members = read_cgroup_members(cgroup, cgroup_root) if cgroup else set()
         since = int(brake["since"])
         for pid, (_, starttime) in table.items():
             if starttime < since:
