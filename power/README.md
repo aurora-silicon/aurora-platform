@@ -430,3 +430,25 @@ Running in Balanced, the daemon costs nothing measurable. Raw data, the energy
 model sweep and the two earlier allocators (a demand-proportional split
 starved the E cores; a 0.6 budget without a ceiling saved only under eight
 threads) are kept with the project's traces.
+
+## Optional closed-lid suspend guard
+
+An orderly shutdown can lose unsaved work. This policy is excluded from
+the default install. For a system whose owner wants that trade-off,
+`make install-lid-guard` installs the helper, service and drop-in.
+Reload the system manager after installing or removing them. Requires
+Python 3, systemd with login1 lid, dock and power properties, busctl,
+systemctl with inhibitor checking and kernel suspend statistics.
+
+After systemd-suspend.service fails, watch for five more kernel suspend
+failures in three minutes on battery with the lid closed and undocked.
+Allow a minute to open the lid before requesting an orderly poweroff.
+The warning goes to the journal. The guard samples every five seconds.
+A successful suspend or observing an open lid, a dock or external power
+cancels the watch. A missing property or read failure stops the guard.
+A new sleep in progress at the final check prevents poweroff. Shutdown
+inhibitors can block it. Direct writes to the kernel sleep interface
+alone do not start this service.
+
+Run `python3 tests/test_lid_guard.py` to simulate failures and
+cancellations without suspending or powering off.

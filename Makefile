@@ -261,3 +261,10 @@ install-attestation-stage1: install-attestation-verifier
 	install -Dm644 attestation/sep_csr_service.py $(DESTDIR)$(LIBDIR)/aurora-attestation/sep_csr_service.py
 	install -d $(DESTDIR)$(LIBDIR)/aurora-attestation/sep_stage1
 	install -m644 attestation/sep_stage1/__init__.py attestation/sep_stage1/manifest.py attestation/sep_stage1/verifier.py $(DESTDIR)$(LIBDIR)/aurora-attestation/sep_stage1/
+
+# Explicit opt-in only. An orderly poweroff can still lose unsaved work.
+.PHONY: install-lid-guard
+install-lid-guard:
+	install -Dm755 power/aurora-lid-guard $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-lid-guard
+	install -Dm644 power/aurora-lid-guard.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-lid-guard.service
+	install -Dm644 power/aurora-lid-guard.conf $(DESTDIR)$(LIBDIR)/systemd/system/systemd-suspend.service.d/aurora-lid-guard.conf
