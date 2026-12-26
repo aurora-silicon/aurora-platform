@@ -255,18 +255,25 @@ static bool parse_managed_index(const char *path, const char *swap_dir, int *idx
 
 /*
  * /dev/mapper/<name> is a symlink to /dev/dm-<K>, and /proc/swaps shows the
- * target.  Put the mapper name back for the pager's own mappings.  The daemon
- * deactivates and unlinks what matches, so only its exact names do.
+ * target.  When aurora-pagerd runs inside a systemd mount namespace
+ * (PrivateTmp/ProtectHome/etc.), stopping the old PID detaches its /dev
+ * vfsmount so the kernel formats the active swap path as /dm-<K> instead of
+ * /dev/dm-<K>.  Put the mapper name back for the pager's own mappings.  The
+ * daemon deactivates and unlinks what matches, so only its exact names do.
  */
 static void resolve_managed_dm_path(const struct pager_paths *paths,
 				    char *path, size_t path_sz)
 {
 	char p[2 * PAGER_PATH_MAX + 32], name[PAGER_NAME_MAX], own[PAGER_NAME_MAX];
+	const char *dev = NULL;
 
-	if (strncmp(path, "/dev/dm-", 8) != 0 || strchr(path + 8, '/'))
+	if (strncmp(path, "/dev/dm-", 8) == 0)
+		dev = path + strlen("/dev/");
+	else if (strncmp(path, "/dm-", 4) == 0)
+		dev = path + 1;
+	if (!dev || !isdigit((unsigned char)dev[3]) || strchr(dev, '/'))
 		return;
-	snprintf(p, sizeof(p), "%s/class/block/%s/dm/name", paths->sys_root,
-		 path + strlen("/dev/"));
+	snprintf(p, sizeof(p), "%s/class/block/%s/dm/name", paths->sys_root, dev);
 	/* Not read_small_file(): it trims spaces, which a mapping name may have. */
 	FILE *fp = fopen(p, "re");
 	if (!fp)
