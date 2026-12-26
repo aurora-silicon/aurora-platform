@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import shutil
@@ -13,6 +14,7 @@ import unittest
 
 from qa.firstboot.assertions import evaluate_boot_report, is_ppm_nonblank
 from qa.firstboot.cli import format_matrix_markdown
+from qa.firstboot.new_images import last_check, pick_new
 from qa.firstboot.overlay import COLLECTOR_SH, INITRD_ATTACH_SH, STAGE_UNIT, build_newc_cpio, build_qa_overlay_cpio
 from qa.firstboot.payload import (
     catalog_path,
@@ -24,6 +26,47 @@ from qa.firstboot.payload import (
     render_install_ids,
     tag_from_catalog,
 )
+
+
+class NewImagesTests(unittest.TestCase):
+    """The scheduled VM check must not miss an image and not test old or odd ones."""
+
+    NOW = datetime(2026, 12, 23, 12, tzinfo=timezone.utc)
+
+    def test_newest_published_image_per_profile(self) -> None:
+        repo = "aurora-silicon/debian-aurora"
+        rel = lambda tag, at, draft=False: {"tagName": tag, "publishedAt": at, "isDraft": draft}
+        releases = {repo: [
+            rel("payload-debian-kde-9", "2026-12-23T08:00:00Z"),
+            rel("payload-debian-kde-10", "2026-12-23T09:00:00Z"),
+            rel("payload-debian-gnome-11", "2026-12-22T09:00:00Z"),  # before the last check
+            rel("payload-debian-minimal-12", None, draft=True),
+            rel("payload-debian-minimal-$(id)", "2026-12-23T09:00:00Z"),
+            rel("payload-debian-minimal-edge-13", "2026-12-23T09:00:00Z"),
+        ]}
+        self.assertEqual(
+            pick_new(releases, datetime(2026, 12, 23, tzinfo=timezone.utc)),
+            [{"profile": "debian-kde", "repo": repo, "tag": "payload-debian-kde-10"}],
+        )
+
+    def _last(self, runs: list[dict], jobs: dict[int, list[dict]]) -> datetime:
+        from unittest import mock
+
+        def answer(_api: str, path: str):
+            if "/jobs" in path:
+                return {"jobs": jobs[int(path.split("/runs/")[1].split("/")[0])]}
+            return {"workflow_runs": runs}
+
+        with mock.patch("qa.firstboot.new_images.gh_json", answer):
+            return last_check("o/r", "w.yml", self.NOW)
+
+    def test_a_run_that_read_no_list_leaves_no_gap(self) -> None:
+        runs = [{"id": 2, "created_at": "2026-12-23T10:00:00Z"}, {"id": 1, "created_at": "2026-12-23T08:00:00Z"}]
+        jobs = {2: [{"name": "find", "conclusion": "failure"}], 1: [{"name": "find", "conclusion": "success"}]}
+        self.assertEqual(self._last(runs, jobs), datetime(2026, 12, 23, 8, tzinfo=timezone.utc))
+
+    def test_first_run_looks_back_three_days(self) -> None:
+        self.assertEqual(self._last([], {}), self.NOW - timedelta(days=3))
 
 
 class BootSafetyTests(unittest.TestCase):
@@ -298,7 +341,9 @@ class TopbarTests(unittest.TestCase):
 
     def test_collector_checks_every_shell_and_a_new_user(self) -> None:
         for needle in ("org.gnome.Shell.Extensions.GetExtensionInfo", "--mode=", "GNOME_SHELL_SESSION_MODE",
-                       "enabled-extensions", "disable-user-extensions", '"topbar": {'):
+                       "enabled-extensions", "disable-user-extensions", '"topbar": {',
+                       # NixOS names its GSettings defaults here; without it they read as empty.
+                       "(NIX_)?GSETTINGS_"):
             self.assertIn(needle, COLLECTOR_SH)
 
 

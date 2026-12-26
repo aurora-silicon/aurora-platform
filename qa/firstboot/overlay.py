@@ -328,7 +328,13 @@ ln -sf ../aurora-qa-watchdog.timer /run/systemd/system/timers.target.wants/auror
 
 COLLECTOR_SH = r'''#!/bin/sh
 set -u
-export PATH=/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH=/run/aurora-qa/bin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+if ! command -v python3 >/dev/null 2>&1; then
+  # NixOS has Python in its store only, not on the path.
+  for f in /nix/store/*-python3-3*/bin/python3; do
+    [ ! -x "$f" ] || { mkdir -p /run/aurora-qa/bin && ln -sf "$f" /run/aurora-qa/bin/python3; }
+  done
+fi
 
 WATCHDOG_MODE=0
 if [ "${1:-}" = "--watchdog" ]; then
@@ -553,7 +559,7 @@ topbar_as_shell() {
   gid=$(stat -c %g "/proc/$pid" 2>/dev/null) || return 1
   # One NAME=value per line; values with spaces would split, and these have none.
   vars=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null |
-    grep -E '^(DBUS_SESSION_BUS_ADDRESS|XDG_[A-Z_]+|DCONF_PROFILE|GSETTINGS_[A-Z_]+|HOME|PATH|GIO_[A-Z_]+)=[^ ]*$' || true)
+    grep -E '^(DBUS_SESSION_BUS_ADDRESS|XDG_[A-Z_]+|DCONF_PROFILE|(NIX_)?GSETTINGS_[A-Z_]+|HOME|PATH|GIO_[A-Z_]+)=[^ ]*$' || true)
   set -f
   # shellcheck disable=SC2086
   setpriv --reuid="$uid" --regid="$gid" --clear-groups env -i $vars "$@" 2>>"$OUT_DIR/topbar.err"
@@ -567,13 +573,15 @@ topbar_state() {
     --object-path /org/gnome/Shell --method org.gnome.Shell.Extensions.GetExtensionInfo "$TOPBAR_UUID" \
     | sed -n "s/.*'state': <\([0-9.]*\)>.*/\1/p" | head -n 1 | cut -d. -f1
 }
+# NixOS runs the shell through a wrapper with another process name.
+shell_pids() { pgrep "$@" -x 'gnome-shell|\.gnome-shell-wr' 2>/dev/null; }
 first=""
-if [ -n "$(pgrep -x gnome-shell 2>/dev/null)" ]; then
+if [ -n "$(shell_pids)" ]; then
   # A shell enables extensions a moment after it maps; give them 20 s.
   n=0
   while :; do
     TOPBAR_SHELLS=""; all=1; first=""
-    for p in $(pgrep -x gnome-shell 2>/dev/null); do
+    for p in $(shell_pids); do
       st=$(topbar_state "$p" || true)
       [ "$st" = 1 ] || all=0
       mode=$(topbar_mode "$p")
@@ -584,7 +592,7 @@ if [ -n "$(pgrep -x gnome-shell 2>/dev/null)" ]; then
     n=$((n + 1)); [ "$n" -ge 20 ] && break
     sleep 1
   done
-  [ -n "$first" ] || first=$(pgrep -x gnome-shell 2>/dev/null | head -n 1)
+  [ -n "$first" ] || first=$(shell_pids | head -n 1)
   if [ -n "$first" ]; then
     TOPBAR_FIRST_ENABLED=$(topbar_as_shell "$first" gsettings get org.gnome.shell enabled-extensions | tr -d '\n' || true)
     TOPBAR_FIRST_DISABLE_USER=$(topbar_as_shell "$first" gsettings get org.gnome.shell disable-user-extensions | tr -d '\n' || true)
@@ -597,9 +605,13 @@ if [ -n "$(pgrep -x gnome-shell 2>/dev/null)" ]; then
     # Only the schema search path comes from the shell (NixOS keeps schemas off /usr).
     h=$( [ -n "$first" ] && topbar_env "$first" HOME )
     dirs=$( [ -n "$first" ] && topbar_env "$first" XDG_DATA_DIRS | tr ':' '\n' | grep -v "^${h:-/nonexistent}" | paste -sd: - )
+    # ... and its path to the distribution's defaults, which a greeter may not have.
+    nixg=$( [ -n "$first" ] && topbar_env "$first" NIX_GSETTINGS_OVERRIDES_DIR )
+    [ -n "$nixg" ] || nixg=$(sed -n 's/^export NIX_GSETTINGS_OVERRIDES_DIR="\{0,1\}\([^" ]*\)"\{0,1\}$/\1/p' /etc/set-environment 2>/dev/null | head -n 1)
     topbar_new_user() {
       setpriv --reuid="$u" --regid="$u" --clear-groups env -i HOME="$t" XDG_CONFIG_HOME="$t" \
         XDG_RUNTIME_DIR="$t" PATH="$PATH" ${dirs:+XDG_DATA_DIRS="$dirs"} \
+        ${nixg:+NIX_GSETTINGS_OVERRIDES_DIR="$nixg"} \
         gsettings get org.gnome.shell "$1" 2>>"$OUT_DIR/topbar.err" | tr -d '\n'
     }
     TOPBAR_USER_ENABLED=$(topbar_new_user enabled-extensions || true)

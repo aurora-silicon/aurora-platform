@@ -225,5 +225,6 @@ jobs:
             ${{ runner.temp }}/firstboot-qa/*/serial-*.log
             ${{ runner.temp }}/firstboot-qa/*/qa-out-*/qa-report.json
             ${{ runner.temp }}/firstboot-qa/*/qa-out-*/units.txt
+            ${{ runner.temp }}/firstboot-qa/*/qa-out-*/journal.log
             ${{ runner.temp }}/firstboot-qa/*/qa-out-*/systemd-analyze.txt
             ${{ runner.temp }}/firstboot-qa/*/frames-*/frame-*.ppm
