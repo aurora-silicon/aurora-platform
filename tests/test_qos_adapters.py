@@ -1192,6 +1192,22 @@ class PipeWireTests(unittest.TestCase):
             # A host process that calls itself differently is still found.
             self.assertEqual(resolve(AudioClient(4000, reported=True, binary="x")), {4000})
             self.assertEqual(resolve(AudioClient(9, reported=True, binary="x")), frozenset())
+            # A program that ended or cannot be read has no name. That is no match for a missing one.
+            process(8001, "gone", "8001\t2")
+            (proc / "8001" / "exe").unlink()
+            self.assertEqual(resolve(AudioClient(2, reported=True)), {5001, 6001, 8001})
+            self.assertEqual(resolve(AudioClient(2, reported=True, binary="x")), {5001, 6001, 8001})
+            self.assertEqual(resolve(sandboxed), {5001})
+            # The same number on the host does not hide the one in the sandbox.
+            process(9001, "player", "9001\t4000")
+            self.assertEqual(resolve(host), {4000})
+            self.assertEqual(resolve(AudioClient(4000, reported=True, binary="player")), {9001})
+            self.assertEqual(resolve(AudioClient(4000, reported=True)), {4000, 9001})
+            # An update replaced the file while the program was running.
+            process(9002, "old (deleted)", "9002\t3")
+            process(9003, "other", "9003\t3")
+            for binary in ("old", "old (deleted)"):
+                self.assertEqual(resolve(AudioClient(3, reported=True, binary=binary)), {9002})
             # A number that PipeWire itself determined is only checked for its owner.
             self.assertEqual(resolve(AudioClient(500)), {500})
             self.assertEqual(resolve(AudioClient(7001)), frozenset())
@@ -1232,6 +1248,15 @@ class PipeWireTests(unittest.TestCase):
             mon._state.apply_dump(dump("running", 9))
             self.assertEqual(mon._resolve_active_pids(), {4000})
             self.assertEqual(sorted(looked_up), [9, 9, 4000])
+
+            # A new connection starts from nothing: the numbers can belong to other processes now.
+            popen = mock.Mock()
+            popen.return_value.stdout.fileno.return_value = -1
+            mon._popen = popen
+            self.assertTrue(mon.start())
+            mon._state.apply_dump(dump("running", 4000))
+            self.assertEqual(mon._resolve_active_pids(), {4000})
+            self.assertEqual(sorted(looked_up), [9, 9, 4000, 4000])
 
     def test_privilege_drop_order(self):
         order = []

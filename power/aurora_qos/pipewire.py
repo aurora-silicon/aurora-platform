@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .state import is_pid_owned_by_uid
 
@@ -218,9 +218,14 @@ class AudioClient:
     binary: str = ""
 
 
+def _file_name(path: str) -> str:
+    # An update replaces the file of a running program.
+    return os.path.basename(path.removesuffix(" (deleted)"))
+
+
 def _program_name(pid: int, proc_root: str) -> str:
     try:
-        return os.path.basename(os.readlink(os.path.join(proc_root, str(pid), "exe")))
+        return _file_name(os.readlink(os.path.join(proc_root, str(pid), "exe")))
     except OSError:
         return ""
 
@@ -241,26 +246,33 @@ def _inner_pid(pid: int, proc_root: str) -> int | None:
 def resolve_audio_client(client: AudioClient, uid: int, proc_root: str = "/proc") -> frozenset[int]:
     """Return the user's host processes that client stands for.
 
-    If more than one sandboxed process fits, all are returned: the result keeps
-    apps from being slowed down, so one too many does less harm than one missing.
+    Only a program name that is known and matches tells which one it is. Without
+    that, all that have the number are returned: the result keeps apps from being
+    slowed down, so one too many does less harm than one missing.
     """
-    on_host = is_pid_owned_by_uid(client.pid, uid, proc_root=proc_root)
-    if not client.reported or (
-        on_host and _program_name(client.pid, proc_root) in ("", client.binary)
-    ):
-        return frozenset({client.pid}) if on_host else frozenset()
+    owned = is_pid_owned_by_uid(client.pid, uid, proc_root=proc_root)
+    on_host = frozenset({client.pid} if owned else ())
+    if not client.reported:
+        return on_host
+
+    binary = _file_name(client.binary)
+
+    def named(pids: Iterable[int]) -> frozenset[int]:
+        return frozenset(pid for pid in pids if binary and _program_name(pid, proc_root) == binary)
+
+    if named(on_host):
+        return on_host
     try:
         pids = [int(name) for name in os.listdir(proc_root) if name.isdigit()]
     except OSError:
         pids = []
-    inside = {
+    inside = frozenset(
         pid
         for pid in pids
         if _inner_pid(pid, proc_root) == client.pid
         and is_pid_owned_by_uid(pid, uid, proc_root=proc_root)
-    }
-    same_program = {pid for pid in inside if _program_name(pid, proc_root) == client.binary}
-    return frozenset(same_program or inside or ({client.pid} if on_host else ()))
+    )
+    return named(inside) or inside | on_host
 
 
 class PipeWireState:
@@ -445,6 +457,8 @@ class PipeWireMonitor:
         self._proc = proc
         self._fd = fd
         self._state.clear()
+        # The number of a client that ended in the meantime can belong to another process now.
+        self._resolved = {}
         return True
 
     def _stop_proc(self) -> None:
