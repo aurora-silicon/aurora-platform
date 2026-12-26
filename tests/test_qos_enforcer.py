@@ -664,13 +664,21 @@ class EnforcerTests(unittest.TestCase):
             "100": good,
         }
         self.state.threads["9"] = "text"
+        # A damaged record of a thread is dropped as well, and the others are restored.
+        _make_fake_proc(self.proc, 300, comm="p300", starttime=1000, cgroup_rel="/x", tids=[300, 301, 302, 303])
+        good = {**self.state.threads["100"], "pid": 300, "starttime": 1000}
+        damage = {300: {"policy": None}, 301: {"ioprio": "x"}, 302: {"starttime": []}, 303: {"nice": {}}}
+        for tid, wrong in damage.items():
+            self.syscalls.init_thread(tid, policy=SCHED_BATCH, nice=10, ioprio=ioprio_prio_value(IOPRIO_CLASS_IDLE, 0))
+            self.state.threads[str(tid)] = {**good, "tid": tid, **wrong}
+        self.state.threads = dict(sorted(self.state.threads.items(), reverse=True))
         self.state.flush(force=True)
         result = recover_state(
             self.state.path, syscalls=self.syscalls, proc_root=str(self.proc), cgroup_root=str(self.cg)
         )
         self._assert_released(100, 101, 201, 104, 110, 111)
         self._assert_braked(103)
-        self.assertEqual(len(result.errors), 3, result.errors)
+        self.assertEqual(len(result.errors), 6, result.errors)
         self.assertFalse(os.path.exists(self.state.path))
 
     def test_strict_uid_and_cgroup_ownership_rejects_root_and_foreign_users(self):

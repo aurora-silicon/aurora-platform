@@ -575,7 +575,7 @@ def _restore_single_thread(
     *,
     forced: bool = False,
 ) -> str:
-    """Restore one saved thread. Returns 'restored', 'gone', 'reused', or 'error:<msg>'.
+    """Restore one saved thread. Returns 'restored', 'gone', 'reused', 'error:<msg>' or 'damaged:<msg>'.
 
     What the thread has changed itself is kept, unless `forced`.
     """
@@ -583,7 +583,7 @@ def _restore_single_thread(
     cur_start = read_proc_starttime(tid, proc_root=proc_root)
     if cur_start is None:
         return "gone"
-    if saved_start is None or cur_start != int(saved_start):
+    if cur_start != saved_start:
         return "reused"
 
     try:
@@ -598,6 +598,8 @@ def _restore_single_thread(
         if exc.errno == errno.ESRCH:
             return "gone"
         return f"error:sched_setattr({tid}): {exc}"
+    except (KeyError, OverflowError, TypeError, ValueError) as exc:
+        return f"damaged:record of {tid}: {exc!r}"
 
     try:
         release_ioprio(tid, entry, syscalls)
@@ -605,6 +607,8 @@ def _restore_single_thread(
         if exc.errno == errno.ESRCH:
             return "gone"
         return f"error:ioprio_set({tid}): {exc}"
+    except (OverflowError, TypeError, ValueError) as exc:
+        return f"damaged:record of {tid}: {exc!r}"
 
     return "restored"
 
@@ -643,6 +647,9 @@ def recover_state(
             result.gone_threads += 1
         elif status == "reused":
             result.skipped_reused_threads += 1
+        elif status.startswith("damaged:"):
+            # Kept, it would fail again every time.
+            result.errors.append(status)
         else:
             result.retained_threads += 1
             result.errors.append(status)
@@ -676,6 +683,8 @@ def recover_state(
                 result.compositor_restored = True
             elif status in ("gone", "reused"):
                 pass
+            elif status.startswith("damaged:"):
+                result.errors.append(f"compositor:{status}")
             else:
                 result.compositor_retained = True
                 result.errors.append(f"compositor:{status}")
