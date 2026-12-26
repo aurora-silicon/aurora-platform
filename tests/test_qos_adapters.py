@@ -1143,6 +1143,22 @@ class PipeWireTests(unittest.TestCase):
         sandboxed = AudioClient(2, reported=True, binary="player")
         self.assertEqual(st.active_audio_clients(), {host, sandboxed})
 
+        # What the stream does not say, or not as a number, the client does.
+        for on_stream in (
+            {"application.process.id": 4000},
+            {"application.process.id": "", "application.process.binary": "browser"},
+            {"application.process.id": "?"},
+        ):
+            with self.subTest(on_stream=on_stream):
+                split = PipeWireState()
+                split.apply_dump(
+                    stream(10, {"application.process.id": 4000, "application.process.binary": "browser"})
+                )
+                node_props = split.nodes[10]["props"]
+                del node_props["application.process.id"], node_props["application.process.binary"]
+                node_props.update(on_stream)
+                self.assertEqual(split.active_audio_clients(), {host})
+
         with tempfile.TemporaryDirectory() as td:
             proc = Path(td)
 
@@ -1176,6 +1192,43 @@ class PipeWireTests(unittest.TestCase):
             # A number that PipeWire itself determined is only checked for its owner.
             self.assertEqual(resolve(AudioClient(500)), {500})
             self.assertEqual(resolve(AudioClient(7001)), frozenset())
+
+    def test_audio_client_is_looked_up_once_per_stream(self):
+        looked_up = []
+
+        def resolve(client, _uid, _proc_root):
+            looked_up.append(client.pid)
+            return frozenset({client.pid} if client.pid == 4000 else ())
+
+        def dump(state, *pids):
+            return [
+                {
+                    "id": pid,
+                    "type": "PipeWire:Interface:Node",
+                    "info": {
+                        "state": state,
+                        "props": {
+                            "media.class": "Stream/Output/Audio",
+                            "client.api": "pipewire-pulse",
+                            "application.process.id": pid,
+                        },
+                    },
+                }
+                for pid in pids
+            ]
+
+        mon = PipeWireMonitor(1000, 1000, "/tmp")
+        with mock.patch("aurora_qos.pipewire.resolve_audio_client", resolve):
+            for _ in range(3):
+                mon._state.apply_dump(dump("running", 4000, 9))
+                self.assertEqual(mon._resolve_active_pids(), {4000})
+            # Process 9 does not exist. That is not searched for again at every event.
+            self.assertEqual(sorted(looked_up), [9, 4000])
+            mon._state.apply_dump(dump("suspended", 9))
+            self.assertEqual(mon._resolve_active_pids(), {4000})
+            mon._state.apply_dump(dump("running", 9))
+            self.assertEqual(mon._resolve_active_pids(), {4000})
+            self.assertEqual(sorted(looked_up), [9, 9, 4000])
 
     def test_privilege_drop_order(self):
         order = []

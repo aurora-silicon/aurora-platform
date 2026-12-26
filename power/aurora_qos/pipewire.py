@@ -338,11 +338,16 @@ class PipeWireState:
             # PipeWire sees the peer of its own socket. For a PulseAudio client that is
             # pipewire-pulse, so the only number of the app is the one it reports itself.
             if "pipewire-pulse" in (props.get("client.api"), client_props.get("client.api")):
-                source = props if props.get("application.process.id") is not None else client_props
-                pid = _parse_positive_int(source.get("application.process.id"))
+                pid = _parse_positive_int(
+                    props.get("application.process.id")
+                ) or _parse_positive_int(client_props.get("application.process.id"))
                 if pid is not None:
-                    binary = str(source.get("application.process.binary") or "")
-                    clients.add(AudioClient(pid, reported=True, binary=binary))
+                    binary = (
+                        props.get("application.process.binary")
+                        or client_props.get("application.process.binary")
+                        or ""
+                    )
+                    clients.add(AudioClient(pid, reported=True, binary=str(binary)))
                 continue
 
             # Prefer pipewire.sec.pid (kernel SO_PEERCRED host PID) over application.process.id
@@ -522,12 +527,14 @@ class PipeWireMonitor:
         return changed
 
     def _resolve_active_pids(self) -> frozenset[int]:
-        # pw-dump reports every change of a stream; look up a client only until it is found.
+        # pw-dump reports every change of a stream, and a lookup can mean reading all of /proc:
+        # do it once while the stream is active, also if it finds nothing.
         known, self._resolved = self._resolved, {}
         for client in self._state.active_audio_clients():
-            pids = known.get(client) or resolve_audio_client(client, self.uid, self.proc_root)
-            if pids:
-                self._resolved[client] = pids
+            pids = known.get(client)
+            if pids is None:
+                pids = resolve_audio_client(client, self.uid, self.proc_root)
+            self._resolved[client] = pids
         return frozenset().union(*self._resolved.values())
 
     def active_pids(self, now: float | None = None) -> frozenset[int]:
