@@ -795,7 +795,7 @@ def boot_vm(
         ('power_down_done', re.compile(r'reboot: Power down|reboot: Restarting system|System halted')),
     ]
     cut_re = re.compile(cut_on_pattern) if cut_on_pattern else None
-    unlock_re = re.compile(r'Unlock Aurora root:|Please enter passphrase', re.IGNORECASE)
+    unlock_re = re.compile(r'Unlock Aurora root( \([a-z]+ keyboard\))?:|Please enter passphrase', re.IGNORECASE)
     emergency_re = re.compile(
         r'emergency\.target|dracut-emergency\.service|Entering emergency mode|'
         r'aurora-root: This installation|aurora-root: inconsistent|'
