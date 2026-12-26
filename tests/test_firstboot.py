@@ -447,7 +447,7 @@ class UnitTests(unittest.TestCase):
                       case $1 in
                         passwd) if (( $# == 1 )); then printf '%s\\n' "$passwd"; else grep "^$2:" <<< "$passwd"; fi ;;
                         shadow) grep "^$2:" <<< "$shadow" ;;
-                        group) printf 'wheel:x:10:%s\\n' "$wheel" ;;
+                        group) grep "^$2:" <<< "wheel:x:10:$wheel" ;;
                       esac
                     }}
                     {functions}
@@ -901,6 +901,36 @@ class UnitTests(unittest.TestCase):
             self.assertIn('do not match', res.stdout)
             self.assertEqual(disk_pw.read_text(), ' my pass ')
             self.assertEqual(chpasswd_in.read_text(), 'alice: my pass \n')
+
+    def test_text_wizard_refuses_the_name_of_a_system_group(self):
+        script = (ROOT / 'libexec/aurora-firstboot').read_text()
+        ask_name = re.search(r"(?ms)^    while :; do\n      read -r -p 'Linux username: '.*?^    done$", script).group(0)
+
+        def choose(*names, unfinished=''):
+            return subprocess.run(['bash', '-c', f"""
+                set -euo pipefail
+                unfinished=$1
+                desktop_setup_failed() {{ [[ -n $unfinished ]]; }}
+                is_owner() {{ [[ $1 == "$unfinished" ]]; }}
+                getent() {{
+                  case $1:$2 in
+                    passwd:root|group:root|group:video) return 0 ;;
+                    passwd:"$unfinished"|group:"$unfinished") [[ -n $unfinished ]] ;;
+                    *) return 2 ;;
+                  esac
+                }}
+                {ask_name} >&2
+                printf '%s' "$username"
+            """, 'test', unfinished], input='\n'.join(names) + '\n', capture_output=True, text=True, check=True)
+
+        result = choose('video', 'alice')
+        self.assertEqual(result.stdout, 'alice')
+        self.assertIn('group with that name', result.stderr)
+        result = choose('root', 'alice')
+        self.assertEqual(result.stdout, 'alice')
+        self.assertIn('already exists', result.stderr)
+        # An account that a failed desktop setup left has a group of its own.
+        self.assertEqual(choose('alice', unfinished='alice').stdout, 'alice')
 
 
 if __name__ == '__main__':
