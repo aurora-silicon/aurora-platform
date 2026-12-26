@@ -15,20 +15,40 @@ import json
 import os
 
 from .syscalls import (
+    IOPRIO_CLASS_BE,
+    IOPRIO_CLASS_IDLE,
     IOPRIO_WHO_PROCESS,
+    SCHED_BATCH,
+    SCHED_FLAG_KEEP_ALL,
     SCHED_FLAG_RESET_ON_FORK,
     SCHED_FLAG_UTIL_CLAMP_MAX,
     SCHED_FLAG_UTIL_CLAMP_MIN,
+    SCHED_NORMAL,
     SchedAttr,
     SyscallOps,
     UCLAMP_MAX_DEFAULT,
     UCLAMP_MIN_DEFAULT,
     UCLAMP_RESET,
+    ioprio_prio_class,
+    ioprio_prio_value,
 )
 
 DEFAULT_STATE_PATH = "/run/aurora-qos/state.json"
 DEFAULT_CGROUP_ROOT = "/sys/fs/cgroup"
 STATE_VERSION = 1
+
+TIER3_NICE = 10
+DEFAULT_IOPRIO_BE = ioprio_prio_value(IOPRIO_CLASS_BE, 4)
+# For a slowed thread that nothing is known about.
+DEFAULT_BASELINE = {
+    "policy": SCHED_NORMAL,
+    "nice": 0,
+    "priority": 0,
+    "flags": 0,
+    "uclamp_min": UCLAMP_MIN_DEFAULT,
+    "uclamp_max": UCLAMP_MAX_DEFAULT,
+    "ioprio": DEFAULT_IOPRIO_BE,
+}
 
 
 def read_proc_starttime(tid: int, proc_root: str = "/proc") -> int | None:
@@ -235,6 +255,69 @@ def build_restore_sched_attr(entry: dict, include_uclamp: bool = True) -> SchedA
     return attr
 
 
+def looks_demoted(attr: SchedAttr) -> bool:
+    """True for the policy and nice value that Tier 3 sets."""
+    return attr.sched_policy == SCHED_BATCH and attr.sched_nice >= TIER3_NICE
+
+
+def carries_brake(attr: SchedAttr, cap: int | None) -> bool:
+    """True if attr has something from Tier 3. The E-core cap stays when the policy is changed."""
+    return looks_demoted(attr) or (cap is not None and attr.sched_util_max == cap)
+
+
+def build_release_attr(live: SchedAttr, baseline: dict, include_uclamp: bool = True) -> SchedAttr:
+    """Construct a SchedAttr that gives a slowed thread its baseline back.
+
+    A policy or nice value that Tier 3 does not set is from the program itself or from rtkit, for
+    example for a thread that plays sound, and is kept.
+    """
+    attr = build_restore_sched_attr(baseline, include_uclamp=include_uclamp)
+    attr.sched_flags &= ~SCHED_FLAG_RESET_ON_FORK
+    if live.sched_nice < TIER3_NICE:
+        # Also a realtime thread, which has none.
+        attr.sched_flags |= SCHED_FLAG_KEEP_ALL
+    else:
+        attr.sched_flags |= int(live.sched_flags) & SCHED_FLAG_RESET_ON_FORK
+        if live.sched_policy != SCHED_BATCH:
+            attr.sched_policy = live.sched_policy
+            attr.sched_priority = 0
+    return attr
+
+
+def _changes(live: SchedAttr, attr: SchedAttr) -> bool:
+    if not attr.sched_flags & SCHED_FLAG_KEEP_ALL and (
+        (attr.sched_policy, attr.sched_nice) != (live.sched_policy, live.sched_nice)
+    ):
+        return True
+    if not attr.sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX:
+        return False
+    low = UCLAMP_MIN_DEFAULT if attr.sched_util_min == UCLAMP_RESET else attr.sched_util_min
+    high = UCLAMP_MAX_DEFAULT if attr.sched_util_max == UCLAMP_RESET else attr.sched_util_max
+    return (low, high) != (live.sched_util_min, live.sched_util_max)
+
+
+def release_ioprio(tid: int, baseline: dict, syscalls: SyscallOps) -> bool:
+    """Give a slowed thread its I/O priority back, unless it has changed it. True if that did something."""
+    ioprio = baseline.get("ioprio")
+    ioprio = DEFAULT_IOPRIO_BE if ioprio is None else int(ioprio)
+    current = syscalls.ioprio_get(tid, who=IOPRIO_WHO_PROCESS)
+    if ioprio_prio_class(current) != IOPRIO_CLASS_IDLE or current == ioprio:
+        return False
+    syscalls.ioprio_set(tid, ioprio, who=IOPRIO_WHO_PROCESS)
+    return True
+
+
+def release_thread(tid: int, live: SchedAttr, baseline: dict, syscalls: SyscallOps) -> bool:
+    """Give a slowed thread its baseline back. True if that did something."""
+    # Policy and nice value last: they are what a child that is started in between is found by.
+    changed = release_ioprio(tid, baseline, syscalls)
+    attr = build_release_attr(live, baseline, include_uclamp=syscalls.uclamp_supported)
+    if _changes(live, attr):
+        syscalls.sched_setattr(tid, attr)
+        changed = True
+    return changed
+
+
 def _dict_entries(table: object) -> dict[str, dict]:
     """Return the entries of a loaded table that are tables themselves."""
     if not isinstance(table, dict):
@@ -340,6 +423,7 @@ class StateStore:
         cgroup: str | None,
         own_cgroup: bool,
         nice: int,
+        cap: int | None,
         baseline: dict,
     ) -> None:
         """Remember when and how a hidden app was demoted, for the processes it starts from now on.
@@ -353,6 +437,7 @@ class StateStore:
                 "cgroup": cgroup,
                 "own_cgroup": own_cgroup,
                 "nice": nice,
+                "cap": cap,
                 "baseline": dict(baseline),
             }
             self.dirty = True
@@ -487,8 +572,13 @@ def _restore_single_thread(
     entry: dict,
     syscalls: SyscallOps,
     proc_root: str,
+    *,
+    forced: bool = False,
 ) -> str:
-    """Restore one saved thread. Returns 'restored', 'gone', 'reused', or 'error:<msg>'."""
+    """Restore one saved thread. Returns 'restored', 'gone', 'reused', or 'error:<msg>'.
+
+    What the thread has changed itself is kept, unless `forced`.
+    """
     saved_start = entry.get("starttime")
     cur_start = read_proc_starttime(tid, proc_root=proc_root)
     if cur_start is None:
@@ -496,22 +586,25 @@ def _restore_single_thread(
     if saved_start is None or cur_start != int(saved_start):
         return "reused"
 
-    attr = build_restore_sched_attr(entry, include_uclamp=syscalls.uclamp_supported)
     try:
+        if forced:
+            attr = build_restore_sched_attr(entry, include_uclamp=syscalls.uclamp_supported)
+        else:
+            attr = build_release_attr(
+                syscalls.sched_getattr(tid), entry, include_uclamp=syscalls.uclamp_supported
+            )
         syscalls.sched_setattr(tid, attr)
     except OSError as exc:
         if exc.errno == errno.ESRCH:
             return "gone"
         return f"error:sched_setattr({tid}): {exc}"
 
-    orig_ioprio = entry.get("ioprio")
-    if orig_ioprio is not None:
-        try:
-            syscalls.ioprio_set(tid, int(orig_ioprio), who=IOPRIO_WHO_PROCESS)
-        except OSError as exc:
-            if exc.errno == errno.ESRCH:
-                return "gone"
-            return f"error:ioprio_set({tid}): {exc}"
+    try:
+        release_ioprio(tid, entry, syscalls)
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return "gone"
+        return f"error:ioprio_set({tid}): {exc}"
 
     return "restored"
 
@@ -578,7 +671,7 @@ def recover_state(
         except (KeyError, TypeError, ValueError):
             tid = -1
         if tid > 0:
-            status = _restore_single_thread(tid, comp, syscalls, proc_root)
+            status = _restore_single_thread(tid, comp, syscalls, proc_root, forced=True)
             if status == "restored":
                 result.compositor_restored = True
             elif status in ("gone", "reused"):

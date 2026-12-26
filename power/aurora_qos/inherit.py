@@ -24,30 +24,21 @@ from .state import (
     DEFAULT_CGROUP_ROOT,
     StateStore,
     build_restore_sched_attr,
+    carries_brake,
     read_cgroup_members,
     read_proc_starttime,
     read_proc_uids,
     read_process_table,
+    release_thread,
 )
 from .syscalls import (
-    IOPRIO_CLASS_BE,
-    IOPRIO_CLASS_IDLE,
-    IOPRIO_WHO_PROCESS,
-    SCHED_BATCH,
     SCHED_FLAG_KEEP_ALL,
-    SCHED_FLAG_RESET_ON_FORK,
     SCHED_FLAG_UTIL_CLAMP_MAX,
     SchedAttr,
     SyscallOps,
-    UCLAMP_MAX_DEFAULT,
-    UCLAMP_MIN_DEFAULT,
     UCLAMP_RESET,
-    ioprio_prio_class,
-    ioprio_prio_value,
 )
 
-TIER3_NICE = 10
-DEFAULT_IOPRIO_BE = ioprio_prio_value(IOPRIO_CLASS_BE, 4)
 # Each round reaches one more generation of what was started during the round before.
 MAX_ROUNDS = 10
 
@@ -57,14 +48,10 @@ def boot_ticks() -> int:
     return int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK"))
 
 
-def looks_demoted(attr: SchedAttr) -> bool:
-    """True for the policy and nice value that Tier 3 sets."""
-    return attr.sched_policy == SCHED_BATCH and attr.sched_nice >= TIER3_NICE
-
-
 def parse_brake(record: dict) -> dict:
     """Return a saved brake record with checked types, or raise if it is damaged."""
-    start, cgroup, baseline = record.get("start"), record.get("cgroup"), dict(record["baseline"])
+    start, cap, cgroup = record.get("start"), record.get("cap"), record.get("cgroup")
+    baseline = dict(record["baseline"])
     if cgroup is not None and not isinstance(cgroup, str):
         raise TypeError(f"cgroup is {cgroup!r}")
     build_restore_sched_attr(baseline)
@@ -76,6 +63,7 @@ def parse_brake(record: dict) -> dict:
         "cgroup": cgroup,
         "own_cgroup": bool(record.get("own_cgroup")),
         "nice": int(record["nice"]),
+        "cap": None if cap is None else int(cap),
         "baseline": baseline,
     }
 
@@ -150,52 +138,23 @@ def own_baseline(attr: SchedAttr, brake: dict) -> dict:
     return {**baseline, "nice": min(attr.sched_nice, int(baseline.get("nice", 0)) + added)}
 
 
-def _release_thread(tid: int, brake: dict, syscalls: SyscallOps) -> bool:
-    """Take the brake from tid. True if there was something to take or tid has ended."""
-    try:
-        attr = syscalls.sched_getattr(tid)
-        if not looks_demoted(attr):
-            return False
-        baseline = own_baseline(attr, brake)
-        changed = False
-        # Policy and nice value last: they are what a child started in between is found by.
-        ioprio = baseline.get("ioprio")
-        ioprio = DEFAULT_IOPRIO_BE if ioprio is None else int(ioprio)
-        current = syscalls.ioprio_get(tid, who=IOPRIO_WHO_PROCESS)
-        if ioprio_prio_class(current) == IOPRIO_CLASS_IDLE and current != ioprio:
-            syscalls.ioprio_set(tid, ioprio, who=IOPRIO_WHO_PROCESS)
-            changed = True
-        wanted = [int(baseline["policy"]), baseline["nice"]]
-        present = [attr.sched_policy, attr.sched_nice]
-        if syscalls.uclamp_supported:
-            wanted += [
-                int(baseline.get("uclamp_min", UCLAMP_MIN_DEFAULT)),
-                int(baseline.get("uclamp_max", UCLAMP_MAX_DEFAULT)),
-            ]
-            present += [attr.sched_util_min, attr.sched_util_max]
-        if present != wanted:
-            restore = build_restore_sched_attr(baseline, include_uclamp=syscalls.uclamp_supported)
-            restore.sched_flags &= ~SCHED_FLAG_RESET_ON_FORK
-            syscalls.sched_setattr(tid, restore)
-            changed = True
-        return changed
-    except OSError as exc:
-        return exc.errno == errno.ESRCH
+def _release(tid: int, brake: dict, syscalls: SyscallOps) -> bool:
+    """Take the brake from tid. True if there was something to take."""
+    attr = syscalls.sched_getattr(tid)
+    if not carries_brake(attr, brake["cap"]):
+        return False
+    return release_thread(tid, attr, own_baseline(attr, brake), syscalls)
 
 
-def _lift_thread_cap(tid: int, _brake: dict, syscalls: SyscallOps) -> bool:
-    """Take only the E-core cap from tid. True if it had one or tid has ended."""
-    try:
-        attr = syscalls.sched_getattr(tid)
-        if not looks_demoted(attr) or attr.sched_util_max >= UCLAMP_MAX_DEFAULT:
-            return False
-        lift = SchedAttr()
-        lift.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MAX
-        lift.sched_util_max = UCLAMP_RESET
-        syscalls.sched_setattr(tid, lift)
-        return True
-    except OSError as exc:
-        return exc.errno == errno.ESRCH
+def _lift_cap(tid: int, brake: dict, syscalls: SyscallOps) -> bool:
+    """Take only the E-core cap from tid. True if it had one."""
+    if brake["cap"] is None or syscalls.sched_getattr(tid).sched_util_max != brake["cap"]:
+        return False
+    lift = SchedAttr()
+    lift.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MAX
+    lift.sched_util_max = UCLAMP_RESET
+    syscalls.sched_setattr(tid, lift)
+    return True
 
 
 def _is_user_process(pid: int, proc_root: str) -> bool:
@@ -250,8 +209,10 @@ def _change_inheritors(
                     started = read_proc_starttime(tid, proc_root=proc_root)
                     if started is None or started < brake["since"]:
                         continue
-                if change(tid, brake, syscalls):
-                    again = True
+                try:
+                    again |= change(tid, brake, syscalls)
+                except OSError as exc:
+                    again |= exc.errno == errno.ESRCH
         return again
 
     # Until it is changed, a process hands the old values on, and one that has ended may have done so:
@@ -263,9 +224,9 @@ def _change_inheritors(
 
 def release_inherited(apps: Mapping[int, dict], state: StateStore, syscalls: SyscallOps, **where) -> None:
     """Take the brake from everything that got it from one of `apps`."""
-    _change_inheritors(_release_thread, apps, state, syscalls, **where)
+    _change_inheritors(_release, apps, state, syscalls, **where)
 
 
 def lift_inherited_cap(apps: Mapping[int, dict], state: StateStore, syscalls: SyscallOps, **where) -> None:
     """Take the E-core cap, and nothing else, from everything that got it from one of `apps`."""
-    _change_inheritors(_lift_thread_cap, apps, state, syscalls, **where)
+    _change_inheritors(_lift_cap, apps, state, syscalls, **where)

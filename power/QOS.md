@@ -42,7 +42,9 @@ as the app itself is free of it.
   one counts.
 - If the app is not among its ancestors any more, its cgroup decides. In a
   cgroup that several apps share, only programs that lost their parent count.
-- What a program added to its nice value itself is kept.
+- What a program added to its nice value itself is kept. So is every value that
+  a thread changed itself while it was demoted or promoted, for example the
+  realtime policy that it gets from `rtkit` to play sound.
 - Processes of root are never touched, so one that a hidden app starts, for
   example through `pkexec`, keeps the values until it ends.
 

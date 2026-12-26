@@ -14,7 +14,6 @@ if str(ROOT / "power") not in sys.path:
 from aurora_qos.adapters.base import DesktopSnapshot, WindowInfo
 from aurora_qos.config import QosConfig
 from aurora_qos.enforcer import (
-    DEFAULT_IOPRIO_BE,
     QosEnforcer,
     TIER_FOCUSED,
     TIER_HIDDEN,
@@ -24,7 +23,7 @@ from aurora_qos.enforcer import (
     is_tier0_pid,
 )
 from aurora_qos.power import PowerState
-from aurora_qos.state import StateStore, recover_state
+from aurora_qos.state import DEFAULT_IOPRIO_BE, StateStore, recover_state
 from aurora_qos.syscalls import (
     IOPRIO_CLASS_BE,
     IOPRIO_CLASS_IDLE,
@@ -1482,6 +1481,154 @@ class InheritedBrakeTests(unittest.TestCase):
         """What a thread does itself, or rtkit for it."""
         for name, value in values.items():
             setattr(self.syscalls.attrs[tid], f"sched_{name}", value)
+
+    def test_realtime_thread_stays_realtime(self):
+        # An app starts to play sound after its thread was recorded, and rtkit makes the thread realtime.
+        ways = {
+            "neutral": lambda: self._show(self.AC, p100=True),
+            "focused": lambda: self._show(self.AC, focused=100, p100=True),
+            "closed": lambda: self._show(self.AC),
+            "stopped": lambda: self.enf.restore_all(),
+            "recover": self._recover,
+        }
+        for before in ("hidden", "focused"):
+            for how, release in ways.items():
+                with self.subTest(before=before, then=how):
+                    self.tearDown()
+                    self.setUp()
+                    self._begin()
+                    self._start(100, 1, at=1000, tids=[100, 190])
+                    self._start(101, 100, tids=[101, 191]) if before == "focused" else None
+                    if before == "hidden":
+                        self._show(p100=False)
+                        self._start(101, 100, tids=[101, 191])
+                    else:
+                        self._show(self.AC, focused=100, p100=True)
+                        self.assertGreater(self.syscalls.attrs[190].sched_util_min, 0)
+                    for tid in (190, 191):
+                        self._change(tid, policy=SCHED_RR, priority=20, nice=0, flags=SCHED_FLAG_RESET_ON_FORK)
+                    release()
+                    for tid in (190, 191):
+                        attr = self.syscalls.attrs[tid]
+                        self.assertEqual((attr.sched_policy, attr.sched_priority), (SCHED_RR, 20), tid)
+                        self.assertEqual(attr.sched_flags, SCHED_FLAG_RESET_ON_FORK)
+                        self.assertEqual(attr.sched_util_max, 1024, tid)
+                        self.assertEqual(self.syscalls.ioprios[tid], DEFAULT_IOPRIO_BE, tid)
+                        if how != "focused":
+                            self.assertEqual(attr.sched_util_min, 0, tid)
+
+    def test_values_that_a_thread_chose_itself_stay(self):
+        ways = {
+            "neutral": lambda: self._show(self.AC, p100=True),
+            "focused": lambda: self._show(self.AC, focused=100, p100=True),
+            "stopped": lambda: self.enf.restore_all(),
+            "recover": self._recover,
+        }
+        for how, release in ways.items():
+            with self.subTest(how):
+                self.tearDown()
+                self.setUp()
+                self._begin()
+                self._start(100, 1, at=1000, tids=[100, 190, 191])
+                self._show(p100=False)
+                self._start(101, 100, tids=[101, 192, 193])
+                for urgent, plain in ((190, 191), (192, 193)):
+                    # High priority from rtkit, and a pool that asks for the normal policy.
+                    self._change(urgent, policy=SCHED_NORMAL, nice=-11, flags=SCHED_FLAG_RESET_ON_FORK)
+                    self._change(plain, policy=SCHED_NORMAL, flags=SCHED_FLAG_RESET_ON_FORK)
+                self._add_thread(101, 194)
+                self._change(194, policy=SCHED_IDLE)
+                release()
+                self._assert_released(100, 101, 191, 193)
+                self._assert_released(190, 192, nice=-11)
+                for tid in (190, 191, 192, 193):
+                    self.assertEqual(self.syscalls.attrs[tid].sched_flags, SCHED_FLAG_RESET_ON_FORK)
+                self.assertEqual(self.syscalls.attrs[194].sched_policy, SCHED_IDLE)
+                self.assertEqual(self.syscalls.attrs[194].sched_nice, 0)
+                self.assertEqual(self.syscalls.attrs[194].sched_util_max, 1024)
+
+    def test_nice_value_chosen_while_focused_stays(self):
+        self._begin()
+        self._start(100, 1, at=1000, tids=[100, 190])
+        self._show(self.AC, focused=100, p100=True)
+        self._change(190, nice=12)
+        self.syscalls.ioprios[190] = self.IDLE
+        # Unplugged: the clamp changes, and nothing else.
+        self._show(focused=100, p100=True)
+        self.assertEqual(self.syscalls.attrs[190].sched_nice, 12)
+        self.assertEqual(self.syscalls.ioprios[190], self.IDLE)
+        # A new worker that chose the background itself.
+        self._add_thread(100, 192)
+        self._change(192, policy=SCHED_BATCH, nice=15)
+        self._show(focused=100, p100=True)
+        # And one that has only the clamp of its creator, right before the focus goes.
+        self._add_thread(100, 191)
+        self.assertGreater(self.syscalls.attrs[191].sched_util_min, 0)
+        self._show(self.AC, p100=True)
+        self.assertEqual(self.syscalls.attrs[192].sched_policy, SCHED_BATCH)
+        self.assertEqual(self.syscalls.attrs[192].sched_nice, 15)
+        self.assertEqual(self.syscalls.ioprios[190], self.IDLE)
+        self.assertEqual(self.syscalls.attrs[190].sched_util_min, 0)
+        self.assertEqual(self.syscalls.attrs[191].sched_util_min, 0)
+        self.syscalls.ioprios[190] = DEFAULT_IOPRIO_BE
+        self._assert_released(100)
+        self._assert_released(190, nice=12)
+        # From the focus straight to a hidden window.
+        self._show(self.AC, focused=100, p100=True)
+        self._change(100, nice=3)
+        self._show(p100=False)
+        self._assert_braked(100, 190)
+        self._show(p100=True)
+        self._assert_released(100, nice=3)
+        self._assert_released(190, nice=12)
+
+    def test_own_clamp_comes_back_after_the_focus(self):
+        for power in (self.AC, PowerState("power-saver", on_ac=False)):
+            with self.subTest(power=power):
+                self.tearDown()
+                self.setUp()
+                self._begin()
+                self._start(100, 1, at=1000, umin=100, umax=800)
+                self._show(self.AC, focused=100, p100=True)
+                self.assertEqual(self.syscalls.attrs[100].sched_util_min, 256)
+                self._show(power, focused=100, p100=True)
+                self._show(power, p100=True)
+                attr = self.syscalls.attrs[100]
+                self.assertEqual((attr.sched_util_min, attr.sched_util_max), (100, 800))
+
+    def test_recover_takes_the_realtime_policy_from_the_compositor(self):
+        # Here it was the service that set it.
+        self._begin()
+        self._start(100, 1, at=1000)
+        self.state.record_compositor(100, 100, 1000, self.syscalls.attrs[100].clone(), "/usr/bin/Hyprland")
+        self._change(100, policy=SCHED_RR, priority=1)
+        self.assertTrue(self._recover().compositor_restored)
+        self.assertEqual(self.syscalls.attrs[100].sched_policy, SCHED_NORMAL)
+
+    def test_app_that_runs_in_the_background_on_purpose_keeps_that_with_the_focus(self):
+        for power in (self.AC, PowerState("power-saver", on_ac=False)):
+            with self.subTest(power=power):
+                self.tearDown()
+                self.setUp()
+                self._begin()
+                self._start(100, 1, at=1000, tids=[100, 190], nice=12, policy=SCHED_BATCH, ioprio=self.IDLE)
+                for focused in (100, None, 100):
+                    self._show(power, focused=focused, p100=True)
+                    self._assert_braked(100, 190)
+                    self.assertEqual(self.syscalls.attrs[100].sched_nice, 12)
+
+    def test_thread_that_gets_realtime_while_hidden_loses_the_cap(self):
+        self._begin()
+        self._start(100, 1, at=1000)
+        self._show(p100=False)
+        self._add_thread(100, 190)
+        self._change(190, policy=SCHED_FIFO, priority=20, nice=0)
+        self.assertLess(self.syscalls.attrs[190].sched_util_max, 1024)
+        self._show(p100=False)
+        self._assert_braked(100)
+        self.assertEqual(self.syscalls.attrs[190].sched_policy, SCHED_FIFO)
+        self.assertEqual(self.syscalls.attrs[190].sched_util_max, 1024)
+        self.assertEqual(self.syscalls.ioprios[190], DEFAULT_IOPRIO_BE)
 
     def test_program_shown_next_to_the_hidden_app_in_a_shared_cgroup(self):
         # The daemon is from 100, which is still hidden, and not from 110.
