@@ -25,7 +25,7 @@ highest-priority / lowest-numbered tier always wins):
 | --- | --- | --- |
 | **Tier 0 (Hard Shield)** | Kernel threads, `systemd`, D-Bus, PipeWire, WirePlumber, portals, display compositors, `aurora-*` (including 15-char truncated `/proc/<pid>/comm` names), and any thread running `SCHED_FIFO` / `SCHED_RR` / `SCHED_DEADLINE` / `SCHED_IDLE` / `SCHED_EXT` | Never modified or demoted. |
 | **Tier 1 (Focused)** | Active focused window (or active interactive `app-*.scope` in fallback mode) | Immediate (`< 5 ms`) promotion: `cpu.weight=200`, `io.weight=default 200`, ancestor-guarded `memory.low` (restoring the saved original on exit), and `uclamp.min` (`256` on AC, `128` on battery, **`0` in `power-saver`**). |
-| **Tier 2 (Neutral)** | Non-focused visible windows, pinned/sticky windows, active audio streams (native PipeWire clients via `pipewire.sec.pid`, PulseAudio clients via `application.process.id`, both resolved to the host process for Flatpak and other sandboxes), and all non-focused apps when the adapter lacks visibility data | Restored to original scheduler, I/O, and cgroup baselines. |
+| **Tier 2 (Neutral)** | Non-focused visible windows, pinned/sticky windows, active audio streams (native PipeWire clients via `pipewire.sec.pid`, PulseAudio clients via `application.process.id`, both resolved to the host process for Flatpak and other sandboxes), and all non-focused apps when the adapter lacks visibility data | Restored to original scheduler, I/O, and cgroup baselines, together with the programs that a hidden app started and that inherited its demotion. |
 | **Tier 3 (Hidden)** | Unfocused, non-visible, non-pinned, non-audio windows **only** when `has_visibility=True`, after a **1.5 s grace period** | Work-conserving demotion: `SCHED_BATCH`, `nice >= 10`, `IOPRIO_CLASS_IDLE`, `cpu.weight=20`, `io.weight=default 20`. Applies smart E-core `uclamp.max` **only** when the foreground is busy or on battery, exempting hidden terminals on AC power (`terminal_ac_exempt = on`) and skipping cgroup `cpu.uclamp.max` whenever any member thread is RT/DEADLINE. |
 
 Every Tier-3 thread receives a live `sched_getattr` recheck immediately before
@@ -155,7 +155,8 @@ unconfined service domain until a dedicated `aurora_qos_t` policy is added.
   ```
   `ExecStopPost=-/usr/libexec/aurora/aurora-qos --recover` restores every
   modified thread, compositor, and cgroup attribute back to its recorded
-  original value automatically. You can also run recovery manually at any time:
+  original value automatically, and takes the demotion from programs that a
+  hidden app started meanwhile. You can also run recovery manually at any time:
   ```sh
   sudo /usr/libexec/aurora/aurora-qos --recover
   ```

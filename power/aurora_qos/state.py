@@ -52,6 +52,37 @@ def read_proc_starttime(tid: int, proc_root: str = "/proc") -> int | None:
         return None
 
 
+def read_process_table(proc_root: str = "/proc") -> dict[int, tuple[int, int]]:
+    """Map every process to (parent, start time in clock ticks since boot)."""
+    table: dict[int, tuple[int, int]] = {}
+    try:
+        names = os.listdir(proc_root)
+    except OSError:
+        return table
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc_root, name, "stat"), encoding="utf-8", errors="replace") as fh:
+                fields = fh.read().rpartition(")")[2].split()
+            table[int(name)] = (int(fields[1]), int(fields[19]))
+        except (OSError, ValueError, IndexError):
+            continue
+    return table
+
+
+def read_cgroup_members(cg_dir: str) -> set[int]:
+    """Return the processes in cg_dir and in every cgroup below it."""
+    pids: set[int] = set()
+    for root, _dirs, _files in os.walk(cg_dir, followlinks=False):
+        try:
+            with open(os.path.join(root, "cgroup.procs"), encoding="utf-8") as fh:
+                pids.update(int(line) for line in fh if line.strip().isdigit())
+        except OSError:
+            continue
+    return pids
+
+
 def read_proc_uids(pid: int, proc_root: str = "/proc") -> tuple[int, int] | None:
     """Return (real_uid, effective_uid) from /proc/<pid>/status, or None."""
     if pid <= 0:
@@ -205,6 +236,7 @@ class StateStore:
         self.path = path
         self.threads: dict[str, dict] = {}
         self.cgroups: dict[str, dict[str, str]] = {}
+        self.brakes: dict[str, dict] = {}
         self.compositor: dict | None = None
         self.dirty: bool = False
 
@@ -220,11 +252,13 @@ class StateStore:
             return False
         threads = data.get("threads")
         cgroups = data.get("cgroups")
+        brakes = data.get("brakes")
         compositor = data.get("compositor")
         self.threads = dict(threads) if isinstance(threads, dict) else {}
         self.cgroups = {
             k: dict(v) for k, v in cgroups.items() if isinstance(k, str) and isinstance(v, dict)
         } if isinstance(cgroups, dict) else {}
+        self.brakes = dict(brakes) if isinstance(brakes, dict) else {}
         self.compositor = dict(compositor) if isinstance(compositor, dict) else None
         self.dirty = False
         return True
@@ -286,6 +320,21 @@ class StateStore:
         if self.threads.pop(str(tid), None) is not None:
             self.dirty = True
 
+    def record_brake(self, pid: int, since: int, cgroup: str | None, nice: int, baseline: dict) -> None:
+        """Remember when and how a hidden app was demoted, for the processes it starts from now on."""
+        if str(pid) not in self.brakes:
+            self.brakes[str(pid)] = {
+                "since": since,
+                "cgroup": cgroup,
+                "nice": nice,
+                "baseline": dict(baseline),
+            }
+            self.dirty = True
+
+    def forget_brake(self, pid: int) -> None:
+        if self.brakes.pop(str(pid), None) is not None:
+            self.dirty = True
+
     def record_cgroup_attr(self, cgroup_dir: str, attr_name: str, original_value: str) -> None:
         entry = self.cgroups.setdefault(cgroup_dir, {})
         if attr_name not in entry:
@@ -342,7 +391,7 @@ class StateStore:
             self.dirty = True
 
     def is_empty(self) -> bool:
-        return not self.threads and not self.cgroups and self.compositor is None
+        return not self.threads and not self.cgroups and not self.brakes and self.compositor is None
 
     def flush(self, force: bool = False) -> bool:
         if not self.dirty and not force:
@@ -351,6 +400,7 @@ class StateStore:
             "version": STATE_VERSION,
             "threads": self.threads,
             "cgroups": self.cgroups,
+            "brakes": self.brakes,
             "compositor": self.compositor,
         }
         _atomic_write_json(self.path, payload)
@@ -360,6 +410,7 @@ class StateStore:
     def clear_file(self) -> None:
         self.threads.clear()
         self.cgroups.clear()
+        self.brakes.clear()
         self.compositor = None
         self.dirty = False
         try:
@@ -478,6 +529,20 @@ def recover_state(
             result.errors.append(status)
             retained_threads[key] = entry
 
+    from .inherit import release_inherited
+
+    # What still carries the brake and has no record left inherited it.
+    store.threads = retained_threads
+    try:
+        release_inherited(
+            [(int(pid), brake.get("cgroup"), brake) for pid, brake in store.brakes.items()],
+            store,
+            syscalls,
+            proc_root=proc_root,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        result.errors.append(f"inherited brakes: {exc!r}")
+
     retained_compositor: dict | None = None
     if store.compositor is not None:
         comp = store.compositor
@@ -528,7 +593,7 @@ def recover_state(
         if kept_attrs:
             retained_cgroups[cg_dir] = kept_attrs
 
-    store.threads = retained_threads
+    store.brakes = {}
     store.cgroups = retained_cgroups
     store.compositor = retained_compositor
 

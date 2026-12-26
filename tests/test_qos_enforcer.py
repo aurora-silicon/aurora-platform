@@ -133,6 +133,7 @@ def _make_fake_proc(
     tids=None,
     uid: int = 1000,
     euid: int | None = None,
+    ppid: int = 0,
 ):
     eff = uid if euid is None else euid
     pdir = proc_root / str(pid)
@@ -142,7 +143,7 @@ def _make_fake_proc(
     (pdir / "cgroup").write_text(f"0::{cgroup_rel}\n", encoding="utf-8")
     (pdir / "status").write_text(f"Name:\t{comm}\nUid:\t{uid}\t{eff}\t{eff}\t{eff}\n", encoding="utf-8")
     # /proc/<pid>/stat: pid (comm) state + 18 fields + starttime (field 22 = index 19 after ')')
-    stat_fields = ["S"] + ["0"] * 18 + [str(starttime)] + ["0"] * 10
+    stat_fields = ["S", str(ppid)] + ["0"] * 17 + [str(starttime)] + ["0"] * 10
     stat_line = f"{pid} ({comm}) " + " ".join(stat_fields) + "\n"
     (pdir / "stat").write_text(stat_line, encoding="utf-8")
     for tid in (tids or [pid]):
@@ -497,6 +498,135 @@ class EnforcerTests(unittest.TestCase):
         enf.apply(snap_focus, PowerState("power-saver", on_ac=False), now=5.0)
         self.assertEqual(self.syscalls.attrs[6103].sched_util_min, 0)
         self.assertEqual(self.syscalls.attrs[6104].sched_util_min, 0)
+
+    def _hidden_app_with_children(self):
+        """App 100 was hidden at tick 2000 and has started programs since then."""
+        idle = ioprio_prio_value(IOPRIO_CLASS_IDLE, 0)
+        app_cg = "user.slice/user-1000.slice/app.slice/app-term-1.scope"
+        own_cg = "user.slice/user-1000.slice/app.slice/app-game-2.scope"
+        _make_app_cgroup(self.cg, app_cg, [100])
+        _make_app_cgroup(self.cg, own_cg, [])
+        enf = QosEnforcer(
+            QosConfig(),
+            self.topo,
+            self.syscalls,
+            self.state,
+            proc_root=str(self.proc),
+            cgroup_root=str(self.cg),
+            demotion_grace_seconds=0.0,
+            foreground_busy_fn=lambda _pids: False,
+            session_uid=1000,
+            boot_ticks_fn=lambda: 2000,
+        )
+
+        def start(pid, starttime, ppid, cgroup=app_cg, tids=None, nice=None):
+            _make_fake_proc(
+                self.proc, pid, comm=f"p{pid}", starttime=starttime, cgroup_rel="/" + cgroup, tids=tids, ppid=ppid
+            )
+            procs = self.cg / cgroup / "cgroup.procs"
+            procs.write_text(procs.read_text() + f"{pid}\n", encoding="utf-8")
+            for tid in tids or [pid]:
+                self.syscalls.init_thread(tid, ioprio=DEFAULT_IOPRIO_BE)
+                if nice is not None:
+                    self.syscalls.init_thread(tid, policy=SCHED_BATCH, nice=nice, umax=520, ioprio=idle)
+
+        start(100, 1000, 1)
+        # The user asked for these values before the app was hidden.
+        start(103, 1500, 100, nice=10)
+        enf.apply(self._windows(app=False), PowerState(on_ac=False), now=1.0)
+        self.assertEqual(self.syscalls.attrs[100].sched_policy, SCHED_BATCH)
+
+        start(101, 2500, 100, tids=[101, 201], nice=10)
+        start(102, 2500, 101, nice=15)
+        # Detached from the app, only the cgroup still tells where it comes from.
+        start(104, 2600, 1, nice=10)
+        # Moved to a scope of its own by the launcher, with a helper process.
+        start(110, 2700, 100, cgroup=own_cg, nice=10)
+        start(111, 2700, 110, cgroup=own_cg, nice=10)
+        return enf
+
+    @staticmethod
+    def _windows(app, game=None):
+        windows = [WindowInfo("1", 100, "term", focused=False, visible=app)]
+        if game is not None:
+            windows.append(WindowInfo("2", 110, "game", focused=False, visible=game))
+        return DesktopSnapshot("test", 10, "Hyprland", tuple(windows), has_visibility=True)
+
+    def _assert_braked(self, *tids):
+        for tid in tids:
+            self.assertEqual(self.syscalls.attrs[tid].sched_policy, SCHED_BATCH, tid)
+            self.assertEqual(ioprio_prio_class(self.syscalls.ioprios[tid]), IOPRIO_CLASS_IDLE, tid)
+
+    def _assert_released(self, *tids, nice=0):
+        for tid in tids:
+            attr = self.syscalls.attrs[tid]
+            self.assertEqual(attr.sched_policy, SCHED_NORMAL, tid)
+            self.assertEqual(attr.sched_nice, nice, tid)
+            self.assertEqual(attr.sched_util_max, 1024, tid)
+            self.assertEqual(self.syscalls.ioprios[tid], DEFAULT_IOPRIO_BE, tid)
+
+    def test_programs_started_by_a_hidden_app_lose_the_brake_with_it(self):
+        on_battery = PowerState(on_ac=False)
+        shown = {
+            "visible": lambda enf: enf.apply(self._windows(app=True), on_battery, now=2.0),
+            "focused": lambda enf: enf.apply(
+                DesktopSnapshot(
+                    "test", 10, "Hyprland",
+                    (WindowInfo("1", 100, "term", focused=True, visible=True),), has_visibility=True,
+                ),
+                on_battery, now=2.0,
+            ),
+            "window closed": lambda enf: enf.apply(
+                DesktopSnapshot("test", 10, "Hyprland", (), has_visibility=True), on_battery, now=2.0
+            ),
+            "service stopped": lambda enf: enf.restore_all(),
+        }
+        for how, show in shown.items():
+            with self.subTest(how):
+                self.tearDown()
+                self.setUp()
+                enf = self._hidden_app_with_children()
+                self._assert_braked(101, 201, 102, 104, 110, 111)
+                show(enf)
+                self._assert_released(101, 201, 104, 110, 111)
+                # What a program added itself stays.
+                self._assert_released(102, nice=5)
+                self._assert_braked(103)
+                self.assertEqual(self.state.brakes, {})
+
+    def test_programs_started_by_a_hidden_app_are_released_by_recover(self):
+        enf = self._hidden_app_with_children()
+        self.state.flush(force=True)
+        del enf
+        result = recover_state(
+            self.state.path, syscalls=self.syscalls, proc_root=str(self.proc), cgroup_root=str(self.cg)
+        )
+        self.assertTrue(result.clean, result.errors)
+        self.assertEqual(result.errors, [])
+        self._assert_released(100, 101, 201, 104, 110, 111)
+        self._assert_released(102, nice=5)
+        self._assert_braked(103)
+        self.assertFalse(os.path.exists(self.state.path))
+
+    def test_program_with_its_own_window_is_judged_by_that_window(self):
+        on_battery = PowerState(on_ac=False)
+        enf = self._hidden_app_with_children()
+
+        # Its window is visible while the app that started it stays hidden.
+        enf.apply(self._windows(app=False, game=True), on_battery, now=2.0)
+        self._assert_released(110, 111)
+        self._assert_braked(100, 101, 104)
+
+        # Hidden on its own account it keeps the brake when the app comes back.
+        self.tearDown()
+        self.setUp()
+        enf = self._hidden_app_with_children()
+        enf.apply(self._windows(app=False, game=False), on_battery, now=2.0)
+        enf.apply(self._windows(app=True, game=False), on_battery, now=3.0)
+        self._assert_released(100, 101, 104)
+        self._assert_braked(110, 111)
+        enf.apply(self._windows(app=True, game=True), on_battery, now=4.0)
+        self._assert_released(110, 111)
 
     def test_strict_uid_and_cgroup_ownership_rejects_root_and_foreign_users(self):
         rel_user = "/user.slice/user-1000.slice/app.slice/app-ok.scope"
