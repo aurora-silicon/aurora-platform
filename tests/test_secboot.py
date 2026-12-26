@@ -295,6 +295,72 @@ class CmdlineTests(TempCase):
         self.assertEqual(fx.run('uki').returncode, 2)
         self.assertEqual(fx.run('frobnicate').returncode, 2)
 
+    def test_installed_cmdline_derived_from_fstab_and_grub_defaults(self):
+        fx = self.fixture()
+        (fx.root / 'etc/kernel/cmdline').unlink()
+        (fx.root / 'etc/selinux/config').unlink()
+        inst = '11111111-2222-3333-4444-555555555555'
+        stale = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        (fx.root / 'proc/cmdline').write_text(f'BOOT_IMAGE=/vmlinuz root=UUID={stale} rw quiet\n')
+        (fx.root / 'etc/fstab').write_text(
+            f'# root\nUUID={inst} / btrfs rw,relatime,subvol=/root 0 0\n'
+        )
+        grub_d = fx.root / 'etc/default/grub.d'
+        grub_d.mkdir(parents=True)
+        (fx.root / 'etc/default/grub').write_text(
+            'GRUB_CMDLINE_LINUX="rd.luks.name=9999=root"\n'
+            'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"\n'
+        )
+        (grub_d / '50-aurora-user4k.cfg').write_text(
+            'GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX:+$GRUB_CMDLINE_LINUX }user4k=on"\n'
+        )
+        r = fx.run('cmdline')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            r.stdout,
+            f'root=UUID={inst} rw rootflags=subvol=root rd.luks.name=9999=root user4k=on '
+            f'quiet splash security=apparmor aurora.vendorfw=none lockdown=integrity{SECURE}\n',
+        )
+        self.assertNotIn(stale, r.stdout)
+        # Broken GRUB drop-in refuses instead of silently falling back to /proc/cmdline.
+        (grub_d / '99-broken.cfg').write_text('GRUB_CMDLINE_LINUX="unclosed\n')
+        bad = fx.run('cmdline')
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn('GRUB command-line defaults', bad.stderr)
+
+    def test_cmdline_refuses_mismatched_fstab_root_and_stale_install_ids(self):
+        fx = self.fixture()
+        inst = '11111111-2222-3333-4444-555555555555'
+        stale = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        (fx.root / 'etc/fstab').write_text(f'UUID={inst} / ext4 defaults 0 1\n')
+        (fx.root / 'etc/kernel/cmdline').write_text(f'root=UUID={stale} ro quiet\n')
+        r = fx.run('cmdline')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(inst, r.stderr)
+        (fx.root / 'etc/kernel/cmdline').write_text('ro quiet\n')
+        r = fx.run('cmdline')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('no root=', r.stderr)
+        (fx.root / 'etc/kernel/cmdline').write_text(f'root=UUID={inst} ro quiet\n')
+        self.assertEqual(fx.run('cmdline').returncode, 0)
+        # Even without /etc/fstab, install-ids catches stale image_root_uuid in /proc/cmdline.
+        (fx.root / 'etc/fstab').unlink()
+        (fx.root / 'etc/kernel/cmdline').unlink()
+        ids = fx.esp / 'Aurora/install-ids'
+        ids.parent.mkdir(parents=True, exist_ok=True)
+        ids.write_text(f'image_root_uuid={stale}\nroot_uuid={inst}\n')
+        (fx.root / 'proc/cmdline').write_text(f'root=UUID={stale} rw quiet\n')
+        r = fx.run('cmdline')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('image_root_uuid', r.stderr)
+        # Explicit --cmdline-file override (e.g. NixOS / image builder) is still honored.
+        (fx.root / 'etc/fstab').write_text(f'UUID={inst} / ext4 defaults 0 1\n')
+        (fx.root / 'tmp').mkdir(exist_ok=True)
+        (fx.root / 'tmp/custom').write_text(f'root=UUID={stale} ro\n')
+        fx.run('keys', 'create').check_returncode()
+        r = fx.run('uki', 'build', KVER, '--cmdline-file', '/tmp/custom', '--output', '/tmp/override.efi')
+        self.assertEqual(r.returncode, 0, r.stderr)
+
 
 class KeyTests(TempCase):
     def test_ed25519_rfc8032_vector(self):
@@ -1253,6 +1319,63 @@ class SecurePathTests(TempCase):
         (efivars / f'SecureBoot-{sb.EFI_GLOBAL}').write_bytes(b'\x06\0\0\0\x00')
         self.assertIn('first gap: UEFI Secure Boot', fx.run('status').stdout)
 
+    def test_disable_and_status_guard_unsigned_loader_under_enforcing_stage2(self):
+        fx = self.ready()
+        shim = (fx.esp / sb.BOOT_LOADER).read_bytes()
+        fx.run('enable').check_returncode()
+        uki_bytes = (fx.esp / sb.BOOT_LOADER).read_bytes()
+        (fx.root / 'tmp').mkdir(exist_ok=True)
+        fx.run('seed', '-o', '/tmp/seed.var').check_returncode()
+        seed = (fx.root / 'tmp/seed.var').read_bytes()
+        seeded_raw = sb.fill_uboot_seed(stage2_image(), seed)
+        seeded_enforced = sb.fill_uboot_seed(enforcing_image(), seed)
+        s2_dir = fx.esp / 'm1n1'
+        s2_dir.mkdir(parents=True, exist_ok=True)
+        efivars = fx.root / 'sys/firmware/efi/efivars'
+        efivars.mkdir(parents=True, exist_ok=True)
+        sb_var = efivars / f'SecureBoot-{sb.EFI_GLOBAL}'
+        # Case 1: live UEFI SecureBoot=1 with seeded Stage 2; Case 2: dev Stage 1 (SecureBoot=0)
+        # with an enforcing Stage 2 owner descriptor on the ESP.
+        for label, s2_bytes, sb_val in (
+            ('live-secureboot', seeded_raw, b'\x06\0\0\0\x01'),
+            ('enforced-stage2', seeded_enforced, b'\x06\0\0\0\x00'),
+        ):
+            with self.subTest(case=label):
+                (s2_dir / 'boot.bin').write_bytes(s2_bytes)
+                sb_var.write_bytes(sb_val)
+                (fx.esp / sb.BOOT_LOADER).write_bytes(uki_bytes)
+                (fx.esp / sb.SAVED_LOADER).write_bytes(shim)
+                fx.write_conf('owner', 'SECURE_PATH=yes\n')
+                r = fx.run('disable')
+                self.assertEqual(r.returncode, 1)
+                self.assertIn('enforces UEFI Secure Boot', r.stderr)
+                self.assertIn('loop', r.stderr)
+                self.assertEqual((fx.esp / sb.BOOT_LOADER).read_bytes(), uki_bytes)
+                self.assertEqual((fx.esp / sb.SAVED_LOADER).read_bytes(), shim)
+                self.assertIn('SECURE_PATH=yes', fx.conf())
+                st_ok = json.loads(fx.run('status', '--json').stdout)
+                self.assertFalse(st_ok['enforcing_loader_unverified'])
+                # Unsigned loader in BOOTAA64.EFI: disable refuses and status warns loudly.
+                (fx.esp / sb.BOOT_LOADER).write_bytes(shim)
+                r2 = fx.run('disable')
+                self.assertEqual(r2.returncode, 1)
+                self.assertIn('enforces UEFI Secure Boot', r2.stderr)
+                st_bad = json.loads(fx.run('status', '--json').stdout)
+                self.assertTrue(st_bad['enforcing_loader_unverified'])
+                self.assertIn('loop', st_bad['first_gap'])
+                txt = fx.run('status').stdout
+                self.assertIn('warning: committed enforcing Stage 2', txt)
+        # Once an unseeded Stage 2 is restored and SecureBoot=0, disable works normally.
+        (s2_dir / 'boot.bin').write_bytes(stage2_image())
+        sb_var.write_bytes(b'\x06\0\0\0\x00')
+        (fx.esp / sb.BOOT_LOADER).write_bytes(uki_bytes)
+        (fx.esp / sb.SAVED_LOADER).write_bytes(shim)
+        fx.write_conf('owner', 'SECURE_PATH=yes\n')
+        r_ok = fx.run('disable')
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertEqual((fx.esp / sb.BOOT_LOADER).read_bytes(), shim)
+        self.assertIn('SECURE_PATH=no', fx.conf())
+
 
 class ImageBuilderTests(TempCase):
     """The options an image builder (the NixOS module) passes."""
@@ -1650,6 +1773,32 @@ class HookTests(TempCase):
         r = self.plugin(fx, 'remove', KVER)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((fx.esp / sb.BOOT_LOADER).read_bytes(), fx.uki(OLD).read_bytes())
+
+    def test_hook_derives_installed_cmdline_when_etc_kernel_cmdline_is_absent(self):
+        fx = self.fixture()
+        (fx.root / 'etc/kernel/cmdline').unlink()
+        (fx.root / 'etc/selinux/config').unlink()
+        inst = '11111111-2222-3333-4444-555555555555'
+        stale = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        (fx.root / 'proc/cmdline').write_text(f'root=UUID={stale} rw quiet\n')
+        (fx.root / 'etc/fstab').write_text(f'UUID={inst} / btrfs rw,subvol=root 0 0\n')
+        grub_d = fx.root / 'etc/default/grub.d'
+        grub_d.mkdir(parents=True)
+        (fx.root / 'etc/default/grub').write_text('GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n')
+        (grub_d / '50-aurora-user4k.cfg').write_text(
+            'GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX:+$GRUB_CMDLINE_LINUX }user4k=on"\n'
+        )
+        fx.run('keys', 'create').check_returncode()
+        r = fx.run('hook', 'add', KVER, '--image', f'/usr/lib/modules/{KVER}/vmlinuz',
+                   '--initrd', f'/boot/initramfs-{KVER}.img')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        args = fx.calls('ukify')[-1]
+        built_cmd = args[args.index('--cmdline') + 1]
+        self.assertIn(f'root=UUID={inst}', built_cmd)
+        self.assertIn('rootflags=subvol=root', built_cmd)
+        self.assertIn('user4k=on', built_cmd)
+        self.assertIn('security=apparmor', built_cmd)
+        self.assertNotIn(stale, built_cmd)
 
     def root_store(self):
         fx = self.fixture(extra_conf='UKI_STORE=root\n')
@@ -2440,6 +2589,28 @@ class Stage1Tests(TempCase):
         r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(sb.uboot_seed_state((fx.root / 'out.bin').read_bytes()), 'empty')
+
+    def test_stage2_update_refuses_unsigned_loader_when_stage2_enforces_under_dev_stage1(self):
+        fx = self.ready()
+        self.record(fx, policy='audit')
+        fx.run('keys', 'create').check_returncode()
+        efivars = fx.root / 'sys/firmware/efi/efivars'
+        efivars.mkdir(parents=True, exist_ok=True)
+        (efivars / f'SecureBoot-{sb.EFI_GLOBAL}').write_bytes(b'\x06\0\0\0\x01')
+        (fx.root / 'in.bin').write_bytes(stage2_image())
+        dst = fx.root / 'out.bin'
+        # Unsigned shim in BOOTAA64.EFI must be refused by stage2 sign and stage2 hook.
+        for argv in (('stage2', 'sign'), ('stage2', 'hook', '/in.bin', '/out.bin')):
+            r = fx.run(*argv)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn('BOOTAA64.EFI', r.stderr)
+            self.assertIn('boot loop', r.stderr)
+        self.assertFalse(dst.exists())
+        # Once a signed UKI is enabled in BOOTAA64.EFI, signing succeeds.
+        fx.run('uki', 'build', KVER).check_returncode()
+        fx.run('enable').check_returncode()
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 0)
+        self.assertEqual(fx.run('stage2', 'hook', '/in.bin', '/out.bin').returncode, 0)
 
     def payload_owner(self):
         fx = self.ready()
