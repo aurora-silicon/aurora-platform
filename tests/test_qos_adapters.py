@@ -124,6 +124,7 @@ class HyprlandAdapterTests(unittest.TestCase):
 
             stop = threading.Event()
             evt_clients = []
+            evt_connected = threading.Event()
 
             def serve_cmd():
                 cmd_srv.settimeout(0.1)
@@ -157,6 +158,7 @@ class HyprlandAdapterTests(unittest.TestCase):
                     except OSError:
                         break
                     evt_clients.append(conn)
+                    evt_connected.set()
 
             t1 = threading.Thread(target=serve_cmd, daemon=True)
             t2 = threading.Thread(target=serve_evt, daemon=True)
@@ -191,7 +193,8 @@ class HyprlandAdapterTests(unittest.TestCase):
                 self.assertFalse(by_pid[1002].visible)
                 self.assertTrue(by_pid[1003].pinned and by_pid[1003].visible)
 
-                # Send focus change event over .socket2.sock.
+                # Send focus change event over .socket2.sock, once the server thread has accepted it.
+                self.assertTrue(evt_connected.wait(5.0))
                 evt_clients[0].sendall(b"activewindowv2>>0x2\n")
                 self.assertTrue(adapter.poll_events(timeout=0.5))
                 adapter.close()
