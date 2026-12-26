@@ -747,7 +747,52 @@ def grub_default_cmdline(sysobj, fstab_info):
     return ' '.join(parts)
 
 
-def check_installed_root(sysobj, cfg, tokens, origin):
+def _dev_identity(sysobj, spec):
+    """Resolve a root=/fstab device spec under sysobj to a comparable identity, or None."""
+    if not hasattr(sysobj, 'path') or not spec:
+        return None
+    upper = spec.upper()
+    candidates = []
+    for prefix, by_dir in (
+        ('UUID=', '/dev/disk/by-uuid/'),
+        ('PARTUUID=', '/dev/disk/by-partuuid/'),
+        ('LABEL=', '/dev/disk/by-label/'),
+        ('PARTLABEL=', '/dev/disk/by-partlabel/'),
+    ):
+        if upper.startswith(prefix):
+            val = spec.split('=', 1)[1].strip()
+            if not val or '/' in val or val in ('.', '..'):
+                return None
+            candidates.append(by_dir + val)
+            if prefix in ('UUID=', 'PARTUUID=') and val.lower() != val:
+                candidates.append(by_dir + val.lower())
+            break
+    else:
+        if spec.startswith('/'):
+            candidates.append(spec)
+        else:
+            return None
+    for rel in candidates:
+        p = sysobj.path(rel)
+        seen = 0
+        while os.path.islink(p) and seen < 16:
+            target = os.readlink(p)
+            if os.path.isabs(target):
+                p = sysobj.path(target)
+            else:
+                p = os.path.normpath(os.path.join(os.path.dirname(p), target))
+            seen += 1
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if stat.S_ISBLK(st.st_mode):
+            return ('blk', st.st_rdev)
+        return ('file', st.st_dev, st.st_ino)
+    return None
+
+
+def check_installed_root(sysobj, cfg, tokens, origin, warnings):
     """Refuse a command line whose root= disagrees with the installed /etc/fstab or install-ids."""
     root_vals = [t.strip('"').split('=', 1)[1] for t in tokens if t.strip('"').startswith('root=')]
     last_root = root_vals[-1] if root_vals else None
@@ -757,9 +802,21 @@ def check_installed_root(sysobj, cfg, tokens, origin):
         if last_root is None:
             raise Refusal(f'secure-path command line from {origin} has no root= argument '
                           f'(installed /etc/fstab root is UUID={inst_uuid}; pass --cmdline-file to override).')
-        if not last_root.upper().startswith('UUID=') or last_root.split('=', 1)[1].lower() != inst_uuid.lower():
-            raise Refusal(f'secure-path command line from {origin} names root={last_root}, not the installed '
-                          f'/etc/fstab root UUID={inst_uuid} (pass --cmdline-file to override).')
+        if last_root.upper().startswith('UUID='):
+            if last_root.split('=', 1)[1].lower() != inst_uuid.lower():
+                raise Refusal(f'secure-path command line from {origin} names root={last_root}, not the installed '
+                              f'/etc/fstab root UUID={inst_uuid} (pass --cmdline-file to override).')
+        else:
+            got_dev = _dev_identity(sysobj, last_root)
+            want_dev = _dev_identity(sysobj, f'UUID={inst_uuid}')
+            if got_dev is not None and want_dev is not None:
+                if got_dev != want_dev:
+                    raise Refusal(f'secure-path command line from {origin} names root={last_root}, which resolves to '
+                                  f'a different device than the installed /etc/fstab root UUID={inst_uuid} '
+                                  '(pass --cmdline-file to override).')
+            else:
+                warnings.append(f'could not verify whether root={last_root} from {origin} matches '
+                                f'installed /etc/fstab root UUID={inst_uuid}')
     ids = read_install_ids(sysobj, cfg)
     img_uuid = ids.get('image_root_uuid')
     inst_id_uuid = ids.get('root_uuid')
@@ -809,7 +866,7 @@ def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None, vendorfw=None
             continue
         tokens.append(t)
     if source is None:
-        check_installed_root(sysobj, cfg, tokens, origin)
+        check_installed_root(sysobj, cfg, tokens, origin, warnings)
     # The shared kernel has SELinux and AppArmor and starts SELinux when nothing
     # selects one. Without an SELinux setup that means no policy at all, so select
     # AppArmor. Looking for the kernel package's GRUB drop-in would be too late:

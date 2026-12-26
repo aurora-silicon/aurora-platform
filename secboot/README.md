@@ -84,9 +84,11 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
 - `cmdline [--lab]`: the secure-path command line. It starts from `/etc/kernel/cmdline`; when that file is absent
   (Arch/ALARM, Omarchy, Debian, Ubuntu), it derives the installed command line from `/etc/fstab` (`/`) and
   `/etc/default/grub` + `/etc/default/grub.d/*.cfg`, falling back to `/proc/cmdline` (without `BOOT_IMAGE=` and
-  `initrd=`) only when neither exists. When `--cmdline-file` is not given, it refuses a command line whose `root=`
-  disagrees with the installed `/etc/fstab` root `UUID=` or names the stale `image_root_uuid` from
-  `ESP/Aurora/install-ids`. It removes the tokens below with one warning each, and adds `aurora.vendorfw=` and
+  `initrd=`) only when neither exists. When `--cmdline-file` is not given, it refuses a missing `root=`, a
+  `root=UUID=` (or resolved device) that disagrees with the installed `/etc/fstab` root `UUID=`, or the stale
+  `image_root_uuid` from `ESP/Aurora/install-ids` (non-UUID `root=` forms such as `/dev/mapper/root`, `PARTUUID=`
+  or `LABEL=` warn instead of refusing when the devices cannot be resolved). It removes the tokens below with one
+  warning each, and adds `aurora.vendorfw=` and
   `lockdown=<LOCKDOWN>`.
   Without an SELinux setup (`/etc/selinux/config`) it also adds `security=apparmor`, unless the line already has `security=`
   or `lsm=`. The shared kernel would otherwise start SELinux without a policy.

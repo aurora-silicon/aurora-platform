@@ -361,6 +361,41 @@ class CmdlineTests(TempCase):
         r = fx.run('uki', 'build', KVER, '--cmdline-file', '/tmp/custom', '--output', '/tmp/override.efi')
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_cmdline_accepts_non_uuid_root_specs_and_compares_resolved_devices(self):
+        fx = self.fixture()
+        inst = '11111111-2222-3333-4444-555555555555'
+        (fx.root / 'etc/fstab').write_text(f'UUID={inst} / btrfs defaults 0 0\n')
+        fx.run('keys', 'create').check_returncode()
+        # Without /dev/disk/by-uuid populated, non-UUID root= forms warn rather than refusing hook add.
+        for spec in ('/dev/mapper/root', 'PARTUUID=22222222-3333-4444-5555-666666666666', 'LABEL=aurora-root'):
+            with self.subTest(unresolved=spec):
+                (fx.root / 'etc/kernel/cmdline').write_text(f'root={spec} ro quiet\n')
+                r = fx.run('cmdline')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f'root={spec}', r.stdout)
+                self.assertIn('could not verify', r.stderr)
+                h = fx.run('hook', 'add', KVER, '--image', f'/usr/lib/modules/{KVER}/vmlinuz',
+                           '--initrd', f'/boot/initramfs-{KVER}.img')
+                self.assertEqual(h.returncode, 0, h.stderr)
+        # When both devices resolve: same backing device passes silently, different backing device refuses.
+        mapper = fx.root / 'dev/mapper/root'
+        other = fx.root / 'dev/mapper/other'
+        by_uuid = fx.root / f'dev/disk/by-uuid/{inst}'
+        mapper.parent.mkdir(parents=True, exist_ok=True)
+        by_uuid.parent.mkdir(parents=True, exist_ok=True)
+        mapper.write_bytes(b'')
+        other.write_bytes(b'')
+        by_uuid.symlink_to('/dev/mapper/root')
+        (fx.root / 'etc/kernel/cmdline').write_text('root=/dev/mapper/root ro quiet\n')
+        ok = fx.run('cmdline')
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(ok.stderr, '')
+        by_uuid.unlink()
+        by_uuid.symlink_to('/dev/mapper/other')
+        bad = fx.run('cmdline')
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn('different device', bad.stderr)
+
 
 class KeyTests(TempCase):
     def test_ed25519_rfc8032_vector(self):
