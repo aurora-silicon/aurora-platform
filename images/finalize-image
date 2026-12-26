@@ -12,6 +12,7 @@ case $profile in
   debian-kde|debian-gnome|debian-minimal) distribution=debian backend=dracut;;
   # Ubuntu is packaged and booted as Debian is (dpkg, maintainer-script units, dracut's initrd.img-<kernel>).
   ubuntu-gnome|ubuntu-minimal) distribution=ubuntu backend=dracut;;
+  gentoo-kde|gentoo-gnome|gentoo-minimal) distribution=gentoo backend=dracut;;
   *) echo 'Unsupported image finalizer profile' >&2; exit 2;;
 esac
 # END profile
@@ -87,7 +88,7 @@ chroot "$scratch/root" systemctl enable aurora-firstboot.service
 chroot "$scratch/root" systemctl mask systemd-firstboot.service
 # BEGIN grub
 # GRUB must never probe other disks or NVMe namespaces; see harden-grub.py.
-# Debian's GRUB has Arch's layout: /boot/grub and /usr/lib/grub/arm64-efi.
+# Debian's and Gentoo's GRUB have Arch's layout: /boot/grub and /usr/lib/grub/arm64-efi.
 # Images that install Limine directly (ESP/Aurora/limine/state) have no GRUB to harden.
 if [[ ! -f $scratch/root/boot/efi/Aurora/limine/state ]]; then
   flavor=fedora
@@ -103,6 +104,10 @@ if [[ $backend == dracut ]]; then
   if [[ $distribution == fedora ]]; then
     chroot "$scratch/root" systemctl disable initial-setup.service initial-setup-graphical.service 2>/dev/null || true
     rm -f "$scratch/root/etc/reconfigSys"
+  elif [[ $distribution == gentoo ]]; then
+    # Gentoo builds systemd with its default first-boot preset mode, enable-only,
+    # and keeps dracut's own initramfs name.
+    preset_mode=enable-only
   else
     # Debian's maintainer scripts enable units without consulting presets, and
     # the first boot applies presets in enable-only mode, as checked here.
@@ -216,6 +221,10 @@ elif [[ $distribution == debian || $distribution == ubuntu ]]; then
   # second letter describes the current state. Exclude packages with errors.
   chroot "$scratch/root" dpkg-query -W -f '${db:Status-Abbrev} ${Package} ${Version} ${Architecture}\n' |
     awk '$1 ~ /^.i$/ {print $2, $3, $4}' | sort > "$output/packages.txt"
+elif [[ $distribution == gentoo ]]; then
+  # Portage records each installed package as category/name-version. A name that
+  # starts with "-" is an unfinished merge.
+  (cd "$scratch/root/var/db/pkg" && printf '%s\n' */[!-]*) | sort > "$output/packages.txt"
 else
   chroot "$scratch/root" pacman -Q > "$output/packages.txt"
 fi
@@ -235,7 +244,12 @@ if (( ${#id_inventories[@]} )) &&
   install_ids=1
   for inventory in "${id_inventories[@]}"; do
     for tool in aurora-initrd-root tune2fs e2fsck btrfstune find rm; do
-      grep -Eq "(^|[ /])$tool\$" "$inventory" || install_ids=0
+      if grep -Eq "(^|[ /])$tool\$" "$inventory"; then continue; fi
+      # Gentoo's find is a link, which lsinitrd lists as "find -> gfind".
+      if [[ $distribution == gentoo && $tool == find ]] &&
+        grep -Eq '(^|[ /])usr/bin/find -> gfind$' "$inventory" &&
+        grep -Eq '(^|[ /])usr/bin/gfind$' "$inventory"; then continue; fi
+      install_ids=0
     done
   done
 fi
@@ -258,7 +272,7 @@ for name in ('boot.img','root.img'):
  with path.open('rb') as stream: digest=hashlib.file_digest(stream,'sha256').hexdigest()
  images[name]={'bytes':path.stat().st_size,'sha256':digest}
 (out/'image.json').write_text(json.dumps({'schema':1,'installation_profile':profile,
- 'layout_kind':{'fedora':'fedora','arch':'alarm','debian':'debian','ubuntu':'ubuntu'}[sys.argv[7]]+'-btrfs-v1',
+ 'layout_kind':{'fedora':'fedora','arch':'alarm','debian':'debian','ubuntu':'ubuntu','gentoo':'gentoo'}[sys.argv[7]]+'-btrfs-v1',
  'root_uuid':sys.argv[3],'boot_uuid':sys.argv[4],'efi_uuid':sys.argv[5],
  'efi_volume_id':sys.argv[5].replace('-',''),'efi_bytes':int(sys.argv[6]),
  'root_subvolume':'root','home_subvolume':'home','images':images,
