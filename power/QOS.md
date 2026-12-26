@@ -32,6 +32,20 @@ Every Tier-3 thread receives a live `sched_getattr` recheck immediately before
 demotion so threads that self-promoted to RT or `SCHED_IDLE` are never
 touched.
 
+`fork()` hands the values of a Tier-3 thread down to every program that the
+hidden app starts. The service takes them back when the app is shown or closed,
+when the service stops, and in `--recover`. The E-core `uclamp.max` goes as soon
+as the app itself is free of it.
+
+- A program got the values from an app if it started after the app was demoted,
+  and everything between the two did as well. Between nested apps the nearest
+  one counts.
+- If the app is not among its ancestors any more, its cgroup decides. In a
+  cgroup that several apps share, only programs that lost their parent count.
+- What a program added to its nice value itself is kept.
+- Processes of root are never touched, so one that a hidden app starts, for
+  example through `pkexec`, keeps the values until it ends.
+
 ## Strict non-overlap ownership contract
 
 `aurora-qos` is designed to compose cleanly with every other Aurora power

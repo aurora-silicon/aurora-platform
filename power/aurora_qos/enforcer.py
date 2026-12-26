@@ -14,16 +14,17 @@ from dataclasses import dataclass
 import errno
 import os
 import time
-from typing import Callable
+from typing import Callable, Iterable
 
 from .adapters.base import DesktopSnapshot
 from .config import QosConfig
 from .inherit import (
     DEFAULT_IOPRIO_BE,
     TIER3_NICE,
+    BrakeSources,
     boot_ticks,
-    carries_brake,
-    covering_brake,
+    lift_inherited_cap,
+    looks_demoted,
     own_baseline,
     release_inherited,
 )
@@ -563,7 +564,8 @@ def _list_tids_for_pid(pid: int, proc_root: str = "/proc") -> list[int]:
     task_dir = os.path.join(proc_root, str(pid), "task")
     try:
         tids = [int(name) for name in os.listdir(task_dir) if name.isdigit()]
-        return sorted(tids) if tids else [pid]
+        # The main thread first: its values stand for the process.
+        return sorted(tids, key=lambda tid: (tid != pid, tid)) if tids else [pid]
     except OSError:
         return [pid]
 
@@ -756,28 +758,41 @@ class QosEnforcer:
             attr.sched_util_max = UCLAMP_RESET
         return attr
 
-    @staticmethod
-    def _looks_demoted(attr: SchedAttr) -> bool:
-        return attr.sched_policy == SCHED_BATCH and attr.sched_nice >= TIER3_NICE
+    _looks_demoted = staticmethod(looks_demoted)
 
-    def _inherited_brake(self, pid: int, cg_dir: str | None) -> dict | None:
-        """Return the brake that pid got from a hidden app that started it, or None."""
-        if not self.state.brakes or pid in self._applied_pid_state or str(pid) in self.state.threads:
-            return None
-        if carries_brake(pid, self.syscalls) is None:
-            return None
-        return covering_brake(pid, cg_dir, self.state.brakes, proc_root=self.proc_root)
+    def _starts_demoted(self, pid: int) -> bool:
+        """True if the first thread of pid that Tier 3 would touch looks demoted."""
+        for tid in _list_tids_for_pid(pid, proc_root=self.proc_root):
+            try:
+                attr = self.syscalls.sched_getattr(tid)
+            except OSError:
+                continue
+            if attr.sched_policy not in PROTECTED_POLICIES:
+                return self._looks_demoted(attr)
+        return False
 
-    def _hidden_pids(self) -> set[int]:
-        return {pid for pid, applied in self._applied_pid_state.items() if applied[0] == TIER_HIDDEN}
+    def _find_inherited(self, pids: Iterable[int]) -> dict[int, dict]:
+        """Map those of `pids` that run with the brake of a hidden app that started them to it."""
+        if not self.state.brakes:
+            return {}
+        demoted = [
+            pid
+            for pid in pids
+            if pid not in self._applied_pid_state
+            and str(pid) not in self.state.threads
+            and self._starts_demoted(pid)
+        ]
+        if not demoted:
+            return {}
+        brakes = {int(pid): brake for pid, brake in self.state.brakes.items()}
+        sources = BrakeSources(brakes, self.proc_root, self.cgroup_root)
+        return {pid: brakes[apps[0]] for pid in demoted if (apps := sources.find(pid))}
 
-    def _release_inherited(self, apps: list[tuple[int, str | None, dict]]) -> None:
-        """Take the brake from what belongs to `apps`: (pid, own cgroup, brake)."""
-        release_inherited(
+    def _change_inherited(self, change: Callable[..., None], apps: dict[int, dict]) -> None:
+        change(
             apps,
             self.state,
             self.syscalls,
-            hidden=self._hidden_pids(),
             allowed=lambda pid: is_pid_allowed_for_uid(
                 pid, self._current_session_uid, proc_root=self.proc_root
             ),
@@ -787,14 +802,13 @@ class QosEnforcer:
 
     def _release_passed_on(self) -> None:
         """Take the brake from what apps that are no longer hidden passed on."""
-        hidden = self._hidden_pids()
-        shown = [
-            (int(pid), brake.get("cgroup"), brake)
+        shown = {
+            int(pid): brake
             for pid, brake in self.state.brakes.items()
-            if int(pid) not in hidden
-        ]
-        self._release_inherited(shown)
-        for pid, _, _ in shown:
+            if self._applied_pid_state.get(int(pid), (None,))[0] != TIER_HIDDEN
+        }
+        self._change_inherited(release_inherited, shown)
+        for pid in shown:
             self.state.forget_brake(pid)
 
     def _restore_pid(self, pid: int) -> None:
@@ -1023,9 +1037,11 @@ class QosEnforcer:
         ecore_cap: int | None,
         cg_dir: str | None = None,
         inherited: dict | None = None,
-    ) -> None:
+    ) -> bool:
+        """Demote pid. True if what it started before can have an E-core cap that it no longer has."""
         desired_state = (TIER_HIDDEN, None, ecore_cap if self.syscalls.uclamp_supported else None)
-        same_state = self._applied_pid_state.get(pid) == desired_state
+        prev_state = self._applied_pid_state.get(pid)
+        same_state = prev_state == desired_state
         already_tids = self._applied_pid_tids.get(pid, set()) if same_state else set()
         existing_baseline = self._find_clean_pid_baseline(pid)
         since = self._boot_ticks()
@@ -1078,7 +1094,13 @@ class QosEnforcer:
             if saved is not None:
                 # Recorded before the brake is set: from here on a new process can inherit it.
                 self.state.record_brake(
-                    pid, since, cg_dir if is_isolated_app_cgroup(cg_dir) else None, demote_nice, saved
+                    pid,
+                    start=read_proc_starttime(pid, proc_root=self.proc_root),
+                    since=since,
+                    cgroup=cg_dir,
+                    own_cgroup=is_isolated_app_cgroup(cg_dir),
+                    nice=demote_nice,
+                    baseline=saved,
                 )
 
             attr = SchedAttr()
@@ -1108,6 +1130,8 @@ class QosEnforcer:
 
         self._applied_pid_state[pid] = desired_state
         self._applied_pid_tids[pid] = new_applied_tids
+        had_cap = inherited is not None if prev_state is None else prev_state[2] is not None
+        return had_cap and desired_state[2] is None
 
     def _apply_tier1_cgroup(self, cg_dir: str, power: PowerState) -> None:
         uclamp_min = compute_tier1_uclamp_min(power)
@@ -1319,11 +1343,7 @@ class QosEnforcer:
         fg_busy = self._is_foreground_busy(result.foreground_pids, t)
 
         # Apps that a hidden app started and that now have a window of their own.
-        inherited = {
-            pid: brake
-            for pid in result.pid_tiers
-            if (brake := self._inherited_brake(pid, pid_to_cgroup.get(pid))) is not None
-        }
+        inherited = self._find_inherited(result.pid_tiers)
 
         # 1. Fast promotion FIRST (< 5 ms target): promote Tier-1 cgroups and PIDs immediately.
         promo_t0 = time.monotonic()
@@ -1337,13 +1357,18 @@ class QosEnforcer:
                 promoted_any = True
 
         # Before the promotion, so that it finds and records the program's own values.
-        started = [
-            (pid, cg_dir if is_isolated_app_cgroup(cg_dir := pid_to_cgroup.get(pid)) else None, brake)
-            for pid, brake in inherited.items()
-            if result.pid_tiers[pid] != TIER_HIDDEN
-        ]
-        if started:
-            self._release_inherited(started)
+        started = {}
+        for pid, brake in inherited.items():
+            if result.pid_tiers[pid] != TIER_HIDDEN:
+                own_cgroup = is_isolated_app_cgroup(pid_to_cgroup.get(pid))
+                started[pid] = {
+                    **brake,
+                    "start": read_proc_starttime(pid, proc_root=self.proc_root),
+                    # What else is in a shared one can belong to the app that is still hidden.
+                    "cgroup": pid_to_cgroup.get(pid) if own_cgroup else None,
+                    "own_cgroup": own_cgroup,
+                }
+        self._change_inherited(release_inherited, started)
 
         for pid, tier in result.pid_tiers.items():
             if tier == TIER_FOCUSED:
@@ -1380,8 +1405,7 @@ class QosEnforcer:
                 self._hidden_pid_since.pop(pid, None)
                 self._restore_pid(pid)
 
-        if self.state.brakes:
-            self._release_passed_on()
+        self._release_passed_on()
 
         # Prune grace timers for entries no longer in Tier 3.
         for pid in list(self._hidden_pid_since):
@@ -1408,6 +1432,7 @@ class QosEnforcer:
                 self._apply_tier3_cgroup(cg_dir, cap)
                 summary.tier3_cgroups += 1
 
+            uncapped = {}
             for pid, tier in result.pid_tiers.items():
                 if tier != TIER_HIDDEN:
                     continue
@@ -1422,8 +1447,11 @@ class QosEnforcer:
                     if self._should_apply_tier3_ecore_cap(app_ids, power, fg_busy)
                     else None
                 )
-                self._apply_tier3_pid(pid, cap, pid_to_cgroup.get(pid), inherited.get(pid))
+                if self._apply_tier3_pid(pid, cap, pid_to_cgroup.get(pid), inherited.get(pid)):
+                    if (brake := self.state.brakes.get(str(pid))) is not None:
+                        uncapped[pid] = brake
                 summary.tier3_pids += 1
+            self._change_inherited(lift_inherited_cap, uncapped)
 
         # 4. Optional background.slice E-core cap (opt-in via qos.conf).
         summary.background_slice_capped = self.enforce_background_slice(

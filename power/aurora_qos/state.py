@@ -331,12 +331,27 @@ class StateStore:
         if self.threads.pop(str(tid), None) is not None:
             self.dirty = True
 
-    def record_brake(self, pid: int, since: int, cgroup: str | None, nice: int, baseline: dict) -> None:
-        """Remember when and how a hidden app was demoted, for the processes it starts from now on."""
+    def record_brake(
+        self,
+        pid: int,
+        *,
+        start: int | None,
+        since: int,
+        cgroup: str | None,
+        own_cgroup: bool,
+        nice: int,
+        baseline: dict,
+    ) -> None:
+        """Remember when and how a hidden app was demoted, for the processes it starts from now on.
+
+        start is the start time of the app itself, own_cgroup tells whether nothing else is in cgroup.
+        """
         if str(pid) not in self.brakes:
             self.brakes[str(pid)] = {
+                "start": start,
                 "since": since,
                 "cgroup": cgroup,
+                "own_cgroup": own_cgroup,
                 "nice": nice,
                 "baseline": dict(baseline),
             }
@@ -540,22 +555,20 @@ def recover_state(
             result.errors.append(status)
             retained_threads[key] = entry
 
-    from .inherit import release_inherited
+    from .inherit import parse_brake, release_inherited
 
     # What still carries the brake and has no record left inherited it.
     store.threads = retained_threads
-    for pid, brake in store.brakes.items():
-        # One at a time: a damaged record must not keep the others from being released.
+    released: dict[int, dict] = {}
+    for key, brake in store.brakes.items():
+        # A damaged record must not keep the others from being released.
         try:
-            release_inherited(
-                [(int(pid), brake.get("cgroup"), brake)],
-                store,
-                syscalls,
-                proc_root=proc_root,
-                cgroup_root=cgroup_root,
-            )
-        except (AttributeError, KeyError, TypeError, ValueError) as exc:
-            result.errors.append(f"inherited brake of {pid}: {exc!r}")
+            released[int(key)] = parse_brake(brake)
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as exc:
+            result.errors.append(f"inherited brake of {key}: {exc!r}")
+    store.brakes = {}
+    # All at once: with one app started by another, each process has to find the nearer one.
+    release_inherited(released, store, syscalls, proc_root=proc_root, cgroup_root=cgroup_root)
 
     retained_compositor: dict | None = None
     if store.compositor is not None:
@@ -607,7 +620,6 @@ def recover_state(
         if kept_attrs:
             retained_cgroups[cg_dir] = kept_attrs
 
-    store.brakes = {}
     store.cgroups = retained_cgroups
     store.compositor = retained_compositor
 

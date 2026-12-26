@@ -33,6 +33,7 @@ from aurora_qos.syscalls import (
     SCHED_DEADLINE,
     SCHED_EXT,
     SCHED_FIFO,
+    SCHED_FLAG_RESET_ON_FORK,
     SCHED_IDLE,
     SCHED_NORMAL,
     SCHED_RR,
@@ -77,12 +78,14 @@ class FakeSyscalls(SyscallOps):
         from aurora_qos.syscalls import (
             SCHED_FLAG_KEEP_PARAMS,
             SCHED_FLAG_KEEP_POLICY,
+            SCHED_FLAG_RESET_ON_FORK,
             SCHED_FLAG_UTIL_CLAMP_MAX,
             SCHED_FLAG_UTIL_CLAMP_MIN,
         )
 
         if not (attr.sched_flags & SCHED_FLAG_KEEP_POLICY):
             cur.sched_policy = attr.sched_policy
+            cur.sched_flags = attr.sched_flags & SCHED_FLAG_RESET_ON_FORK
         if not (attr.sched_flags & SCHED_FLAG_KEEP_PARAMS):
             cur.sched_nice = attr.sched_nice
             cur.sched_priority = attr.sched_priority
@@ -1151,6 +1154,450 @@ class EnforcerTests(unittest.TestCase):
                             val,
                             f"Forbidden knob/call {token!r} found in executable AST of {src.relative_to(ROOT)}: {val!r}",
                         )
+
+
+class InheritedBrakeTests(unittest.TestCase):
+    """What a hidden app passes on with fork(), one case per way to get it wrong."""
+
+    IDLE = ioprio_prio_value(IOPRIO_CLASS_IDLE, 0)
+    APP = "user.slice/user-1000.slice/user@1000.service/app.slice/app-term-1.scope"
+    OWN = "user.slice/user-1000.slice/user@1000.service/app.slice/app-game-2.scope"
+    # What a compositor without a scope per app gives to everything it starts.
+    SESSION = "user.slice/user-1000.slice/session-2.scope"
+    BATTERY = PowerState(on_ac=False)
+    AC = PowerState(on_ac=True)
+
+    setUp = EnforcerTests.setUp
+    tearDown = EnforcerTests.tearDown
+    _assert_braked = EnforcerTests._assert_braked
+    _assert_released = EnforcerTests._assert_released
+
+    def _begin(self, busy=False):
+        self.ticks = 2000
+        self.now = 0.0
+        self.busy = busy
+        self.enf = QosEnforcer(
+            QosConfig(),
+            self.topo,
+            self.syscalls,
+            self.state,
+            proc_root=str(self.proc),
+            cgroup_root=str(self.cg),
+            demotion_grace_seconds=0.0,
+            session_uid=1000,
+            foreground_busy_fn=lambda _pids: self.busy,
+            boot_ticks_fn=lambda: self.ticks,
+        )
+
+    def _start(self, pid, ppid, cgroup=None, *, at=None, parent=None, tids=None, nice=0, uid=1000, **values):
+        """Fork pid from the thread `parent` with its present values, as the kernel does."""
+        cgroup = cgroup or self.APP
+        source = parent if parent is not None else ppid
+        _make_fake_proc(
+            self.proc,
+            pid,
+            comm=f"p{pid}",
+            starttime=at or self.ticks,
+            cgroup_rel="/" + cgroup,
+            tids=tids,
+            uid=uid,
+            ppid=ppid,
+        )
+        procs = self.cg / cgroup / "cgroup.procs"
+        if not procs.exists():
+            _make_app_cgroup(self.cg, cgroup, [])
+        procs.write_text(procs.read_text() + f"{pid}\n", encoding="utf-8")
+        for tid in tids or [pid]:
+            attr = self.syscalls.attrs.get(source)
+            if attr is None or values:
+                self.syscalls.init_thread(tid, nice=nice, **{"ioprio": DEFAULT_IOPRIO_BE, **values})
+            else:
+                self.syscalls.attrs[tid] = attr.clone()
+                self.syscalls.attrs[tid].sched_nice = min(19, attr.sched_nice + nice)
+                self.syscalls.ioprios[tid] = self.syscalls.ioprios[source]
+
+    def _exit(self, pid, orphans=()):
+        import shutil
+
+        shutil.rmtree(self.proc / str(pid))
+        del self.syscalls.attrs[pid], self.syscalls.ioprios[pid]
+        for child in orphans:
+            stat_file = self.proc / str(child) / "stat"
+            head, _, tail = stat_file.read_text().rpartition(")")
+            fields = tail.split()
+            fields[1] = "1"
+            stat_file.write_text(f"{head}) " + " ".join(fields) + "\n", encoding="utf-8")
+
+    def _show(self, power=None, focused=None, **windows):
+        """One pass with the given windows: p100=False is process 100 with a hidden window."""
+        self.now += 1.0
+        self.ticks += 100
+        infos = tuple(
+            WindowInfo(name, int(name[1:]), name, focused=focused == int(name[1:]), visible=visible)
+            for name, visible in windows.items()
+        )
+        self.enf.apply(
+            DesktopSnapshot("test", 10, "Hyprland", infos, has_visibility=True), power or self.BATTERY, now=self.now
+        )
+
+    def _recover(self):
+        self.state.flush(force=True)
+        return recover_state(
+            self.state.path, syscalls=self.syscalls, proc_root=str(self.proc), cgroup_root=str(self.cg)
+        )
+
+    def test_values_come_from_the_main_thread(self):
+        # The number of a thread can be below that of its process once the numbers wrapped around.
+        for worker in (90, 190):
+            for how in ("shown", "recover"):
+                with self.subTest(worker=worker, how=how):
+                    self.tearDown()
+                    self.setUp()
+                    self._begin()
+                    self._start(100, 1, at=1000, tids=[worker, 100])
+                    self.syscalls.init_thread(worker, nice=19, ioprio=self.IDLE)
+                    self._show(p100=False)
+                    self._start(101, 100)
+                    self._assert_braked(101)
+                    self._show(p100=True) if how == "shown" else self._recover()
+                    self._assert_released(100, 101)
+                    self.assertEqual(self.syscalls.attrs[worker].sched_nice, 19)
+
+    def test_release_never_makes_a_program_slower(self):
+        # Started by a thread with a lower nice value than the main thread's.
+        self._begin()
+        self._start(100, 1, at=1000, tids=[100, 190])
+        self.syscalls.init_thread(100, nice=15, ioprio=DEFAULT_IOPRIO_BE)
+        self._show(p100=False)
+        self._start(101, 100, parent=190)
+        self.assertEqual(self.syscalls.attrs[101].sched_nice, 10)
+        self._show(p100=True)
+        self.assertEqual(self.syscalls.attrs[101].sched_policy, SCHED_NORMAL)
+        self.assertLessEqual(self.syscalls.attrs[101].sched_nice, 10)
+
+    def test_nested_apps_released_together_get_their_own_values(self):
+        ways = {
+            "shown": lambda: self._show(p100=True, p110=True),
+            "closed": lambda: self._show(),
+            "stopped": lambda: self.enf.restore_all(),
+            "recover": self._recover,
+        }
+        for how, release in ways.items():
+            with self.subTest(how):
+                self.tearDown()
+                self.setUp()
+                self._begin()
+                self._start(100, 1, at=1000, nice=5)
+                # Not started with a brake, so its values are not derived from the outer app's.
+                self._start(110, 100, self.OWN, at=1500, nice=2, ioprio=DEFAULT_IOPRIO_BE)
+                self._show(p100=False, p110=False)
+                self._start(101, 100)
+                self._start(111, 110, self.OWN)
+                self._assert_braked(100, 101, 110, 111)
+                release()
+                self._assert_released(100, 101, nice=5)
+                self._assert_released(110, 111, nice=2)
+
+    def test_two_hidden_apps_in_one_cgroup(self):
+        # 130 lost its parent, so only the cgroup tells where it comes from: 120 was hidden after it started.
+        for order in ("100 first", "120 first"):
+            with self.subTest(order):
+                self.tearDown()
+                self.setUp()
+                self._begin()
+                self._start(50, 1, self.SESSION, at=500)
+                self._start(100, 50, self.SESSION, at=1000, nice=5)
+                self._start(120, 50, self.SESSION, at=1000)
+                self._show(p100=False)
+                self._start(130, 1, self.SESSION, parent=100)
+                self._show(p100=False, p120=False)
+                if order == "120 first":
+                    self.state.brakes["100"] = self.state.brakes.pop("100")
+                self._show(p100=False, p120=False, p130=False)
+                self._show(p100=True, p120=True, p130=False)
+                self._assert_released(100, nice=5)
+                self._assert_released(120)
+                self._assert_braked(130)
+                self._show(p100=True, p120=True, p130=True)
+                self._assert_released(130, nice=5)
+
+    def test_detached_helper_without_an_app_scope(self):
+        # A daemon that an app starts gets a new parent at once: build servers, agents, adb.
+        ways = {
+            "shown": lambda: self._show(p100=True, p120=False),
+            "focused": lambda: self._show(focused=100, p100=True, p120=False),
+            "closed": lambda: (self._exit(100, orphans=[103]), self._show(p120=False)),
+            "stopped": lambda: self.enf.restore_all(),
+            "recover": self._recover,
+        }
+        for how, release in ways.items():
+            with self.subTest(how):
+                self.tearDown()
+                self.setUp()
+                self._begin()
+                self._start(50, 1, self.SESSION, at=500)
+                self._start(100, 50, self.SESSION, at=1000)
+                self._start(120, 50, self.SESSION, at=1000)
+                self._show(p100=False, p120=False)
+                self._start(101, 1, self.SESSION, parent=100)
+                self._start(102, 101, self.SESSION)
+                self._start(103, 100, self.SESSION)
+                # What the user slowed down on purpose in the same session has a parent there.
+                own = {"policy": SCHED_BATCH, "ioprio": self.IDLE}
+                self._start(104, 50, self.SESSION, nice=12, **own)
+                self._assert_braked(101, 102, 103)
+                release()
+                self._assert_released(101, 102, 103)
+                self._assert_braked(104)
+                self.assertEqual(self.syscalls.attrs[104].sched_nice, 12)
+
+    def test_own_choice_below_a_program_without_the_brake_is_kept(self):
+        # Hidden terminal: the shell is older than the brake, so it did not hand it down.
+        for how in ("shown", "stopped", "recover"):
+            with self.subTest(how):
+                self.tearDown()
+                self.setUp()
+                self._begin()
+                self._start(100, 1, at=1000)
+                self._start(101, 100, at=1100)
+                self._show(p100=False)
+                self._start(102, 101, nice=12, policy=SCHED_BATCH, ioprio=self.IDLE)
+                {"shown": lambda: self._show(p100=True), "stopped": self.enf.restore_all, "recover": self._recover}[how]()
+                self._assert_released(100, 101)
+                self._assert_braked(102)
+                self.assertEqual(self.syscalls.attrs[102].sched_nice, 12)
+
+    def test_program_that_set_its_own_disk_class_is_released(self):
+        self._begin()
+        self._start(100, 1, at=1000)
+        self._show(p100=False)
+        self._start(101, 100)
+        own = ioprio_prio_value(IOPRIO_CLASS_BE, 6)
+        self.syscalls.ioprios[101] = own
+        self._show(p100=True)
+        self.assertEqual(self.syscalls.attrs[101].sched_policy, SCHED_NORMAL)
+        self.assertEqual(self.syscalls.attrs[101].sched_nice, 0)
+        self.assertEqual(self.syscalls.ioprios[101], own)
+
+    def test_what_starts_during_the_release_is_released(self):
+        ways = {
+            "visible": lambda: self._show(p100=True),
+            "stopped": lambda: self.enf.restore_all(),
+            "recover": self._recover,
+        }
+        for how, release in ways.items():
+            with self.subTest(how):
+                self.tearDown()
+                self.setUp()
+                self._begin()
+                self._start(100, 1, at=1000)
+                self._show(p100=False)
+                self._start(101, 100)
+                hooks = {
+                    # A thread of the app, right before its creator gets its values back.
+                    100: lambda: self._add_thread(100, 191),
+                    # A program from a helper, right before the helper gets its values back.
+                    101: lambda: self._start(102, 101),
+                    # And one more from that one, on the second look.
+                    102: lambda: self._start(103, 102),
+                }
+                plain = self.syscalls.sched_setattr
+
+                def sched_setattr(tid, attr):
+                    hook = hooks.pop(tid, None)
+                    if hook is not None:
+                        hook()
+                    plain(tid, attr)
+
+                self.syscalls.sched_setattr = sched_setattr
+                release()
+                self.assertEqual(hooks, {})
+                self._assert_released(100, 191, 101, 102, 103)
+
+    def _add_thread(self, pid, tid):
+        attr, ioprio = self.syscalls.attrs[pid].clone(), self.syscalls.ioprios[pid]
+        (self.proc / str(pid) / "task" / str(tid)).mkdir()
+        _make_fake_proc(self.proc, tid, comm="thread", starttime=self.ticks, cgroup_rel="/" + self.APP, ppid=1)
+        # A thread is not listed in /proc.
+        (self.proc / str(tid)).rename(self.proc / f"t{tid}")
+        (self.proc / str(tid)).symlink_to(self.proc / f"t{tid}")
+        self.syscalls.attrs[tid], self.syscalls.ioprios[tid] = attr, ioprio
+
+    def test_app_that_slowed_itself_down_is_left_as_it_was(self):
+        self._begin()
+        self._start(100, 1, at=1000, nice=12, policy=SCHED_BATCH, ioprio=self.IDLE)
+        self._show(p100=False)
+        self._start(101, 100)
+        self.assertLess(self.syscalls.attrs[101].sched_util_max, 1024)
+        before = len(self.syscalls.set_calls)
+        self._show(p100=True)
+        self.assertLess(len(self.syscalls.set_calls) - before, 6)
+        for pid in (100, 101):
+            self._assert_braked(pid)
+            self.assertEqual(self.syscalls.attrs[pid].sched_nice, 12)
+            self.assertEqual(self.syscalls.attrs[pid].sched_util_max, 1024)
+
+    def test_threads_that_slowed_themselves_down_are_left_as_they_were(self):
+        self._begin()
+        self._start(100, 1, at=1000, tids=[100, 190])
+        self.syscalls.init_thread(190, policy=SCHED_BATCH, nice=15, ioprio=self.IDLE)
+        self._show(p100=False)
+        self._show(p100=True)
+        self._assert_released(100)
+        self._assert_braked(190)
+        self.assertEqual(self.syscalls.attrs[190].sched_nice, 15)
+
+    def test_number_of_the_app_was_given_to_another_process(self):
+        self._begin()
+        self._start(100, 1, at=1000)
+        self._show(p100=False)
+        self.state.flush(force=True)
+        self._exit(100)
+        self._start(100, 1, self.OWN, at=2500)
+        own = {"policy": SCHED_BATCH, "ioprio": self.IDLE}
+        self._start(105, 100, self.OWN, at=2600, nice=12, **own)
+        recover_state(self.state.path, syscalls=self.syscalls, proc_root=str(self.proc), cgroup_root=str(self.cg))
+        self._assert_braked(105)
+        self.assertEqual(self.syscalls.attrs[105].sched_nice, 12)
+
+    def test_cap_that_was_passed_on_goes_with_the_cap_of_the_app(self):
+        self._begin()
+        self._start(100, 1, at=1000)
+        self._show(p100=False)
+        self._start(101, 100)
+        self._start(110, 100, self.OWN)
+        self._start(111, 110, self.OWN)
+        cap = self.syscalls.attrs[100].sched_util_max
+        self.assertLess(cap, 1024)
+        self.assertEqual(self.syscalls.attrs[101].sched_util_max, cap)
+        # Plugged in and the foreground is idle: hidden, but free to use what is left.
+        self._show(self.AC, p100=False, p110=False)
+        self._assert_braked(100, 101, 110, 111)
+        for pid in (100, 101, 110, 111):
+            self.assertEqual(self.syscalls.attrs[pid].sched_util_max, 1024, pid)
+        self._show(p100=True, p110=True)
+        self._assert_released(100, 101, 110, 111)
+
+    def _change(self, tid, **values):
+        """What a thread does itself, or rtkit for it."""
+        for name, value in values.items():
+            setattr(self.syscalls.attrs[tid], f"sched_{name}", value)
+
+    def test_program_shown_next_to_the_hidden_app_in_a_shared_cgroup(self):
+        # The daemon is from 100, which is still hidden, and not from 110.
+        self._begin()
+        self._start(50, 1, self.SESSION, at=500)
+        self._start(100, 50, self.SESSION, at=1000)
+        self._show(p100=False)
+        self._start(110, 100, self.SESSION)
+        self._start(111, 110, self.SESSION)
+        self._start(101, 1, self.SESSION, parent=100)
+        self._show(p100=False, p110=True)
+        self._assert_released(110, 111)
+        self._assert_braked(100, 101)
+        self._show(p100=True, p110=True)
+        self._assert_released(100, 101)
+
+    def test_daemon_in_a_sandbox_gets_the_init_of_the_sandbox_as_parent(self):
+        self._begin()
+        self._start(90, 1, at=900)
+        self._start(100, 90, at=1000)
+        self._show(p100=False)
+        self._start(101, 90, parent=100)
+        self._assert_braked(101)
+        self._show(p100=True)
+        self._assert_released(100, 101)
+
+    def test_older_program_in_the_cgroup_of_the_app(self):
+        own = {"policy": SCHED_BATCH, "ioprio": self.IDLE}
+        self._begin()
+        self._start(100, 1, at=1000)
+        self._start(120, 1, at=1500, nice=12, **own)
+        self._show(p100=False)
+        for release in (lambda: self._show(p100=False, p120=True), lambda: self._show(p100=True, p120=True)):
+            release()
+            self._assert_braked(120)
+            self.assertEqual(self.syscalls.attrs[120].sched_nice, 12)
+        self._show(p100=False)
+        self._show(p100=False, p120=False)
+        self._show(p100=False, p120=True)
+        self._assert_braked(120)
+        self.assertEqual(self.syscalls.attrs[120].sched_nice, 12)
+
+    def test_job_of_a_program_that_was_shown_before(self):
+        # A terminal from a hidden launcher: what runs in it was started without the brake.
+        self._begin()
+        self._start(100, 1, at=1000)
+        self._show(p100=False)
+        self._start(110, 100, self.OWN)
+        self._show(p100=False, p110=True)
+        self._start(111, 110, self.OWN, nice=15, ioprio=self.IDLE)
+        self._change(111, util_max=800)
+        self._show(p100=True, p110=True)
+        self._assert_released(100, 110)
+        attr = self.syscalls.attrs[111]
+        self.assertEqual((attr.sched_policy, attr.sched_nice, attr.sched_util_max), (SCHED_NORMAL, 15, 800))
+        self.assertEqual(self.syscalls.ioprios[111], self.IDLE)
+
+    def test_program_that_ends_during_the_release_has_started_another_one(self):
+        for how in ("shown", "stopped", "recover"):
+            with self.subTest(how):
+                self.tearDown()
+                self.setUp()
+                self._begin()
+                self._start(100, 1, at=1000)
+                self._show(p100=False)
+                self._start(101, 100)
+                plain = self.syscalls.sched_setattr
+
+                def sched_setattr(tid, attr):
+                    if tid == 101:
+                        self._start(102, 1, parent=101)
+                        self._exit(101)
+                    plain(tid, attr)
+
+                self.syscalls.sched_setattr = sched_setattr
+                {"shown": lambda: self._show(p100=True), "stopped": self.enf.restore_all, "recover": self._recover}[how]()
+                self._assert_released(100, 102)
+
+    def test_program_that_slowed_itself_down_after_it_was_released(self):
+        self._begin()
+        self._start(100, 1, at=1000)
+        self._show(self.AC, p100=False)
+        self._start(110, 100, self.OWN)
+        self._show(self.AC, focused=110, p100=False, p110=True)
+        self._change(110, policy=SCHED_BATCH, nice=12)
+        self.syscalls.ioprios[110] = self.IDLE
+        self._show(self.AC, focused=110, p100=True, p110=True)
+        self._assert_released(100)
+        self._assert_braked(110)
+        self.assertEqual(self.syscalls.attrs[110].sched_nice, 12)
+
+    def test_other_users_are_not_touched(self):
+        for how in ("shown", "stopped", "recover"):
+            with self.subTest(how):
+                self.tearDown()
+                self.setUp()
+                self._begin()
+                self._start(100, 1, at=1000)
+                self._show(p100=False)
+                self._start(101, 100, uid=0)
+                self._start(102, 100)
+                self.syscalls.set_calls.clear()
+                {"shown": lambda: self._show(p100=True), "stopped": self.enf.restore_all, "recover": self._recover}[how]()
+                self._assert_released(100, 102)
+                self._assert_braked(101)
+                self.assertNotIn(101, {tid for tid, _attr in self.syscalls.set_calls})
+
+    def test_window_with_a_realtime_main_thread(self):
+        self._begin()
+        self._start(100, 1, at=1000)
+        self._show(p100=False)
+        self._start(110, 100, self.OWN, tids=[110, 210])
+        self.syscalls.init_thread(110, policy=SCHED_RR, prio=5, ioprio=DEFAULT_IOPRIO_BE)
+        self._show(p100=False, p110=True)
+        self._assert_released(210)
+        self.assertEqual(self.syscalls.attrs[110].sched_policy, SCHED_RR)
 
 
 if __name__ == "__main__":
