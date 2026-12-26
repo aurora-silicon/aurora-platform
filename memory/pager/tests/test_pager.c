@@ -1238,6 +1238,69 @@ static void test_encrypted_swap_listed_as_dm_node(void)
 	rm_rf_temp(tmp);
 }
 
+/*
+ * After a service restart inside a systemd mount namespace (PrivateTmp etc.),
+ * the previous PID's /dev vfsmount is detached, so /proc/swaps lists the still
+ * active mapping as /dm-<K> rather than /dev/dm-<K>.  The restarted daemon must
+ * still adopt it instead of unlinking its backing file as an orphan.
+ */
+static void test_detached_dm_swap_adopted_after_service_restart(void)
+{
+	char tmp[128];
+	make_temp_dir(tmp, sizeof(tmp));
+
+	struct pager_paths paths;
+	pager_paths_init(&paths, tmp);
+	mkdir_tree(paths.proc_root);
+	mkdir_tree(paths.swap_dir);
+
+	char p[PAGER_PATH_MAX + 128];
+	snprintf(p, sizeof(p), "%s/swaps", paths.proc_root);
+	write_file_str(p,
+		"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+		"/dm-0                                   partition\t1048576\t\t1212\t\t50\n"
+		"/dm-1                                   partition\t2097152\t\t0\t\t-2\n");
+	snprintf(p, sizeof(p), "%s/class/block/dm-0/dm", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/class/block/dm-0/dm/name", paths.sys_root);
+	write_file_str(p, "aurora-swap0\n");
+	snprintf(p, sizeof(p), "%s/class/block/dm-1/dm", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/class/block/dm-1/dm/name", paths.sys_root);
+	write_file_str(p, "vg0-swap\n");
+
+	struct pager_swaps_snapshot swaps;
+	assert(pager_read_swaps(&paths, paths.swap_dir, &swaps) == 0);
+	assert(swaps.count == 2);
+	assert(swaps.entries[0].is_managed == true);
+	assert(swaps.entries[0].managed_index == 0);
+	assert(strcmp(swaps.entries[0].path, "/dev/mapper/aurora-swap0") == 0);
+	assert(swaps.entries[1].is_managed == false);
+	assert(strcmp(swaps.entries[1].path, "/dm-1") == 0);
+
+	struct pager_fs_ops ops;
+	struct mock_fs_ctx ctx;
+	init_mock_ops(&ops, &ctx, NULL);
+
+	char f0[PAGER_PATH_MAX + 32];
+	snprintf(f0, sizeof(f0), "%s/swapfile0", paths.swap_dir);
+	write_file_str(f0, "live");
+	assert(pager_cleanup_orphan_swapfiles(&ops, paths.swap_dir, &swaps) == 0);
+	struct stat st;
+	assert(stat(f0, &st) == 0);
+
+	struct pager_managed_file adopted[PAGER_MAX_SWAPFILES];
+	assert(pager_adopt_active_swapfiles(paths.swap_dir, &swaps, 500,
+					    adopted, PAGER_MAX_SWAPFILES) == 1);
+	assert(adopted[0].encrypted_ephemeral == true);
+	assert(strcmp(adopted[0].dm_name, "aurora-swap0") == 0);
+	assert(pager_deactivate_and_remove_swapfile(&ops, &adopted[0]) == 0);
+	assert(strcmp(ctx.last_unwrap_dm, "aurora-swap0") == 0);
+	assert(stat(f0, &st) < 0 && errno == ENOENT);
+
+	rm_rf_temp(tmp);
+}
+
 /* The daemon deactivates and unlinks what it takes for its own. */
 static void test_similar_dm_swaps_stay_external(void)
 {
@@ -1453,6 +1516,7 @@ int main(void)
 	RUN_TEST(test_tuning_wkdm_fallback_zram_and_mglru);
 	RUN_TEST(test_orphan_cleanup_and_adoption);
 	RUN_TEST(test_encrypted_swap_listed_as_dm_node);
+	RUN_TEST(test_detached_dm_swap_adopted_after_service_restart);
 	RUN_TEST(test_similar_dm_swaps_stay_external);
 	RUN_TEST(test_status_json_file_and_socket);
 	RUN_TEST(test_metrics_parsers_and_swap_dir);
