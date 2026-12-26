@@ -223,7 +223,10 @@ and put back outside those profiles and when the service stops.
 | `aspm` (PCIe ASPM policy) | `powersupersave`: Wi-Fi, Bluetooth and SD reader links use L1.1/L1.2 | `powersupersave` | as found | as found |
 | `eas` (`kernel.sched_energy_aware`, when the kernel reports EAS available via `sched_is_eas_possible()`; does not check for a registered energy model) | `1`: packs work onto efficiency/medium cores | `1` | as found | as found |
 | `platform` (every `/sys/class/platform-profile` handler except `apple-clpc`) | `low-power` | `balanced` | `balanced` | `performance` |
+| `wifi_ps` (802.11 power save on `brcmfmac`, `apple_centauri`, `apple_centauri_t6050` managed station interfaces; respects per-connection NetworkManager overrides while superseding global `conf.d` defaults) | `on` | `on` | `off` | `off` |
 | `secondary_clusters` (opt-in, off by default; gated on `apple_sleep.cluster_power_down=Y` and `/sys/kernel/debug/apple-sleep/clusters`) | as found (`offline` when `secondary_clusters = on`) | as found | as found | as found |
+
+When a profile is active, `/run/aurora-power-modes/status.json` lists the station interfaces covered by Wi-Fi policy in `wifi_ps_interfaces`. Other automatic power-save hooks should leave those interfaces to this service and NetworkManager. An explicit per-connection setting still takes precedence. Set `wifi_ps = off` to disable this policy or restrict `wifi_ps.drivers` to a space-separated list of drivers.
 
 The `platform` leg is there because tuned-ppd drives only the ACPI
 `platform_profile` file, which Apple device tree boots do not have.

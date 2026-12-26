@@ -22,7 +22,7 @@ class Legs(unittest.TestCase):
         self.aspm.write_text('[default] performance powersave powersupersave\n')
         self.eas = self.base / 'eas'
         self.eas.write_text('0\n')
-        self.no_platform = {'_platform_root': str(self.base / 'no-platform')}
+        self.no_platform = {'_platform_root': str(self.base / 'no-platform'), 'wifi_ps': 'off'}
         self.legs = {
             'rt_floor': (str(self.rt), {'power-saver': '0', 'balanced.battery': '256'}),
             'aspm': (str(self.aspm), {'power-saver': 'powersupersave', 'balanced.battery': 'powersupersave'}),
@@ -230,7 +230,7 @@ class Platform(unittest.TestCase):
             (d / 'name').write_text('apple-smc\n')
             (d / 'choices').write_text('low-power balanced performance\n')
             (d / 'profile').write_text('balanced\n')
-            legs = pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', '_platform_root': str(root)})
+            legs = pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'wifi_ps': 'off', '_platform_root': str(root)})
             self.assertEqual([leg.name for leg in legs], ['platform:apple-smc'])
             leg = legs[0]
             leg.start()
@@ -257,7 +257,7 @@ class Platform(unittest.TestCase):
         self.assertEqual(pm.load_config(str(ROOT / 'power/power-modes.conf')), {})
 
     def test_off(self):
-        self.assertEqual(pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'platform': 'off'}), [])
+        self.assertEqual(pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'platform': 'off', 'wifi_ps': 'off'}), [])
 
     def test_budget_handlers_are_left_to_aurora_power_budget(self):
         with tempfile.TemporaryDirectory() as t:
@@ -267,7 +267,7 @@ class Platform(unittest.TestCase):
                 (d / 'name').write_text(name + '\n')
                 (d / 'choices').write_text('low-power balanced performance\n')
                 (d / 'profile').write_text('low-power\n')
-            legs = pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', '_platform_root': t})
+            legs = pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'wifi_ps': 'off', '_platform_root': t})
             self.assertEqual([leg.name for leg in legs], ['platform:apple-smc'])
 
     def test_profile_daemon_that_drives_the_class_owns_it(self):
@@ -279,7 +279,7 @@ class Platform(unittest.TestCase):
             (d / 'profile').write_text('balanced\n')
             rt = Path(t) / 'rt'
             rt.write_text('1024\n')
-            legs = pm.legs_from_config({'aspm': 'off', '_platform_root': t},
+            legs = pm.legs_from_config({'aspm': 'off', 'wifi_ps': 'off', '_platform_root': t},
                                        legs={'rt_floor': (str(rt), {'power-saver': '0'})})
             for leg in legs:
                 leg.start()
@@ -420,7 +420,7 @@ class SecondaryClusters(unittest.TestCase):
             'cluster 2: state=on ready=1 stopped=0 cpus=12-17 ps=0x2f seq=0x100\n'
         )
         self.base_conf = {
-            'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'platform': 'off',
+            'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'platform': 'off', 'wifi_ps': 'off',
             '_cpu_root': str(self.cpu_root),
             '_cluster_param': str(self.param),
             '_clusters_debugfs': str(self.debugfs),
@@ -662,6 +662,199 @@ class SecondaryClusters(unittest.TestCase):
         self.assertGreater(n, 0)
         leg2.apply('balanced')
         self.assertEqual(len(calls), n)
+
+
+class WifiPowersave(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.net = self.base / 'net'
+        self.net.mkdir()
+        self.drivers = self.base / 'drivers'
+        self.drivers.mkdir()
+        self.states = {}
+        self.managed = {}
+        self.nm_auto = {}
+        self.writes = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def add_iface(self, name, driver, ps='off', managed=True, nm_auto=True):
+        drv_dir = self.drivers / driver
+        drv_dir.mkdir(exist_ok=True)
+        dev_dir = self.net / name / 'device'
+        dev_dir.mkdir(parents=True)
+        (self.net / name / 'wireless').mkdir()
+        (dev_dir / 'driver').symlink_to(drv_dir)
+        self.states[name] = ps
+        self.managed[name] = managed
+        self.nm_auto[name] = nm_auto
+
+    def make_leg(self, extra=None):
+        conf = {
+            'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'platform': 'off',
+            '_net_root': str(self.net),
+            '_wifi_iw_available': True,
+            '_wifi_is_managed': lambda iface: self.managed.get(iface, False),
+            '_wifi_get_ps': lambda iface: self.states.get(iface),
+            '_wifi_set_ps': self._set_ps,
+            '_wifi_nm_allows': lambda iface: self.nm_auto.get(iface, True),
+        }
+        if extra:
+            conf.update(extra)
+        legs = pm.legs_from_config(conf)
+        self.assertEqual([leg.name for leg in legs], ['wifi_ps'])
+        return legs[0]
+
+    def _set_ps(self, iface, state):
+        self.writes.append((iface, state))
+        self.states[iface] = state
+        return True
+
+    def test_profile_and_source_matrix(self):
+        self.add_iface('wlan0', 'brcmfmac', ps='on')
+        self.add_iface('wlan1', 'apple_centauri_t6050', ps='off')
+        self.add_iface('wlan2', 'iwlwifi', ps='off')  # non-Apple driver ignored by default
+        self.add_iface('awdl0', 'brcmfmac', ps='off')  # AWDL interface ignored
+        leg = self.make_leg()
+        self.assertTrue(leg.start())
+        self.assertTrue(leg.uses_source)
+        # Performance (AC or battery): off on managed Apple radios only.
+        self.assertEqual(pm.apply_legs([leg], 'performance', False, 'adapter'), ['wifi_ps'])
+        self.assertEqual(self.states['wlan0'], 'off')
+        self.assertEqual(self.states['wlan1'], 'off')
+        self.assertEqual(self.states['wlan2'], 'off')
+        self.assertEqual(leg.applied, 'off')
+        self.assertEqual(leg.interfaces, ['wlan0', 'wlan1'])
+        # Balanced on AC: stays off.
+        self.assertEqual(pm.apply_legs([leg], 'balanced', False, 'adapter'), [])
+        # Balanced on battery: turns on.
+        self.assertEqual(pm.apply_legs([leg], 'balanced', False, 'battery'), ['wifi_ps'])
+        self.assertEqual(self.states['wlan0'], 'on')
+        self.assertEqual(self.states['wlan1'], 'on')
+        self.assertEqual(leg.applied, 'on')
+        # Desktop (no battery, source=None) in balanced: off.
+        self.assertEqual(pm.apply_legs([leg], 'balanced', False, None), ['wifi_ps'])
+        self.assertEqual(self.states['wlan0'], 'off')
+        # Power saver on AC or desktop: on.
+        self.assertEqual(pm.apply_legs([leg], 'power-saver', False, 'adapter'), ['wifi_ps'])
+        self.assertEqual(self.states['wlan0'], 'on')
+        self.assertEqual(self.states['wlan1'], 'on')
+        # Performance on battery: off.
+        self.assertEqual(pm.apply_legs([leg], 'performance', False, 'battery'), ['wifi_ps'])
+        self.assertEqual(self.states['wlan0'], 'off')
+        self.assertEqual(self.states['wlan1'], 'off')
+        # Clean stop restores each interface to its own boot baseline.
+        self.assertEqual(leg.end(), {})
+        self.assertEqual(self.states['wlan0'], 'on')
+        self.assertEqual(self.states['wlan1'], 'off')
+
+    def test_nm_override_is_respected(self):
+        self.add_iface('wlan0', 'apple_centauri', ps='off', nm_auto=False)
+        leg = self.make_leg()
+        self.assertTrue(leg.start())
+        self.assertEqual(pm.apply_legs([leg], 'power-saver', False, 'battery'), [])
+        self.assertEqual(self.writes, [])
+        self.assertEqual(leg.applied, 'override')
+
+    def test_reconcile_after_nm_connect_and_late_hotplug(self):
+        leg = self.make_leg()
+        # Starts cleanly even before wlan0 probes (e.g. early boot or deep-sleep reprobe).
+        self.assertTrue(leg.start())
+        self.assertEqual(pm.apply_legs([leg], 'balanced', False, 'battery'), [])
+        self.assertIsNone(leg.applied)
+        self.assertEqual(leg.interfaces, [])
+        # Interface appears later with NM default ps=off.
+        self.add_iface('wlan0', 'apple_centauri_t6050', ps='off')
+        self.assertEqual(pm.apply_legs([leg], 'balanced', False, 'battery', reconcile_wifi=True), ['wifi_ps'])
+        self.assertEqual(self.states['wlan0'], 'on')
+        self.assertEqual(leg.interfaces, ['wlan0'])
+        self.assertTrue(leg.consume_baselines_dirty())
+        self.assertEqual(leg.baselines(), {'wifi_ps:wlan0': 'off'})
+        # NetworkManager reconnect flips ps back to off behind our back; reconcile fixes it.
+        self.states['wlan0'] = 'off'
+        self.assertEqual(pm.apply_legs([leg], 'balanced', False, 'battery', reconcile_wifi=True), ['wifi_ps'])
+        self.assertEqual(self.states['wlan0'], 'on')
+
+    def test_config_overrides_and_events(self):
+        self.add_iface('wlan0', 'iwlwifi', ps='off')
+        leg = self.make_leg({'wifi_ps.drivers': 'all', 'wifi_ps.balanced.adapter': 'on'})
+        self.assertTrue(leg.start())
+        self.assertEqual(pm.apply_legs([leg], 'balanced', False, 'adapter'), ['wifi_ps'])
+        self.assertEqual(self.states['wlan0'], 'on')
+        # Event parsers for NM activation and net uevents.
+        self.assertTrue(pm.nm_device_activated(
+            b'{"type":"signal","interface":"org.freedesktop.NetworkManager.Device",'
+            b'"member":"StateChanged","payload":{"type":"uuu","data":[100,70,0]}}\n'
+        ))
+        self.assertFalse(pm.nm_device_activated(
+            b'{"type":"signal","interface":"org.freedesktop.NetworkManager.Device",'
+            b'"member":"StateChanged","payload":{"type":"uuu","data":[30,20,0]}}\n'
+        ))
+        self.assertTrue(pm.is_net_event(b'add@/devices/pci/net/wlan0\0ACTION=add\0SUBSYSTEM=net\0'))
+        self.assertFalse(pm.is_net_event(b'remove@/devices/pci/net/wlan0\0ACTION=remove\0SUBSYSTEM=net\0'))
+
+    def test_failed_write_retries_and_external_flip_reconciles(self):
+        self.add_iface('wlan0', 'brcmfmac', ps='off')
+        fail = {'on': True}
+        saved_order = []
+
+        def flakey_set(iface, state):
+            saved_order.append(('set', iface, state))
+            if fail['on']:
+                return False
+            return self._set_ps(iface, state)
+
+        leg = self.make_leg({'_wifi_set_ps': flakey_set})
+        leg._on_baseline = lambda: saved_order.append(('save', dict(leg.baselines())))
+        self.assertTrue(leg.start())
+        # Failed write clears _last_key and flags _needs_retry so next apply retries without reconcile.
+        self.assertEqual(pm.apply_legs([leg], 'balanced', False, 'battery'), [])
+        self.assertTrue(leg._needs_retry)
+        self.assertIsNone(leg._last_key)
+        fail['on'] = False
+        self.assertEqual(pm.apply_legs([leg], 'balanced', False, 'battery'), ['wifi_ps'])
+        self.assertFalse(leg._needs_retry)
+        self.assertEqual(self.states['wlan0'], 'on')
+        # External writer (e.g. NM dispatcher) flips state back to off; reconcile restores it.
+        self.states['wlan0'] = 'off'
+        self.assertEqual(pm.apply_legs([leg], 'balanced', False, 'battery', reconcile_wifi=True), ['wifi_ps'])
+        self.assertEqual(self.states['wlan0'], 'on')
+        # Hotplug baseline is saved BEFORE set_ps writes the new state.
+        saved_order.clear()
+        self.add_iface('wlan1', 'apple_centauri', ps='off')
+        self.assertEqual(pm.apply_legs([leg], 'balanced', False, 'battery', reconcile_wifi=True), ['wifi_ps'])
+        self.assertEqual(saved_order[0][0], 'save')
+        self.assertEqual(saved_order[0][1]['wifi_ps:wlan1'], 'off')
+        self.assertEqual(saved_order[1], ('set', 'wlan1', 'on'))
+
+    def test_stop_preserves_unreadable_baselines_but_respects_overrides(self):
+        for name in ('wlan0', 'wlan1', 'wlan2'):
+            self.add_iface(name, 'brcmfmac')
+        leg = self.make_leg()
+        leg.start()
+        leg.apply('power-saver')
+        self.nm_auto.update(wlan0=None, wlan1=False)
+        self.states['wlan2'] = None
+        self.writes.clear()
+        self.assertEqual(leg.end(), {'wifi_ps:wlan0': 'off', 'wifi_ps:wlan2': 'off'})
+        self.assertEqual(self.writes, [])
+
+    def test_transient_nm_lookup_error_fails_closed_and_retries(self):
+        self.add_iface('wlan0', 'brcmfmac', ps='off', nm_auto=None)
+        leg = self.make_leg()
+        self.assertTrue(leg.start())
+        # Transient nmcli timeout (None): do not overwrite, schedule retry.
+        self.assertEqual(pm.apply_legs([leg], 'power-saver', False, 'adapter'), [])
+        self.assertEqual(self.states['wlan0'], 'off')
+        self.assertTrue(leg._needs_retry)
+        self.assertIsNone(leg._last_key)
+        # Once nmcli recovers and reports default (True), retry succeeds.
+        self.nm_auto['wlan0'] = True
+        self.assertEqual(pm.apply_legs([leg], 'power-saver', False, 'adapter', reconcile_wifi=True), ['wifi_ps'])
+        self.assertEqual(self.states['wlan0'], 'on')
+        self.assertFalse(leg._needs_retry)
 
 
 if __name__ == '__main__':
