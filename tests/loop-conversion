@@ -111,15 +111,21 @@ umount "$scratch/mnt"
 mount "$esp" "$scratch/mnt"
 printf 'format=1\nencrypt=1\nlane=edge\n' > "$scratch/mnt/omarchy/install.conf"
 umount "$scratch/mnt"
-if [[ ${AURORA_TEST_INTERRUPT:-0} == 1 ]]; then
-  # Kill only this disposable cryptsetup process after its conversion starts,
-  # then exercise the image adapter's durable Boot journal and resume path.
+interrupt=${AURORA_TEST_INTERRUPT:-0}
+if [[ $interrupt == 1 || $interrupt == completed ]]; then
+  # Interrupt an active conversion (1) or stop after cryptsetup succeeds
+  # but before the adapter can record phase=encrypted (completed).
   export REAL_CRYPTSETUP
   REAL_CRYPTSETUP=$(command -v cryptsetup)
   mkdir -p "$scratch/wrappers"
   cat > "$scratch/wrappers/cryptsetup" <<'EOF'
 #!/bin/bash
 if [[ $1 == reencrypt && $2 == --encrypt ]]; then
+  if [[ $AURORA_TEST_INTERRUPT == completed ]]; then
+    "$REAL_CRYPTSETUP" "$@" || exit $?
+    touch "$0.completed" || exit 1
+    exit 137
+  fi
   device=${@: -1}
   "$REAL_CRYPTSETUP" "$@" &
   child=$!
@@ -150,8 +156,12 @@ EOF
   chmod 0755 "$scratch/wrappers/cryptsetup"
   export PATH="$scratch/wrappers:$PATH"
   if timeout --kill-after=5s 120s bash -x "$repo/libexec/aurora-initrd-root"; then
-    echo 'Expected to interrupt active reencryption' >&2
+    echo 'Expected to interrupt the conversion before the journal update' >&2
     exit 1
+  fi
+  if [[ $interrupt == completed ]]; then
+    [[ -f $scratch/wrappers/cryptsetup.completed ]]
+    printf 'Conversion completed before the journal update\n'
   fi
   cryptsetup isLuks "$root"
   mount "$boot" "$scratch/mnt"
@@ -161,11 +171,17 @@ EOF
   printf 'Resuming interrupted conversion with the saved Boot key\n'
 fi
 timeout --kill-after=5s 120s bash -x "$repo/libexec/aurora-initrd-root"
-if [[ ${AURORA_TEST_INTERRUPT:-0} == 1 ]]; then
+if [[ $interrupt == 1 ]]; then
   mount "$boot" "$scratch/mnt"
   grep -Fq 'Device requires reencryption recovery. Run repair first.' \
     "$scratch/mnt/omarchy/reencrypt-last-error.txt"
   [[ $(stat -c %s "$scratch/mnt/omarchy/luks-header-before-recovery.bin") -ge 16777216 ]]
+  umount "$scratch/mnt"
+elif [[ $interrupt == completed ]]; then
+  mount "$boot" "$scratch/mnt"
+  [[ ! -e $scratch/mnt/omarchy/reencrypt-last-error.txt ]]
+  [[ ! -e $scratch/mnt/omarchy/luks-header-before-recovery.bin ]]
+  grep -qx phase=configured "$scratch/mnt/omarchy/encrypt.state"
   umount "$scratch/mnt"
 fi
 cryptsetup isLuks "$root"
