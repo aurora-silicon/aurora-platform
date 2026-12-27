@@ -149,45 +149,99 @@ def watch_menu(cpu, image, report, *, component="menu"):
     hook = cpu.hook_add(un.UC_HOOK_EDGE_GENERATED, branch)
 
 
+def _pe_image_size(header):
+    """Best-effort PE file length (including optional authenticode certificate table)."""
+    if len(header) < 64 or header[:2] != b"MZ":
+        return None
+    pe, = struct.unpack_from("<I", header, 60)
+    if pe + 24 > len(header) or header[pe:pe + 4] != b"PE\0\0":
+        return None
+    sections, = struct.unpack_from("<H", header, pe + 6)
+    opt_size, = struct.unpack_from("<H", header, pe + 20)
+    table_end = pe + 24 + opt_size + sections * 40
+    if table_end > len(header) or not sections:
+        return None
+    end = 0
+    for idx in range(sections):
+        off = pe + 24 + opt_size + idx * 40
+        _, _, _, raw_size, raw_ptr = struct.unpack_from("<8sIIII", header, off)
+        if raw_size:
+            end = max(end, raw_ptr + raw_size)
+    # PE32+ (magic 0x20b) security directory (index 4) holds raw file offset + size.
+    if opt_size >= 152 and struct.unpack_from("<H", header, pe + 24)[0] == 0x20b:
+        num_rvas, = struct.unpack_from("<I", header, pe + 24 + 108)
+        if num_rvas > 4:
+            sec_off, sec_size = struct.unpack_from("<II", header, pe + 24 + 112 + 4 * 8)
+            if sec_off and sec_size:
+                end = max(end, sec_off + sec_size)
+    return end if 0 < end <= (16 << 20) else None
+
+
 class Transfer:
     """Watch for a complete EFI application on a run of consecutive LBAs."""
 
     def __init__(self):
         self.seen = False
-        self.hash = None
         self.next = None
         self.expected = None
         self.data = bytearray()
         self.ready = None
+        self._candidates = []
 
     def observe(self, lba, data):
         # menu.build_disk writes contiguous EFI files to an empty FAT volume.
         # Match the full source digest on bytes actually transferred to the
-        # guest, including an 8-byte aligned certificate table at the end of PE files.
+        # guest, tracking adjacent MZ starts independently and checking both
+        # exact PE file lengths and 8-byte aligned boundaries.
         for offset in range(0, len(data), 4096):
             if self.seen:
                 return
             block = lba + offset // 4096
-            if self.next != block:
-                if data[offset:offset + 2] != b"MZ":
+            chunk = data[offset:offset + 4096]
+            active = []
+            waiting = []
+            for cand in self._candidates:
+                if len(cand["data"]) >= (16 << 20):
                     continue
-                self.hash = hashlib.sha256()
-                self.data.clear()
-            if len(self.data) >= 16 << 20:
-                # An unrelated PE (e.g. a kernel) is not a menu candidate.
-                self.next = None
-                self.data.clear()
-                continue
-            self.next = block + 1
-            for pos in range(offset, offset + 4096, 8):
-                self.hash.update(data[pos:pos + 8])
-                if self.hash.hexdigest() == self.expected:
-                    self.seen = True
-                    self.data.extend(data[offset:pos + 8])
-                    if self.ready:
-                        self.ready(bytes(self.data))
-                    return
-            self.data.extend(data[offset:offset + 4096])
+                if cand["next"] == block:
+                    active.append(cand)
+                else:
+                    waiting.append(cand)
+            if chunk[:2] == b"MZ":
+                active.append(dict(next=block, hash=hashlib.sha256(), data=bytearray(),
+                                   pe_size=_pe_image_size(chunk)))
+            updated = []
+            for cand in active:
+                cand["next"] = block + 1
+                base_len = len(cand["data"])
+                pe_size = cand["pe_size"]
+                if pe_size is not None and base_len < pe_size <= base_len + 4096:
+                    tail = pe_size - base_len
+                    exact = cand["hash"].copy()
+                    exact.update(chunk[:tail])
+                    if exact.hexdigest() == self.expected:
+                        self.seen = True
+                        self.next = block + 1
+                        cand["data"].extend(chunk[:tail])
+                        self.data = cand["data"]
+                        self._candidates = []
+                        if self.ready:
+                            self.ready(bytes(self.data))
+                        return
+                for pos in range(0, 4096, 8):
+                    cand["hash"].update(chunk[pos:pos + 8])
+                    if cand["hash"].hexdigest() == self.expected:
+                        self.seen = True
+                        self.next = block + 1
+                        cand["data"].extend(chunk[:pos + 8])
+                        self.data = cand["data"]
+                        self._candidates = []
+                        if self.ready:
+                            self.ready(bytes(self.data))
+                        return
+                cand["data"].extend(chunk)
+                updated.append(cand)
+            self._candidates = (waiting + updated)[-16:]
 
     def record(self, report, name):
         if not self.seen or name + "_entry" not in report:
@@ -699,6 +753,8 @@ def execute(args, report, log, disk):
             data = bytes(cpu.mem_read(page, 16384))
             if b"Booting Linux on physical CPU 0x" not in data:
                 continue
+            if ((page + 16384) >> 21) in mapped:
+                data += bytes(cpu.mem_read(page + 16384, 16384))
             records = printk(data, model)
             if records:
                 report["printk"] = records
@@ -746,7 +802,7 @@ def execute(args, report, log, disk):
     report["linux_fdt_sha256"] = sha(blob)
     (args.out / "linux.dtb").write_bytes(blob)
     linux = fdt.load(blob)
-    if row["board"] == "j700" and "stage1_run" in row:
+    if row["board"] == "j700" and row.get("raw_adt_sha256"):
         import adt
         import fill
         if __package__:

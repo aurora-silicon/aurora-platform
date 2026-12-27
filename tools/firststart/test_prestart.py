@@ -132,6 +132,11 @@ class PrestartTests(unittest.TestCase):
         for unit in ("", "other target", "aurora-qa-initrd-watchdog.timer", "../foo.timer"):
             with self.assertRaises(ValueError):
                 check.script(self.before, "7.4-test", unit, self.pair, "", "")
+        # Prerelease kernel versions with '~' are allowed; embedded heredoc delimiter is refused.
+        rendered = check.script(self.before, "7.4.0~rc1-aurora", self.unit, self.pair, "true\n", "")
+        self.assertIn("release=7.4.0~rc1-aurora", rendered)
+        with self.assertRaisesRegex(ValueError, "heredoc delimiter"):
+            check.script(self.before, "7.4-test", self.unit, self.pair, "FIRSTSTART_SHARED_CHECK\n", "")
 
     def test_exit_and_terminal_record_and_copy_required(self):
         site = self.root / "checker"

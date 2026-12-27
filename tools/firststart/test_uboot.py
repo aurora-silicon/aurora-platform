@@ -176,6 +176,27 @@ class ReplayTests(unittest.TestCase):
         self.storage.menu.observe(4, last.ljust(4096, b"\0"))
         self.assertTrue(self.storage.menu.seen)
 
+    def test_transfer_matches_adjacent_pe_files_and_unaligned_pe_length(self):
+        # First PE occupies LBA 10, second PE starts immediately at LBA 11.
+        pe1 = b"MZ" + bytes(4094)
+        # Minimal PE32+ header declaring 1 section ending at unaligned offset 4101.
+        hdr = bytearray(4096)
+        hdr[0:2] = b"MZ"
+        struct.pack_into("<I", hdr, 60, 0x80)
+        hdr[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<H", hdr, 0x80 + 6, 1)    # NumberOfSections
+        struct.pack_into("<H", hdr, 0x80 + 20, 0xF0)  # SizeOfOptionalHeader
+        struct.pack_into("<H", hdr, 0x80 + 24, 0x20B)  # PE32+
+        sec = 0x80 + 24 + 0xF0
+        struct.pack_into("<8sIIII", hdr, sec, b".text\0\0\0", 5, 0x1000, 5, 4096)
+        pe2_tail = b"12345"  # total length 4101 (not 8-byte aligned)
+        pe2 = bytes(hdr) + pe2_tail
+        transfer = uboot.Transfer()
+        transfer.expected = uboot.sha(pe2)
+        transfer.observe(10, pe1 + bytes(hdr) + pe2_tail.ljust(4096, b"\0"))
+        self.assertTrue(transfer.seen)
+        self.assertEqual(bytes(transfer.data), pe2)
+
     def test_unaligned_read_and_isolated_write(self):
         self.storage.transfer(2, 1, 1, 1024, 8192)
         self.assertEqual(self.memory.mem_read(1024, 3072), b"B" * 3072)

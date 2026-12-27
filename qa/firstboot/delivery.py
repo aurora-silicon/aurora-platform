@@ -120,9 +120,12 @@ def measure(raw: bytes, models: Path, archive: Path) -> dict:
             raise ValueError("catalog mixes deliveries across models")
     # Check the same release identity as the promotion gate before running
     # the model matrix, including split deliveries and held boards.
-    pieces = artifact.get("parts", [])
-    if not isinstance(pieces, list) or any(not isinstance(p, dict) for p in pieces):
-        raise ValueError("invalid signed payload parts")
+    if "parts" in artifact:
+        pieces = artifact["parts"]
+        if not isinstance(pieces, list) or not pieces or any(not isinstance(p, dict) for p in pieces):
+            raise ValueError("invalid signed payload parts")
+    else:
+        pieces = []
     release = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/releases/download/([^/?#]+)/[^/?#]+")
 
     def source(piece):

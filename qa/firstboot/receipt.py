@@ -261,12 +261,14 @@ def attach_first_start(receipt: dict, inputs: list[str], *, lab: str) -> None:
     """Attach only complete, matched image starts. The release gate independently
     checks the mandatory case set, ZIP digest, families and catalog identity.
     """
+    seen_logs = {}
     for profile, directory in first_start_directories(receipt, inputs).items():
         chain = json.loads((directory / "chain/chain.json").read_bytes())
         payload = chain.get("payload_sha256")
         release = chain.get("kernel_release")
         if (chain.get("scope") != "image-first-start" or chain.get("status") != "pass"
-                or not re.fullmatch(r"[0-9a-f]{64}", payload or "") or not release
+                or not re.fullmatch(r"[0-9a-f]{64}", payload or "")
+                or not isinstance(release, str) or not re.fullmatch(r"[A-Za-z0-9_.+~-]{1,128}", release)
                 or not chain.get("emulation")):
             raise ValueError(f"{profile}: missing full emulation or lab evidence")
         hardware = json.loads((directory / "lab/lab.json").read_bytes())
@@ -306,11 +308,27 @@ def attach_first_start(receipt: dict, inputs: list[str], *, lab: str) -> None:
         if not any(row.get("board") == hardware.get("board")
                    and all(row.get(k) and row[k] == hardware.get(k) for k in identity) for row in rows):
             raise ValueError(f"{profile}: wrong image on lab Mac")
-        for row in [*rows, hardware]:
+        profile_logs = set()
+        for kind, row in [("emulation", r) for r in rows] + [("lab", hardware)]:
             if (row.get("status") != "pass" or row.get("payload_sha256") != payload
                     or row.get("kernel_release") != release or row.get("regressions")
                     or row.get("stages") != ["stage2", "u-boot", "menu", "kernel"]):
                 raise ValueError(f"{profile}: failed, mismatched or partial image start")
+            log_hash = row.get("log_sha256")
+            if not isinstance(log_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", log_hash):
+                raise ValueError(f"{profile}: missing or invalid log_sha256")
+            if log_hash in profile_logs:
+                raise ValueError(f"{profile}: reused log_sha256")
+            profile_logs.add(log_hash)
+            fields = ("board", "stage1_template_sha256", "boot_sha256", "menu", "menu_sha256", "kernel_release")
+            if kind == "emulation":
+                fields += ("cpu_variant", "variant", "adt_sha256", "handoff_sha256", "uboot_sha256")
+            else:
+                fields += ("lab", "stage1_sha256", "stage2", "system_firmware", "stub_firmware",
+                           "observed_at", "esp_clean_sha256")
+            capture = (payload, kind, *(row.get(k) for k in fields))
+            if seen_logs.setdefault(log_hash, capture) != capture:
+                raise ValueError(f"{profile}: reused log_sha256 across different first-start measurements")
         if any(hardware.get(k) is not True for k in ("internal_ssd", "one_shot", "watchdog", "returned")):
             raise ValueError(f"{profile}: incomplete hardware recovery evidence")
         receipt["profiles"][profile]["first_start"] = {

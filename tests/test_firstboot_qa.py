@@ -658,10 +658,11 @@ class ReviewedReceiptTests(unittest.TestCase):
     def measurements(self):
         row = dict(board="j473", status="pass", stages=["stage2", "u-boot", "menu", "kernel"],
                    kernel_release="test", stage1_template_sha256="d" * 64, payload_sha256="a" * 64,
-                   menu="grub", menu_sha256="b" * 64, boot_sha256="c" * 64)
+                   menu="grub", menu_sha256="b" * 64, boot_sha256="c" * 64, log_sha256="1" * 64)
         hardware = dict(row, lab="ryan-lab", internal_ssd=True, one_shot=True, watchdog=True, returned=True,
                         stage1_sha256="e" * 64, root_type="btrfs", root_path="/root", system_firmware="27.3",
-                        stub_firmware="27.2", stage2="s2", esp_clean_sha256="7" * 64, observed_at="2026-12-27T05:50:00+00:00")
+                        stub_firmware="27.2", stage2="s2", esp_clean_sha256="7" * 64,
+                        log_sha256="2" * 64, observed_at="2026-12-27T05:50:00+00:00")
         chain = dict(scope="image-first-start", status="pass", payload_sha256=row["payload_sha256"],
                      kernel_release="test", emulation=[dict(row, cpu_variant="8c-10g", linux_cpu_count=8)])
         for name, body in (("chain", chain), ("lab", hardware)):

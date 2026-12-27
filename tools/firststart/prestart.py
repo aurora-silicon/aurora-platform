@@ -111,11 +111,15 @@ if [[ -n "${nix_system:-}" ]]; then
     [[ $module_link =~ ^$store$ ]]
     parent=$m$module_link/lib/modules
     [[ "$(realpath -e "$parent")" = "$parent" && -d "$parent" ]]
-    target=$(readlink "$parent/$release")
-    [[ $target = */lib/modules/"$release" ]]
-    base=${target%/lib/modules/"$release"}
-    [[ $base =~ ^$store$ ]]
-    modules=$m$target
+    if [[ -L "$parent/$release" ]]; then
+        target=$(readlink "$parent/$release")
+        [[ $target = */lib/modules/"$release" ]]
+        base=${target%/lib/modules/"$release"}
+        [[ $base =~ ^$store$ ]]
+        modules=$m$target
+    else
+        modules=$parent/$release
+    fi
     [[ ! -e "$parent/lib" && $(realpath -e "$modules") = "$modules" ]]
     [[ -s "$modules/modules.dep" && ! -L "$modules/modules.dep" ]]
 else
@@ -171,10 +175,12 @@ fi
 
 def script(before, release, unit, pair, checker, mount_root, system=None):
     import uuid
-    if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*", release)
+    if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+~-]*", release)
             or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.@-]*\.(timer|service)", unit)
             or unit == "aurora-qa-initrd-watchdog.timer"):
         raise ValueError("expected guest release and qualified site deadman unit")
+    if "\nFIRSTSTART_SHARED_CHECK\n" in "\n" + checker + "\n":
+        raise ValueError("prestart checker contains reserved heredoc delimiter")
     if system is not None and not re.fullmatch(NIX_SYSTEM, system):
         raise ValueError("invalid NixOS system path")
     image, initrd = pair

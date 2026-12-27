@@ -447,7 +447,7 @@ class LabTests(unittest.TestCase):
             lab.run(self.args)
         self.assert_no_pass()
         self.assert_released()
-        self.abnormal.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.abnormal.call_args_list], list(lab.HOSTS[BOARD]))
 
     def test_stale_model_stops_before_controller_or_copy(self):
         self.select.side_effect = ValueError("different model delivery")
@@ -1176,7 +1176,7 @@ class LabTests(unittest.TestCase):
         self.wait.side_effect = wait
         with self.assertRaisesRegex(lab.hw.BootSafetyRefusal, "reservation"):
             lab.run(self.args)
-        self.abnormal.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.abnormal.call_args_list], list(lab.HOSTS[BOARD]))
         self.assertNotIn("deadman-complete", self.events)
         self.assertNotIn("cleanup", self.events)
         self.assertNotIn(("release", BOARD), self.events)
@@ -1286,7 +1286,7 @@ class LabTests(unittest.TestCase):
         with self.assertRaisesRegex(lab.hw.BootSafetyRefusal, "rollback"):
             lab.run(self.args)
         self.assertEqual(self.events[-2:], ["reboot", "inventory"])
-        self.abnormal.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.abnormal.call_args_list], list(lab.HOSTS[BOARD]))
         self.assert_no_pass()
 
     def test_rollback_requires_healthy_original_host_before_release(self):
@@ -1303,14 +1303,14 @@ class LabTests(unittest.TestCase):
         with self.assertRaisesRegex(lab.hw.BootSafetyRefusal, "deadman"):
             lab.run(self.args)
         self.wait.assert_called_once()
-        self.abnormal.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.abnormal.call_args_list], list(lab.HOSTS[BOARD]))
         self.assert_no_pass()
 
     def test_clean_log_without_esp_cleanup_cannot_pass(self):
         self.cleanup_record = b""
         with self.assertRaisesRegex(ValueError, "ESP cleanup"):
             lab.run(self.args)
-        self.abnormal.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.abnormal.call_args_list], list(lab.HOSTS[BOARD]))
         self.assert_no_pass()
         self.assertTrue((self.args.out / "guest.log").read_bytes().endswith(b"--- complete\n"))
         self.assertEqual((self.args.out / "esp-clean").read_bytes(), b"")
@@ -1326,7 +1326,7 @@ class LabTests(unittest.TestCase):
         lab.run(self.args)
         self.assert_released()
         self.copy.assert_called_once()
-        self.restart.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.restart.call_args_list], list(lab.HOSTS[BOARD]))
         self.abnormal.assert_not_called()
         self.wait.assert_called_once()
         self.assertEqual(self.wait.call_args.args, (lab.HOSTS[BOARD][0], ident(5), "installed"))
@@ -1411,7 +1411,7 @@ class LabTests(unittest.TestCase):
         self.wait.side_effect = TimeoutError("no return")
         with self.assertRaisesRegex(TimeoutError, "no return"):
             lab.run(self.args)
-        self.abnormal.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.abnormal.call_args_list], list(lab.HOSTS[BOARD]))
         self.assertNotIn("guest", self.events)
         self.assertNotIn("deadman-cancel", self.events)
         self.assertNotIn("deadman-complete", self.events)
@@ -1434,7 +1434,7 @@ class LabTests(unittest.TestCase):
                          ["inventory", "deadman-cancel", "deadman-idle", "cleanup", "preflight"])
         self.assertEqual(self.events.count("arm"), 1)
         self.assertEqual(self.events.count("reboot"), 1)
-        self.abnormal.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.abnormal.call_args_list], list(lab.HOSTS[BOARD]))
         self.assert_released()
         self.assert_no_pass()
         self.assertEqual(json.loads((self.args.out / "recovered.json").read_text())["status"], "recovered-without-pass")
@@ -1443,7 +1443,7 @@ class LabTests(unittest.TestCase):
         self.interrupted(SystemExit)
         self.abnormal.assert_not_called()
         lab.recover(self.args)
-        self.abnormal.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.abnormal.call_args_list], list(lab.HOSTS[BOARD]))
         self.assert_released()
         self.assert_no_pass()
 
@@ -1564,7 +1564,7 @@ class LabTests(unittest.TestCase):
         self.after["root_source"] = "different"
         with self.assertRaisesRegex(ValueError, "production"):
             lab.run(self.args)
-        self.abnormal.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.abnormal.call_args_list], list(lab.HOSTS[BOARD]))
         self.assertNotIn("cleanup", self.events)
         self.assert_no_pass()
 
@@ -1590,7 +1590,7 @@ class LabTests(unittest.TestCase):
         self.marker = "armed"
         with self.assertRaisesRegex(ValueError, "restoration"):
             lab.run(self.args)
-        self.abnormal.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.abnormal.call_args_list], list(lab.HOSTS[BOARD]))
         self.assertNotIn("guest", self.events)
         self.assert_no_pass()
 
@@ -1598,7 +1598,7 @@ class LabTests(unittest.TestCase):
         self.restored["saved_entry"] = "changed"
         with self.assertRaisesRegex(ValueError, "restoration"):
             lab.run(self.args)
-        self.abnormal.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.abnormal.call_args_list], list(lab.HOSTS[BOARD]))
         self.assert_no_pass()
 
     def test_changed_return_firmware_keeps_locks_for_review(self):
@@ -1612,7 +1612,7 @@ class LabTests(unittest.TestCase):
         self.dmesg += "Asynchronous SError Interrupt\n"
         with self.assertRaisesRegex(ValueError, "failed boot"):
             lab.run(self.args)
-        self.abnormal.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.abnormal.call_args_list], list(lab.HOSTS[BOARD]))
         self.assertIn("SError", (self.args.out / "guest.log").read_text())
         self.assert_no_pass()
 
@@ -1646,11 +1646,62 @@ class LabTests(unittest.TestCase):
 
     def test_pacing_hosts_includes_board_and_primary_alias(self):
         aliases = lab.pacing_hosts("j316s", "m1pro")
-        self.assertIn("m1pro", aliases)
-        self.assertIn("j316s", aliases)
+        self.assertEqual(aliases, ("m1pro", "j316s", "m1pro-linux", "j316s-linux"))
         with patch.object(lab.hw, "record_abnormal_return") as rec:
             lab.record_abnormal("m1pro", self.root, board="j316s")
-            self.assertEqual([c.args[0] for c in rec.call_args_list], ["m1pro", "j316s"])
+            self.assertEqual([c.args[0] for c in rec.call_args_list], list(aliases))
+        with patch.object(lab.hw, "record_restart") as rec:
+            lab.record_restarts("j316s", "m1pro")
+            self.assertEqual([c.args[0] for c in rec.call_args_list], list(aliases))
+
+    def test_locks_timeout_still_releases_lock_created_before_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            swarm = Path(tmp)
+            released = []
+
+            def fake_run(cmd, **kwargs):
+                action, name = cmd[2], cmd[3]
+                if action == "take":
+                    lock_dir = swarm / "locks" / name
+                    lock_dir.mkdir(parents=True)
+                    (lock_dir / "owner").write_text("TESTLANE 07:00 internal SSD first start 0123456789abcdef\n")
+                    if name == lab.HOSTS[BOARD][1]:
+                        raise subprocess.TimeoutExpired(cmd, 10)
+                elif action == "release":
+                    released.append(name)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch.object(lab.subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    with lab.locks(BOARD, [], "0123456789abcdef", swarm=swarm, lane="TESTLANE"):
+                        pass
+            self.assertEqual(released, [lab.HOSTS[BOARD][1], lab.HOSTS[BOARD][0]])
+
+    def test_recovery_disarms_deadman_even_when_disposable_uuid_blank_mid_rotation(self):
+        self.interrupted()
+        self.after["ROOT_uuid"] = ""
+        lab.recover(self.args)
+        self.assertIn("deadman-cancel", self.events)
+        self.assertIn("cleanup", self.events)
+        rec = json.loads((self.args.out / "recovered.json").read_text())
+        self.assertEqual(rec["status"], "recovered-without-pass")
+        self.assertTrue(rec.get("disposable_warnings"))
+        self.assert_released()
+
+    def test_refused_reboot_clean_rollback_does_not_charge_abnormal_return(self):
+        self.reboot_rc = 255
+        self.reboot_stdout = ""
+        with self.assertRaisesRegex(RuntimeError, "reboot request refused"):
+            lab.run(self.args)
+        self.assertFalse(self.abnormal.called)
+        self.assert_released()
+
+    def test_mount_scripts_run_in_private_mount_namespace(self):
+        wrapped = lab._private_mount_ns("echo ok")
+        self.assertIn("unshare --mount --propagation private", wrapped)
+        self.assertIn("echo ok", wrapped)
+        with self.assertRaises(ValueError):
+            lab._private_mount_ns("FIRSTSTART_UNSHARE")
 
     def test_observer_rejects_non_uuid_esp(self):
         source = (lab.HERE / "lab-observer.sh").read_text()

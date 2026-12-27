@@ -154,7 +154,7 @@ def image_plan(archive, board, esp):
             for name in names:
                 rel = name.removeprefix("esp/")
                 if (not name.startswith("esp/") or name.endswith("/")
-                        or not rel.lower().startswith(("efi/", "aurora/limine/", "limine.conf"))):
+                        or not (rel.lower() == "limine.conf" or rel.lower().startswith(("efi/", "aurora/limine/")))):
                     continue
                 if (not re.fullmatch(r"[a-zA-Z0-9._/ +~-]+", rel)
                         or any(not part or part.endswith((" ", ".")) for part in rel.split("/"))
@@ -195,6 +195,13 @@ def locks(board, recovery, nonce, *, swarm=None, lane=None, host=None):
             try:
                 subprocess.run(["zsh", swarm / "lock.sh", "take", name, lane, f"internal SSD first start {nonce}"],
                                check=True, timeout=10, stdout=subprocess.PIPE, text=True)
+            except subprocess.TimeoutExpired:
+                try:
+                    require_locks([name], nonce, swarm=swarm, lane=lane)
+                    held.append(name)
+                except hw.BootSafetyRefusal:
+                    pass
+                raise
             except subprocess.CalledProcessError as exc:
                 if exc.stdout:
                     print(exc.stdout.strip(), file=sys.stderr)
@@ -439,7 +446,12 @@ def installer_ids(meta, archive, plan):
 
 def check_metadata(args, plan):
     """Never infer permission to skip ID rotation from a missing file on disk."""
-    raw = delivery.verify_signature(args.catalog, args.catalog_key, args.metadata.parent)
+    out = getattr(args, "out", None)
+    if out is not None and Path(out).parent.is_dir():
+        raw = delivery.verify_signature(args.catalog, args.catalog_key, Path(out).parent)
+    else:
+        with tempfile.TemporaryDirectory(prefix="firststart-sig-") as scratch:
+            raw = delivery.verify_signature(args.catalog, args.catalog_key, Path(scratch))
     record = delivery.measure(raw, args.models, args.archive)
     model, = (row for row in json.loads(raw)["models"] if row["deviceIdentifier"] == "apple," + args.board)
     data = args.metadata.read_bytes()
@@ -629,6 +641,13 @@ done <<<"$mounts"
 """
 
 
+def _private_mount_ns(script):
+    """Run mount-using remote checks in a private mount namespace so a dropped SSH session cannot strand a mount."""
+    if "\nFIRSTSTART_UNSHARE\n" in "\n" + script + "\n":
+        raise ValueError("unexpected namespace sentinel in remote script")
+    return "unshare --mount --propagation private bash <<'FIRSTSTART_UNSHARE'\n" + script + "\nFIRSTSTART_UNSHARE\n"
+
+
 def check_target(host, before, plan):
     # No writes to the trial partitions. The installer has already staged
     # the root observer. Insist on the exact service, boot and EFI bytes.
@@ -693,7 +712,7 @@ for prefix in "" sysinit.target.wants/; do
         sed '/^#/d; /^$/d' | cmp - <(sed '/^#/d; /^$/d' "$unit")
 done
 """
-    text = hw._ssh(host, script, timeout=150).stdout
+    text = hw._ssh(host, _private_mount_ns(script), timeout=150).stdout
     if fixed:
         if text:
             raise ValueError("unexpected install-ids on fixed-ID image")
@@ -749,7 +768,7 @@ mount -t ext4 -o ro,noload,nosuid,nodev,noexec /dev/disk/by-partuuid/{after['BOO
 printf 'boot_uuid=%s\\nroot_uuid=%s\\n' {after['BOOT_uuid']} {after['ROOT_uuid']} | cmp - "$m/aurora/install-ids.applied"
 '''
     # The SSH helper uses text mode. Preserve CRLF and hash the exact ESP bytes.
-    return base64.b64decode(hw._ssh(host, script).stdout, validate=True)
+    return base64.b64decode(hw._ssh(host, _private_mount_ns(script)).stdout, validate=True)
 
 
 def read_cleanup(host, after):
@@ -764,7 +783,7 @@ size=$(stat -c %s "$note")
 [[ "$size" -lt 256 ]]
 base64 -w0 "$note"
 """
-    return base64.b64decode(hw._ssh(host, script).stdout, validate=True)
+    return base64.b64decode(hw._ssh(host, _private_mount_ns(script)).stdout, validate=True)
 
 
 def production_guard(expected):
@@ -964,7 +983,7 @@ def record_abnormal(host, out, *, board=None):
     # interrupted boot twice against the shared hourly limit.
     recorded = out / "abnormal.json"
     if not recorded.exists():
-        aliases = tuple(dict.fromkeys((host, board))) if board else (host,)
+        aliases = pacing_hosts(board, host) if board else (host,)
         for alias in aliases:
             hw.record_abnormal_return(alias)
         recorded.write_text(json.dumps(dict(host=host, aliases=list(aliases),
@@ -983,7 +1002,7 @@ def check_all_pacing(board, host, soc=None):
 
 
 def record_restarts(board, host):
-    for alias in tuple(dict.fromkeys((host, board))):
+    for alias in pacing_hosts(board, host):
         hw.record_restart(alias)
 
 
@@ -1008,14 +1027,20 @@ def recover(args):
         nonce = path[1]
         require_locks(HOSTS[board], nonce, swarm=swarm, lane=lane)
         host = target_host(args, board)
-        after = inventory(host, board, announce=True)
+        # Allow unreadable/blank disposable UUIDs (e.g. watchdog reset mid-rotation)
+        # so recovery can still disarm the controller and clean up the production ESP.
+        after = inventory(host, board, announce=True, preparation=True)
+        disposable_warnings = []
         for key, value in before.items():
             if key == "boot_id":
                 continue
-            # Either test filesystem could have been changed before a failed boot.
+            # Either test filesystem could have been changed or left blank mid-rotation.
             allowed = {value}
             if key in ("ROOT_uuid", "BOOT_uuid"):
                 allowed.add(plan["installed"][key])
+                if after.get(key) == "":
+                    disposable_warnings.append(f"{key}: unreadable/blank after interrupted rotation")
+                    continue
             if after.get(key) not in allowed:
                 raise ValueError("wrong production or disposable installation: " + key)
         require_locks(HOSTS[board], nonce, swarm=swarm, lane=lane)
@@ -1025,6 +1050,8 @@ def recover(args):
         restored = verify_restored(host, pre, after, lambda: require_locks(HOSTS[board], nonce, swarm=swarm, lane=lane))
         record_abnormal(host, out, board=board)
         record = dict(status="recovered-without-pass", after=after, marker=marker, restored=restored)
+        if disposable_warnings:
+            record["disposable_warnings"] = disposable_warnings
         (out / "recovered.json").write_text(json.dumps(record, indent=2) + "\n")
         release(HOSTS[board], nonce, swarm=swarm, lane=lane)
         print(f"{board}: recovery verified, no trial receipt")
@@ -1107,13 +1134,13 @@ def run(args):
                        controller_sha256=controller_sha256), journal)
         journal.flush()
         os.fsync(journal.fileno())
+        check_all_pacing(board, host, soc=soc)
         check_locks()
         if inventory(host, board) != before:
             raise hw.BootSafetyRefusal("host changed before trial")
         check_locks()
         if not restored_system(pre, hw._preflight_mac(host), before):
             raise hw.BootSafetyRefusal("host changed before trial")
-        check_all_pacing(board, host, soc=soc)
 
         def rollback():
             check_locks()
@@ -1162,17 +1189,21 @@ def run(args):
             check_locks()
             if deadman.elapsed() - started >= 12:
                 raise hw.BootSafetyRefusal("stale launch acknowledgement")
-        except Exception:
+        except (Exception, KeyboardInterrupt):
             rollback()
             raise
+        reboot = reboot_trial(host, pre, plan, trial, nonce)
+        sentinel = f"FIRSTSTART_REBOOT_REQUESTED {nonce}"
+        if reboot.returncode not in (0, 255) or sentinel not in reboot.stdout.splitlines():
+            try:
+                rollback()
+            except (Exception, KeyboardInterrupt):
+                record_abnormal(host, args.out, board=board)
+                raise
+            raise RuntimeError("reboot request refused")
         try:
             # The connection can close as systemctl starts the reboot, so
             # require the pre-reboot sentinel before accepting exit 255.
-            reboot = reboot_trial(host, pre, plan, trial, nonce)
-            sentinel = f"FIRSTSTART_REBOOT_REQUESTED {nonce}"
-            if reboot.returncode not in (0, 255) or sentinel not in reboot.stdout.splitlines():
-                rollback()
-                raise RuntimeError("reboot request refused")
             state = hw._wait_return_to_production(host, pre["boot_id"], pre["uname"],
                                                    timeout_sec=420, before_poll=check_locks)
             check_locks()

@@ -163,10 +163,13 @@ def check_emulation(root, rows, payload, *, profile=None):
     # Independently recheck the measured EFI entry and formatted Linux records.
     list(report.render(root))
     records = {(r["board"], r["cpu_variant"], r["variant"]): r for r in rows}
-    loaded, initrds = {}, {}
+    loaded, initrds, handoffs = {}, {}, {}
     for stage in first["rows"]:
         row = records.pop((stage["board"], stage["cpu_variant"], stage["variant"]))
         check_pass(root, stage, row, disk, last["kernel_release"], profile, loaded, initrds)
+        identity = (row["board"], row["cpu_variant"].split("-", 1)[0], row["variant"])
+        if handoffs.setdefault(row["handoff_sha256"], identity) != identity:
+            raise ValueError("reused handoff_sha256 across boards or variants")
     if records:
         raise ValueError("unmatched emulation records")
     return loaded, disk.get("root_uuid")

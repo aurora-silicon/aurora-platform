@@ -672,8 +672,8 @@ class AttachmentTests(unittest.TestCase):
         self.lab = dict(base, lab="ryan-lab", internal_ssd=True, one_shot=True, watchdog=True, returned=True,
                         stage1_sha256="e" * 64, root_type="btrfs", root_path="/root",
                         system_firmware="27.3", stub_firmware="27.2", stage2="s2",
-                        esp_clean_sha256="7" * 64, observed_at="2026-12-27T05:50:00+00:00")
-        row = dict(base, cpu_variant="8c-10g", linux_cpu_count=8, regressions=[])
+                        esp_clean_sha256="7" * 64, log_sha256="2" * 64, observed_at="2026-12-27T05:50:00+00:00")
+        row = dict(base, cpu_variant="8c-10g", linux_cpu_count=8, log_sha256="1" * 64, regressions=[])
         self.chain = dict(scope="image-first-start", status="pass", emulation=[row],
                           payload_sha256="a" * 64, kernel_release="test")
 
@@ -737,6 +737,29 @@ class AttachmentTests(unittest.TestCase):
         for inputs in ([], self.inputs * 2, ["unknown=x"]):
             with self.assertRaises(ValueError):
                 attach_first_start(self.receipt, inputs, lab="ryan-lab")
+
+    def test_reject_reused_log_sha256_and_invalid_kernel_release(self):
+        self.lab["log_sha256"] = self.chain["emulation"][0]["log_sha256"]
+        with self.assertRaisesRegex(ValueError, "reused log_sha256"):
+            self.attach()
+        self.lab["log_sha256"] = "9" * 64
+        self.chain["kernel_release"] = "bad release!"
+        with self.assertRaisesRegex(ValueError, "missing full emulation"):
+            self.attach()
+
+    def test_limine_files_ignores_limine_conf_backup_and_device_states_tracks_dma_range(self):
+        files = chain.limine_files({"limine.conf": "a", "limine.conf.bak": "b", "EFI/BOOT/BOOTAA64.EFI": "c"})
+        self.assertEqual(set(files), {"limine.conf", "EFI/BOOT/BOOTAA64.EFI"})
+        nodes = {
+            "/": {},
+            "/soc": {},
+            "/soc/sep": {"compatible": b"apple,t6020-sep\0", "iommus": b"\x01",
+                         "apple,dma-range": b"\x00\x01", "apple,dma-offset": b"\x00\x02"},
+        }
+        states = chain.device_states(nodes, "j414c")
+        self.assertIn("apple,dma-range", states["/soc/sep"][1])
+        self.assertIn("apple,dma-offset", states["/soc/sep"][1])
+        self.assertIn("compatible", states["/soc/sep"][1])
 
 
 if __name__ == "__main__":

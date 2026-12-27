@@ -94,7 +94,7 @@ def check_disk_layout(disk, partuuid, host_partuuid, esp_blocks, boot_size):
 def limine_files(files):
     """The startup subset shared by the direct ESP and the disposable installation."""
     return {name: digest for name, digest in files.items()
-            if name.lower().startswith(("efi/", "aurora/limine/", "limine.conf"))}
+            if name.lower() == "limine.conf" or name.lower().startswith(("efi/", "aurora/limine/"))}
 
 
 def unified_kernel(files):
@@ -107,12 +107,19 @@ def unified_kernel(files):
 
 
 def measure_uki(esp, work, meta):
-    # Arch has a separate, non-UKI fallback. Ignore its module and command.
+    # Arch has a separate, non-UKI fallback. Isolate only the first boot entry
+    # so reordered keys (cmdline/module_path before path) in later entries never bleed in.
     config = (esp / "limine.conf").read_text()
-    entries = re.split(r"(?m)^\s*(?:kernel_path|path):", config, maxsplit=2)
-    if len(entries) < 2:
-        raise ValueError("missing Limine path")
-    name, module, options = payload.parse_limine_conf("path:" + entries[1])
+    sections = re.split(r"(?m)^(?=/[^\n])", config)
+    entry_blocks = [section for section in sections if section.startswith("/")]
+    if entry_blocks:
+        first_entry = entry_blocks[0]
+    else:
+        entries = re.split(r"(?m)^\s*(?:kernel_path|path):", config, maxsplit=2)
+        if len(entries) < 2:
+            raise ValueError("missing Limine path")
+        first_entry = "path:" + entries[1]
+    name, module, options = payload.parse_limine_conf(first_entry)
     files = meta["esp_files_sha256"]
     expected = unified_kernel(files)
     if (module or name not in files or files[name] != expected
@@ -249,9 +256,11 @@ def device_states(nodes, board):
         if dart or not devices.isdisjoint(compatible):
             state = props
         else:
-            state = {k: props[k] for k in ("iommus", "iommu-map", "iommu-map-mask") if k in props}
-            if not state:
+            iommu_keys = ("iommus", "iommu-map", "iommu-map-mask")
+            if not any(k in props for k in iommu_keys):
                 continue
+            state = {k: props[k] for k in (*iommu_keys, "apple,dma-range", "apple,dma-offset",
+                                           "dma-ranges", "compatible") if k in props}
         status = []
         current = path
         while current:

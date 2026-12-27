@@ -92,6 +92,7 @@ mount() {
 mountpoint() { return 1; }
 umount() { :; }
 rmdir() { :; }
+unshare() { source /dev/stdin; }
 stat() {
     if [[ "$2" = '%u:%g:%a:%h' ]]; then
         command stat -c '0:0:%a:%h' "$3"
@@ -161,6 +162,7 @@ stat() {
 }
 rmdir() { :; }
 mountpoint() { return 1; }
+unshare() { source /dev/stdin; }
 mount() {
     case "$2" in
         vfat) m="$PWD/esp" ;;
