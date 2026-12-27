@@ -24,7 +24,7 @@ from aurora_qos.enforcer import (
     classify_apps,
     is_tier0_pid,
 )
-from aurora_qos.inherit import MAX_ROUNDS
+from aurora_qos.inherit import MAX_ROUNDS, lift_inherited_cap
 from aurora_qos.power import PowerState
 from aurora_qos.state import DEFAULT_IOPRIO_BE, StateStore, read_process_table, recover_state
 from aurora_qos.syscalls import (
@@ -1520,6 +1520,20 @@ class InheritedBrakeTests(unittest.TestCase):
         self._show(p100=True)
         self._assert_released(100, 102, nice=2)
 
+    def test_record_of_an_earlier_process_with_the_number_is_not_used(self):
+        for focused in (True, False):
+            with self.subTest(focused=focused):
+                self.tearDown()
+                self.setUp()
+                self._begin()
+                self._start(100, 1, at=1000, tids=[100, 190])
+                old = self.syscalls.attrs[100].clone()
+                old.sched_nice, old.sched_util_max = 5, 800
+                self.state.record_thread(100, 100, 900, old, self.IDLE)
+                self._show(self.AC, focused=100 if focused else None, p100=focused)
+                self._show(self.AC, p100=True)
+                self._assert_released(100, 190)
+
     def test_number_of_a_thread_was_given_to_a_program(self):
         # 190 was a thread of 120, which stays hidden, and is a program from 100 now.
         for shown in ({"p100": True}, {"p100": False, "p190": True}):
@@ -1647,16 +1661,19 @@ class InheritedBrakeTests(unittest.TestCase):
                     self._show(p100=False)
                     self._start(110, 100, self.OWN)
                     for pid in (100, 110):
-                        for number in range(1, 5):
+                        for number in range(1, 6):
                             self._add_thread(pid, pid + number * 100)
                         self._change(pid + 100, policy=SCHED_NORMAL, nice=-11, flags=SCHED_FLAG_RESET_ON_FORK)
                         # 5 more than what it got.
                         self._change(pid + 200, nice=15)
                         self._change(pid + 300, policy=SCHED_NORMAL)
                         self.syscalls.ioprios[pid + 400] = own
+                        # Set from outside as well.
+                        self._change(pid + 500, policy=SCHED_BATCH, nice=5)
                     if second_pass:
                         self._show(p100=False, p110=False)
-                        self._assert_braked(100, 200, 300, 400, 500, 110, 210, 310, 410, 510)
+                        self._assert_braked(100, 200, 300, 400, 500, 600, 110, 210, 310, 410, 510, 610)
+                        self.assertEqual(self.state.threads["200"]["flags"], SCHED_FLAG_RESET_ON_FORK)
                     release()
                     for pid in (100, 110):
                         self._assert_released(pid, pid + 300, nice=1)
@@ -1664,6 +1681,8 @@ class InheritedBrakeTests(unittest.TestCase):
                         self._assert_released(pid + 200, nice=6)
                         self.assertEqual(self.syscalls.attrs[pid + 100].sched_flags, SCHED_FLAG_RESET_ON_FORK)
                         self.assertEqual(self.syscalls.ioprios[pid + 400], own)
+                        attr = self.syscalls.attrs[pid + 500]
+                        self.assertEqual((attr.sched_policy, attr.sched_nice), (SCHED_BATCH, 5))
 
     def test_high_priority_from_rtkit_is_not_handed_down(self):
         ways = {
@@ -1695,16 +1714,22 @@ class InheritedBrakeTests(unittest.TestCase):
                     for tid, flags in ((100, SCHED_FLAG_RESET_ON_FORK), (101, 0), (110, 0), (190, 0)):
                         self.assertEqual(self.syscalls.attrs[tid].sched_flags, flags, tid)
 
-    def test_negative_nice_value_never_comes_back_without_reset_on_fork(self):
-        self._begin()
-        self._start(100, 1, at=1000)
-        self._change(100, nice=-11, flags=SCHED_FLAG_RESET_ON_FORK)
-        self._show(p100=False)
-        # Something else with the right to do that has set the policy meanwhile.
-        self._change(100, flags=0)
-        self._show(p100=True)
-        self._assert_released(100, nice=-11)
-        self.assertEqual(self.syscalls.attrs[100].sched_flags, SCHED_FLAG_RESET_ON_FORK)
+    def test_reset_on_fork_comes_back_with_the_nice_value(self):
+        # With the second pair of values nothing but the flag is left to give back.
+        for policy, nice in ((SCHED_NORMAL, -11), (SCHED_BATCH, 12)):
+            with self.subTest(policy=policy, nice=nice):
+                self.tearDown()
+                self.setUp()
+                self._begin()
+                self._start(100, 1, at=1000, ioprio=self.IDLE)
+                self._change(100, policy=policy, nice=nice, flags=SCHED_FLAG_RESET_ON_FORK)
+                self._show(self.AC, p100=False)
+                # Something else with the right to do that has set the policy meanwhile.
+                self._change(100, flags=0)
+                self._show(self.AC, p100=True)
+                attr = self.syscalls.attrs[100]
+                self.assertEqual((attr.sched_policy, attr.sched_nice), (policy, nice))
+                self.assertEqual(attr.sched_flags, SCHED_FLAG_RESET_ON_FORK)
 
     def test_nice_value_chosen_while_focused_stays(self):
         self._begin()
@@ -1864,6 +1889,21 @@ class InheritedBrakeTests(unittest.TestCase):
         self._show(p100=True, p110=True)
         self._assert_released(100, 101)
 
+    def test_own_batch_job_that_is_older_than_the_program(self):
+        # 110 has the brake for longer than it exists, but no other slowed app is in this cgroup.
+        self._begin()
+        self._start(50, 1, self.SESSION, at=500)
+        self._start(100, 1, at=1000)
+        self._show(p100=False)
+        self._start(104, 1, self.SESSION, nice=12, policy=SCHED_BATCH, ioprio=self.IDLE)
+        self.ticks += 10
+        self._start(110, 100, self.SESSION)
+        self._show(p100=False, p110=False)
+        self._show(p100=False, p110=True)
+        self._assert_released(110)
+        self._assert_braked(100, 104)
+        self.assertEqual(self.syscalls.attrs[104].sched_nice, 12)
+
     def test_helper_that_is_older_than_the_program_in_a_scope_of_its_own(self):
         # Like the D-Bus proxy of a sandbox. There is no other app that it could belong to.
         for hidden_before in (False, True):
@@ -2014,17 +2054,26 @@ class InheritedBrakeTests(unittest.TestCase):
                 self._begin()
                 self._start(100, 1, at=1000, tids=[100, 190])
                 self._show(focused=100, p100=True) if first == "focused" else None
-                with mock.patch("aurora_qos.inherit.read_process_table") as scan:
+                with (
+                    mock.patch("aurora_qos.inherit.read_process_table") as scan,
+                    mock.patch("aurora_qos.enforcer.lift_inherited_cap") as lift,
+                ):
                     self._show(p100=False)
                     self.assertFalse(self.syscalls.uclamp_supported)
                     self.syscalls.set_calls.clear()
                     # Hidden and free of the cap: there is none to take from what it has started.
                     self._show(self.AC, p100=False)
                     self._show(p100=False)
+                    self.assertEqual([call.args[0] for call in lift.call_args_list], [{}] * 3)
+                    brakes = {int(pid): brake for pid, brake in self.state.brakes.items()}
+                    self.assertEqual(list(brakes), [100])
+                    lift_inherited_cap(brakes, self.state, self.syscalls, proc_root=str(self.proc))
                     scan.assert_not_called()
                 self._start(101, 100)
                 self._start(110, 100, self.OWN)
-                self._show(self.AC, p100=False, p110=False)
+                with mock.patch("aurora_qos.enforcer.lift_inherited_cap") as lift:
+                    self._show(self.AC, p100=False, p110=False)
+                    self.assertEqual(lift.call_args.args[0], {})
                 self._assert_braked(100, 101, 110, 190)
                 self._show(p100=True, p110=False)
                 self._assert_released(100, 101, 190)
