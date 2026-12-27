@@ -338,7 +338,14 @@ class KeyboardTests(unittest.TestCase):
             self.assertIn('OnSuccess=aurora-initrd-keymap.service', queue)
             self.assertIn('Type=oneshot', queue)
             self.assertNotIn('RemainAfterExit=yes', queue)
-            self.assertTrue((units / 'aurora-initrd-keymap.service').is_file())
+            worker = (units / 'aurora-initrd-keymap.service').read_text().splitlines()
+            # Even no-op writes count towards the service start limits.
+            # A full window of queued checks must fit on both sides.
+            self.assertIn('ExecStart=/usr/bin/sleep 0.5', queue)
+            for unit in (queue, worker):
+                self.assertIn('StartLimitIntervalSec=10s', unit)
+            self.assertIn('StartLimitBurst=20', queue)
+            self.assertIn('StartLimitBurst=21', worker)  # also started at first login
 
 
 class TemporaryKeyTests(unittest.TestCase):

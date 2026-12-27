@@ -5,7 +5,11 @@ Description=Queue a check of the keyboard in the Aurora initrd
 # Wait for any running check first, or the two start jobs could coalesce.
 After=aurora-initrd-keymap.service
 OnSuccess=aurora-initrd-keymap.service
+# A sixth start in ten seconds normally leaves the path failed. Group
+# writes for half a second and allow that many starts in the same window.
+StartLimitIntervalSec=10s
+StartLimitBurst=20
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/true
+ExecStart=/usr/bin/sleep 0.5

@@ -5,6 +5,9 @@ Description=Give the Aurora disk password prompt the system keymap
 # owner's password first unlocks the disk.
 ConditionPathExists=/etc/aurora/image-layout
 RequiresMountsFor=/boot
+# Allow all 20 queued checks and the direct start at first login.
+StartLimitIntervalSec=10s
+StartLimitBurst=21
 
 [Service]
 Type=oneshot
