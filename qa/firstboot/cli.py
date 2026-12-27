@@ -170,11 +170,31 @@ def main(argv: list[str] | None = None) -> int:
         help="Do not mask guest units that write the Mac's own system ESP (aurora-wifi-firmware); fix verification only",
     )
 
+    p_start = sub.add_parser("first-start", help="Run the ZIP's loaders, EFI menu and kernel on the FWABI matrix")
+    for arg in ("archive", "models", "fwabi", "out"):
+        p_start.add_argument("--" + arg, required=True, type=Path)
+    source = p_start.add_mutually_exclusive_group(required=True)
+    source.add_argument("--payload-sha256", help="Expected ZIP digest from an independently authenticated catalog")
+    source.add_argument("--catalog", type=Path, help="Signed delivery JSON with a sibling .sig file")
+    p_start.add_argument("--catalog-key", type=Path, help="Trusted aurora-distributions keys/catalog.ed25519.pub")
+    p_start.add_argument("--metadata", type=Path, help="Model the ESP size from the signed installer metadata")
+    p_start.add_argument("--kernel-release", required=True)
+    p_start.add_argument("--symbols", type=Path, help="Matching Stage 2 symbol build")
+    p_start.add_argument("--stage1-symbols", type=Path,
+                         help="Matching ELF build for the ZIP raw Stage 1 (required for receipt export)")
+    p_start.add_argument("--jobs", type=int, choices=range(1, 13), default=4)
+    p_start.add_argument("--batch-size", type=int, metavar="N",
+                         help="Run at most N cases of one phase, repeating this command until done")
+
     p_rc = sub.add_parser("receipt", help="Build the schema-1 QA receipt adopt-set/promote-rc take")
-    p_rc.add_argument("files", nargs="+", help="hw-qa-result.json / vm-qa-result.json files (one payload per profile)")
+    p_rc.add_argument("files", nargs="*", help="hw-qa-result.json / vm-qa-result.json files (one payload per profile)")
+    p_rc.add_argument("--base-receipt", type=Path, action="append", metavar="PATH",
+                      help="Attach first starts to one reviewed family receipt instead of rebuilding from results")
     p_rc.add_argument("--lab", required=True, choices=["ryan-lab", "dj-lab"])
-    p_rc.add_argument("--gap-issue", required=True, help="GitHub issue URL tracking the families without a pass")
-    p_rc.add_argument("--evidence", required=True, help="Where the QA results live (URL or path)")
+    p_rc.add_argument("--gap-issue", help="GitHub issue URL tracking the families without a pass (raw results)")
+    p_rc.add_argument("--evidence", help="Where the QA results live (raw results)")
+    p_rc.add_argument("--first-start", action="append", metavar="PROFILE=DIRECTORY",
+                      help="Attach chain/chain.json and lab/lab.json for release (one pair per profile)")
     p_rc.add_argument("--out", required=True, help="Receipt JSON to write")
 
     p_mat = sub.add_parser("matrix", help="Render a Markdown matrix from *-qa-result.json files")
@@ -182,6 +202,15 @@ def main(argv: list[str] | None = None) -> int:
     p_mat.add_argument("--out", help="Optional output markdown file")
 
     args = parser.parse_args(argv)
+
+    if args.cmd == "first-start":
+        from .firststart import run
+        if bool(args.catalog) != bool(args.catalog_key):
+            parser.error("--catalog and --catalog-key must be supplied together")
+        try:
+            return run(args)
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+            parser.exit(1, f"first-start: {exc}\n")
 
     if args.cmd == "matrix":
         loaded = [json.loads(Path(f).read_text()) for f in args.files]
@@ -192,11 +221,34 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "receipt":
-        from .receipt import build_receipt, load_results
+        from .receipt import attach_first_start, build_receipt, load_base_receipt, load_results
 
-        receipt = build_receipt(load_results(args.files), lab=args.lab, gap_issue=args.gap_issue,
-                                evidence=args.evidence)
-        Path(args.out).write_text(json.dumps(receipt, indent=2) + "\n")
+        reviewed = args.base_receipt is not None
+        if reviewed:
+            if len(args.base_receipt) != 1 or not args.first_start:
+                parser.error("supply one --base-receipt and a --first-start for each profile")
+            if args.files or args.gap_issue is not None or args.evidence is not None:
+                parser.error("--base-receipt cannot be combined with raw results, --gap-issue or --evidence")
+        elif not args.files or args.gap_issue is None or args.evidence is None:
+            parser.error("raw QA results require files, --gap-issue and --evidence")
+        try:
+            if reviewed:
+                receipt = load_base_receipt(args.base_receipt[0])
+            else:
+                receipt = build_receipt(load_results(args.files), lab=args.lab, gap_issue=args.gap_issue,
+                                        evidence=args.evidence)
+            if args.first_start:
+                from tools.firststart.audit import export
+                attach_first_start(receipt, args.first_start, lab=args.lab)
+                if reviewed:
+                    export(Path(args.out), receipt, args.first_start, reviewed=True)
+                else:
+                    export(Path(args.out), receipt, args.first_start)
+            else:
+                Path(args.out).write_text(json.dumps(receipt, indent=2) + "\n")
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            label = "first-start receipt" if args.first_start else "receipt"
+            parser.exit(1, f"{label}: {exc}\n")
         for profile, entry in receipt["profiles"].items():
             passed = [f for f, r in entry["families"].items() if r["status"] == "pass"]
             sys.stdout.write(f"{profile} {entry['tag']}: pass {', '.join(passed) or 'none'}\n")

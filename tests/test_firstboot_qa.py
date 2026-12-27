@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -11,9 +14,10 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from qa.firstboot.assertions import evaluate_boot_report, is_ppm_nonblank
-from qa.firstboot.cli import format_matrix_markdown
+from qa.firstboot.cli import format_matrix_markdown, main
 from qa.firstboot.new_images import last_check, pick_new
 from qa.firstboot.overlay import COLLECTOR_SH, INITRD_ATTACH_SH, STAGE_UNIT, build_newc_cpio, build_qa_overlay_cpio
 from qa.firstboot.payload import (
@@ -629,6 +633,158 @@ class MatrixPowercutTests(unittest.TestCase):
                           "powercut_mid_firstboot": {"passed": False}}}
         md = format_matrix_markdown([res])
         self.assertIn("FAIL (0/1), 1 n/a", md)
+
+
+class ReviewedReceiptTests(unittest.TestCase):
+    def setUp(self):
+        from qa.firstboot.receipt import build_receipt
+
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.base, self.out = self.root / "reviewed.json", self.root / "combined.json"
+        self.issue = "https://github.com/aurora-silicon/aurora-platform/issues/1"
+        self.result = dict(mode="hw", host="k114s-ubuntu", profile="debian-kde", passed=True,
+                           repo="aurora-silicon/debian-aurora", release_tag="payload-debian-kde-1")
+        self.data = build_receipt([self.result], lab="dj-lab", gap_issue=self.issue, evidence="reviewed M5 row")
+        self.data.update(scope="nightly-adoption", neo={"encoder-0": {"status": "untested"}})
+        self.entry = self.data["profiles"]["debian-kde"]
+        self.entry["families"]["M1"]["release_note"] = "Reviewed — no M1 yet"
+        self.base.write_text(json.dumps(self.data))
+        self.args = ["receipt", "--lab", "ryan-lab", "--out", str(self.out)]
+        self.review = ["--base-receipt", str(self.base)]
+        self.start = ["--first-start", f"debian-kde={self.root}"]
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.errors = self.enterContext(redirect_stderr(io.StringIO()))
+
+    def measurements(self):
+        row = dict(board="j473", status="pass", stages=["stage2", "u-boot", "menu", "kernel"],
+                   kernel_release="test", stage1_template_sha256="d" * 64, payload_sha256="a" * 64,
+                   menu="grub", menu_sha256="b" * 64, boot_sha256="c" * 64)
+        hardware = dict(row, lab="ryan-lab", internal_ssd=True, one_shot=True, watchdog=True, returned=True,
+                        stage1_sha256="e" * 64, root_type="btrfs", root_path="/root", system_firmware="27.3",
+                        stub_firmware="27.2", stage2="s2", esp_clean_sha256="7" * 64, observed_at="2026-12-27T05:50:00+00:00")
+        chain = dict(scope="image-first-start", status="pass", payload_sha256=row["payload_sha256"],
+                     kernel_release="test", emulation=[dict(row, cpu_variant="8c-10g", linux_cpu_count=8)])
+        for name, body in (("chain", chain), ("lab", hardware)):
+            (self.root / name).mkdir()
+            (self.root / name / f"{name}.json").write_text(json.dumps(body))
+
+    def test_attach_preserves_reviewed_family_records_and_independent_checks(self):
+        from tools.firststart import audit
+
+        self.measurements()
+        before = self.base.read_bytes()
+        delivery = dict(profile="debian-kde", repository=self.entry["repository"], tag=self.entry["tag"],
+                        payload_sha256="a" * 64, catalog_sha256="9" * 64, models=1, parts=1)
+        (self.root / "delivery.json").write_text(json.dumps(delivery))
+        # Exercise the real CLI, signed profile matching and export. The raw-file
+        # checks have independent fixtures in tools/firststart/test_audit.py.
+        with (patch.object(audit, "check_layout", return_value="f" * 64), patch.object(audit, "check_coverage"),
+              patch.object(audit, "check_emulation", return_value=({"j473": "boot"}, "root")),
+              patch.object(audit, "check_lab", return_value="boot"), patch.object(audit, "check_menu")):
+            self.assertEqual(main(self.args + self.review + self.start), 0)
+        combined = json.loads(self.out.read_bytes())
+        proof = combined["profiles"]["debian-kde"].pop("first_start")
+        self.assertEqual(proof["lab"]["lab"], "ryan-lab")
+        self.assertEqual(proof["metadata_sha256"], "f" * 64)
+        self.assertEqual(combined, self.data)
+        self.assertEqual(self.base.read_bytes(), before)
+
+    def test_refuse_missing_delivery_and_reused_output(self):
+        self.measurements()
+        with self.assertRaises(SystemExit):
+            main(self.args + self.review + self.start)
+        self.assertIn("delivery", self.errors.getvalue())
+        self.assertFalse(self.out.exists())
+        stale = dict(profile="debian-kde", repository=self.entry["repository"], tag="payload-debian-kde-0",
+                     payload_sha256="a" * 64, catalog_sha256="9" * 64, models=1, parts=1)
+        (self.root / "delivery.json").write_text(json.dumps(stale))
+        with self.assertRaises(SystemExit):
+            main(self.args + self.review + self.start)
+        self.assertIn("signed delivery differs", self.errors.getvalue())
+        self.assertFalse(self.out.exists())
+        self.out.write_bytes(b"prior receipt")
+        with self.assertRaises(SystemExit):
+            main(self.args + self.review + self.start)
+        self.assertIn("already exists", self.errors.getvalue())
+        self.assertEqual(self.out.read_bytes(), b"prior receipt")
+
+    def test_refuse_mixed_sources_and_require_each_profile_once(self):
+        for extra in ([], self.start * 2, self.start + self.review, self.start + ["raw.json"],
+                      self.start + ["--gap-issue", self.issue], self.start + ["--evidence", ""],
+                      ["--first-start", f"other={self.root}"]):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                main(self.args + self.review + extra)
+        self.data["profiles"]["debian-gnome"] = dict(self.entry, tag="payload-debian-gnome-1")
+        self.base.write_text(json.dumps(self.data))
+        with self.assertRaises(SystemExit):
+            main(self.args + self.review + self.start)
+        self.assertIn("missing first-start inputs", self.errors.getvalue())
+        self.assertFalse(self.out.exists())
+
+    def test_refuse_malformed_and_already_attached_receipts(self):
+        from qa.firstboot.receipt import load_base_receipt
+
+        for changes in (dict(first_start=None), dict(tag=" "), dict(repository=[]), dict(families={}),
+                        dict(families={**self.entry["families"], "M5": {"status": "fail"}})):
+            bad = dict(self.data, profiles={"debian-kde": {**self.entry, **changes}})
+            self.base.write_text(json.dumps(bad))
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                load_base_receipt(self.base)
+        for changes in (dict(schema=True), dict(profiles={}), dict(scope=1), dict(neo=[])):
+            self.base.write_text(json.dumps({**self.data, **changes}))
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                load_base_receipt(self.base)
+        self.base.write_text('{"schema":1,"schema":1,"profiles":{}}')
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            load_base_receipt(self.base)
+
+    def test_reviewed_neo_family_gap_and_pass_are_separate_from_the_two_installs(self):
+        from qa.firstboot.receipt import load_base_receipt
+
+        row = self.entry["families"]["A18 Pro"]
+        self.assertEqual(row["status"], "known-gap")
+        self.assertEqual(load_base_receipt(self.base), self.data)
+        row["display_driver"] = "simpledrm"
+        self.base.write_text(json.dumps(self.data))
+        with self.assertRaisesRegex(ValueError, "simpledrm"):
+            load_base_receipt(self.base)
+        row.update(status="pass", board="j700", display_driver="appledrm", backlight_sysfs=True,
+                   external_dp=True, wifi=True, input=True, speakers_granted=True)
+        self.base.write_text(json.dumps(self.data))
+        self.assertEqual(load_base_receipt(self.base), self.data)
+        for key in ("display_driver", "backlight_sysfs", "external_dp", "wifi", "input", "speakers_granted"):
+            for invalid in (None, False, 1):
+                with self.subTest(key=key, invalid=invalid), patch.dict(row):
+                    if invalid is None:
+                        del row[key]
+                    else:
+                        row[key] = invalid
+                    self.base.write_text(json.dumps(self.data))
+                    with self.assertRaisesRegex(ValueError, "A18 Pro"):
+                        load_base_receipt(self.base)
+
+    def test_reviewed_testing_hash_is_preserved_and_must_be_well_formed(self):
+        from qa.firstboot.receipt import load_base_receipt
+
+        self.entry["testing_catalog_sha256"] = "ab" * 32
+        self.base.write_text(json.dumps(self.data))
+        self.assertEqual(load_base_receipt(self.base), self.data)
+        for invalid in (False, [], "", "0" * 63, "a" * 65, "X" * 64, "sha256:" + "0" * 64):
+            self.entry["testing_catalog_sha256"] = invalid
+            self.base.write_text(json.dumps(self.data))
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "testing_catalog_sha256"):
+                load_base_receipt(self.base)
+
+    def test_raw_qa_still_accepts_the_m5_ubuntu_host_and_requires_gap_details(self):
+        raw = self.root / "hw-qa-result.json"
+        raw.write_text(json.dumps(self.result))
+        gap, evidence = ["--gap-issue", self.issue], ["--evidence", "row"]
+        for missing in (gap, evidence):
+            with self.assertRaises(SystemExit):
+                main(self.args + missing + [str(raw)])
+        self.assertEqual(main(self.args + gap + evidence + [str(raw)]), 0)
+        row = json.loads(self.out.read_bytes())["profiles"]["debian-kde"]["families"]["M5"]
+        self.assertEqual((row["board"], row["status"]), ("k114s", "pass"))
 
 
 class ReceiptTests(unittest.TestCase):
@@ -1451,6 +1607,22 @@ class HardwareSshResilienceTests(unittest.TestCase):
         self.assertTrue(seen[0].startswith('export PATH="/usr/sbin:/sbin:$PATH"\n'))
         self.assertIn("grub-reboot entry", seen[0])
         self.assertEqual(seen[1], "uname -r")
+
+    def test_return_poll_checks_reservation_before_every_connection(self) -> None:
+        from unittest import mock
+
+        from qa.firstboot import hw_runner as hw
+
+        reservation = mock.Mock(side_effect=[None, hw.BootSafetyRefusal("lost reservation")])
+        with (
+            mock.patch.object(hw, "_ssh", side_effect=subprocess.TimeoutExpired(["ssh"], 15)) as ssh,
+            mock.patch.object(hw.time, "sleep"),
+            self.assertRaisesRegex(hw.BootSafetyRefusal, "lost reservation"),
+        ):
+            hw._wait_return_to_production("lab-host", "old-id", "7.4.0-aurora",
+                                          timeout_sec=60, before_poll=reservation)
+        self.assertEqual(reservation.call_count, 2)
+        ssh.assert_called_once()
 
     def test_wait_return_survives_ssh_timeout(self) -> None:
         from unittest import mock

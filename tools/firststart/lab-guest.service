@@ -1,0 +1,16 @@
+[Unit]
+Description=Record the first internal SSD start and return to the lab OS
+DefaultDependencies=no
+ConditionPathExists=/proc/device-tree/chosen/aurora,trial
+After=systemd-udev-trigger.service systemd-remount-fs.service systemd-journald.service
+Before=boot.mount boot-efi.mount efi.mount local-fs.target basic.target
+FailureAction=reboot-force
+SuccessAction=reboot
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /etc/aurora-firststart/observe
+TimeoutStartSec=60s
+
+[Install]
+WantedBy=sysinit.target
