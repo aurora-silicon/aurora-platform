@@ -250,4 +250,5 @@ def release_inherited(apps: Mapping[int, dict], state: StateStore, syscalls: Sys
 
 def lift_inherited_cap(apps: Mapping[int, dict], state: StateStore, syscalls: SyscallOps, **where) -> None:
     """Take the E-core cap, and nothing else, from everything that got it from one of `apps`."""
-    _change_inheritors(_lift_cap, apps, state, syscalls, **where)
+    if syscalls.uclamp_supported:
+        _change_inheritors(_lift_cap, apps, state, syscalls, **where)

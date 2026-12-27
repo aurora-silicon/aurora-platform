@@ -818,6 +818,8 @@ class QosEnforcer:
         self.state.forget_thread(tid)
 
     def _reset_clamps(self, tid: int, baseline: dict = DEFAULT_BASELINE) -> None:
+        if not self.syscalls.uclamp_supported:
+            return
         attr = build_restore_sched_attr(baseline)
         attr.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX
         self.syscalls.sched_setattr(tid, attr)
@@ -959,6 +961,9 @@ class QosEnforcer:
                     continue
                 new_applied_tids.add(tid_key)
 
+        if not self.syscalls.uclamp_supported:
+            # The first clamp that was set may have told.
+            desired_state = (TIER_FOCUSED, None, None)
         self._applied_pid_state[pid] = desired_state
         self._applied_pid_start[pid] = pid_start
         self._applied_pid_tids[pid] = new_applied_tids
@@ -1066,10 +1071,13 @@ class QosEnforcer:
                 pass
             new_applied_tids.add(tid_key)
 
+        had_cap = inherited is not None if prev_state is None else prev_state[2] is not None
+        if not self.syscalls.uclamp_supported:
+            desired_state = (TIER_HIDDEN, None, None)
+            had_cap = False
         self._applied_pid_state[pid] = desired_state
         self._applied_pid_start[pid] = pid_start
         self._applied_pid_tids[pid] = new_applied_tids
-        had_cap = inherited is not None if prev_state is None else prev_state[2] is not None
         return had_cap and desired_state[2] is None
 
     def _apply_tier1_cgroup(self, cg_dir: str, power: PowerState) -> None:

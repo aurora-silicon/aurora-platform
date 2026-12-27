@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "power") not in sys.path:
@@ -34,6 +35,7 @@ from aurora_qos.syscalls import (
     SCHED_EXT,
     SCHED_FIFO,
     SCHED_FLAG_RESET_ON_FORK,
+    SCHED_FLAG_UTIL_CLAMP,
     SCHED_IDLE,
     SCHED_NORMAL,
     SCHED_RR,
@@ -105,6 +107,21 @@ class FakeSyscalls(SyscallOps):
         if tid in self.fail_tids:
             raise OSError(errno.EPERM, "Operation not permitted")
         self.ioprios[tid] = ioprio
+
+
+class NoUclampSyscalls(FakeSyscalls):
+    """A kernel without CONFIG_UCLAMP_TASK, which the first clamp that is set tells."""
+
+    def sched_getattr(self, tid: int) -> SchedAttr:
+        attr = super().sched_getattr(tid)
+        attr.sched_util_min = attr.sched_util_max = 0
+        return attr
+
+    def sched_setattr(self, tid: int, attr: SchedAttr) -> None:
+        super().sched_setattr(tid, attr)
+        if attr.sched_flags & SCHED_FLAG_UTIL_CLAMP:
+            self.uclamp_supported = False
+            self.attrs[tid].sched_util_min, self.attrs[tid].sched_util_max = 0, 1024
 
 
 def _make_m4_topology() -> CpuTopology:
@@ -1960,6 +1977,38 @@ class InheritedBrakeTests(unittest.TestCase):
                 self._assert_released(100, 102)
                 self._assert_braked(101, 103, 104)
                 self.assertEqual({tid for tid, _attr in self.syscalls.set_calls}, {100, 102})
+
+    def test_kernel_without_clamps(self):
+        # The first one that is set tells. From then on none is set and nothing looks for one.
+        for first in ("focused", "hidden"):
+            with self.subTest(first):
+                self.tearDown()
+                self.setUp()
+                self.syscalls = NoUclampSyscalls()
+                self._begin()
+                self._start(100, 1, at=1000, tids=[100, 190])
+                self._show(focused=100, p100=True) if first == "focused" else None
+                with mock.patch("aurora_qos.inherit.read_process_table") as scan:
+                    self._show(p100=False)
+                    self.assertFalse(self.syscalls.uclamp_supported)
+                    self.syscalls.set_calls.clear()
+                    # Hidden and free of the cap: there is none to take from what it has started.
+                    self._show(self.AC, p100=False)
+                    self._show(p100=False)
+                    scan.assert_not_called()
+                self._start(101, 100)
+                self._start(110, 100, self.OWN)
+                self._show(self.AC, p100=False, p110=False)
+                self._assert_braked(100, 101, 110, 190)
+                self._show(p100=True, p110=False)
+                self._assert_released(100, 101, 190)
+                self._show(focused=110, p100=True, p110=True)
+                self._assert_released(110)
+                self._show(self.AC, focused=110, p100=True, p110=True)
+                self._show(self.AC, p100=True, p110=True)
+                self.enf.restore_all()
+                flags = [attr.sched_flags & SCHED_FLAG_UTIL_CLAMP for _tid, attr in self.syscalls.set_calls]
+                self.assertEqual(set(flags), {0})
 
     def test_window_with_a_realtime_main_thread(self):
         self._begin()
