@@ -1604,6 +1604,44 @@ class InheritedBrakeTests(unittest.TestCase):
                 self.assertEqual(self.syscalls.attrs[194].sched_nice, 0)
                 self.assertEqual(self.syscalls.attrs[194].sched_util_max, 1024)
 
+    def test_values_that_a_new_thread_chose_itself_stay(self):
+        # First seen while the app is hidden, so what it chose has to be told from the brake.
+        ways = {
+            "neutral": lambda: self._show(self.AC, p100=True, p110=True),
+            "focused": lambda: self._show(self.AC, focused=100, p100=True, p110=True),
+            "closed": lambda: self._show(self.AC),
+            "stopped": lambda: self.enf.restore_all(),
+            "recover": self._recover,
+        }
+        own = ioprio_prio_value(IOPRIO_CLASS_BE, 6)
+        for how, release in ways.items():
+            for second_pass in (False, True):
+                with self.subTest(how, second_pass=second_pass):
+                    self.tearDown()
+                    self.setUp()
+                    self._begin()
+                    self._start(100, 1, at=1000, nice=1)
+                    self._show(p100=False)
+                    self._start(110, 100, self.OWN)
+                    for pid in (100, 110):
+                        for number in range(1, 5):
+                            self._add_thread(pid, pid + number * 100)
+                        self._change(pid + 100, policy=SCHED_NORMAL, nice=-11, flags=SCHED_FLAG_RESET_ON_FORK)
+                        # 5 more than what it got.
+                        self._change(pid + 200, nice=15)
+                        self._change(pid + 300, policy=SCHED_NORMAL)
+                        self.syscalls.ioprios[pid + 400] = own
+                    if second_pass:
+                        self._show(p100=False, p110=False)
+                        self._assert_braked(100, 200, 300, 400, 500, 110, 210, 310, 410, 510)
+                    release()
+                    for pid in (100, 110):
+                        self._assert_released(pid, pid + 300, nice=1)
+                        self._assert_released(pid + 100, nice=-11)
+                        self._assert_released(pid + 200, nice=6)
+                        self.assertEqual(self.syscalls.attrs[pid + 100].sched_flags, SCHED_FLAG_RESET_ON_FORK)
+                        self.assertEqual(self.syscalls.ioprios[pid + 400], own)
+
     def test_high_priority_from_rtkit_is_not_handed_down(self):
         ways = {
             "neutral": lambda: self._show(self.AC, p100=True, p110=True),

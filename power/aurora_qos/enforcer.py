@@ -747,6 +747,12 @@ class QosEnforcer:
                 return fork_baseline(entry)
         return None
 
+    def _read_ioprio(self, tid: int) -> int | None:
+        try:
+            return self.syscalls.ioprio_get(tid, who=IOPRIO_WHO_PROCESS)
+        except OSError:
+            return None
+
     def _starts_demoted(self, pid: int) -> bool:
         """True if the first thread of pid that Tier 3 would touch looks demoted."""
         for tid in _list_tids_for_pid(pid, proc_root=self.proc_root):
@@ -875,6 +881,7 @@ class QosEnforcer:
         same_state = prev_state == desired_state
         already_tids = self._applied_pid_tids.get(pid, set()) if same_state else set()
         existing_baseline = self._find_clean_pid_baseline(pid, pid_start)
+        brake = self.state.brakes.get(str(pid))
         new_applied_tids: set[tuple[int, int]] = set()
 
         # Always scan /proc/<pid>/task so newly spawned threads inherit clean baselines and convergence.
@@ -902,7 +909,9 @@ class QosEnforcer:
             # Without a record: a new thread of a slowed app has the brake from its creator.
             if saved is not None or (prev_tier == TIER_HIDDEN and self._carries_brake(cur_attr)):
                 # Restore policy/nice/priority and apply Tier-1 uclamp_min in a single syscall!
-                baseline = saved or existing_baseline or DEFAULT_BASELINE
+                baseline = saved or DEFAULT_BASELINE
+                if saved is None and brake is not None:
+                    baseline = own_baseline(cur_attr, brake, self._read_ioprio(tid))
                 new_attr = build_release_attr(
                     cur_attr, baseline, include_uclamp=self.syscalls.uclamp_supported
                 )
@@ -942,11 +951,7 @@ class QosEnforcer:
                 if existing_baseline is not None:
                     self.state.record_thread_from_baseline(tid, pid, starttime, existing_baseline)
                 else:
-                    try:
-                        orig_ioprio = self.syscalls.ioprio_get(tid, who=IOPRIO_WHO_PROCESS)
-                    except OSError:
-                        orig_ioprio = None
-                    self.state.record_thread(tid, pid, starttime, cur_attr, orig_ioprio)
+                    self.state.record_thread(tid, pid, starttime, cur_attr, self._read_ioprio(tid))
                 boost = SchedAttr()
                 boost.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX
                 boost.sched_util_min = uclamp_min
@@ -984,6 +989,8 @@ class QosEnforcer:
         if inherited is not None:
             # What this app started before now runs with the brake it got itself.
             since = min(since, int(inherited["since"]))
+        # What a thread without a record was started with, by this app or by another hidden one.
+        brake = inherited or self.state.brakes.get(str(pid))
         new_applied_tids: set[tuple[int, int]] = set()
 
         # Always scan /proc/<pid>/task so newly spawned threads get clean baselines (not inherited demotion).
@@ -1008,19 +1015,13 @@ class QosEnforcer:
 
             saved = self.state.threads.get(str(tid))
             if saved is None or saved.get("starttime") != starttime:
-                if existing_baseline is not None:
-                    self.state.record_thread_from_baseline(tid, pid, starttime, existing_baseline)
-                elif inherited is not None and looks_demoted(cur_attr):
-                    # Started by a hidden app: these values are its brake, not the program's own.
+                ioprio = self._read_ioprio(tid)
+                if brake is not None:
                     self.state.record_thread_from_baseline(
-                        tid, pid, starttime, own_baseline(cur_attr, inherited)
+                        tid, pid, starttime, own_baseline(cur_attr, brake, ioprio)
                     )
                 else:
-                    try:
-                        orig_ioprio = self.syscalls.ioprio_get(tid, who=IOPRIO_WHO_PROCESS)
-                    except OSError:
-                        orig_ioprio = None
-                    self.state.record_thread(tid, pid, starttime, cur_attr, orig_ioprio)
+                    self.state.record_thread(tid, pid, starttime, cur_attr, ioprio)
                 saved = self.state.threads.get(str(tid))
 
             base_nice = int(saved["nice"]) if saved else int(cur_attr.sched_nice)

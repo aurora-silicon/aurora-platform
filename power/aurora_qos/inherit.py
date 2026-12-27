@@ -23,10 +23,12 @@ from typing import Callable, Mapping
 
 from .state import (
     DEFAULT_CGROUP_ROOT,
+    TIER3_NICE,
     StateStore,
     build_restore_sched_attr,
     carries_brake,
     fork_baseline,
+    looks_demoted,
     read_cgroup_members,
     read_inner_pid,
     read_proc_starttime,
@@ -35,11 +37,14 @@ from .state import (
     release_thread,
 )
 from .syscalls import (
+    IOPRIO_CLASS_IDLE,
     SCHED_FLAG_KEEP_ALL,
+    SCHED_FLAG_RESET_ON_FORK,
     SCHED_FLAG_UTIL_CLAMP_MAX,
     SchedAttr,
     SyscallOps,
     UCLAMP_RESET,
+    ioprio_prio_class,
 )
 
 # Each round reaches one more generation of what was started during the round before.
@@ -142,15 +147,24 @@ class BrakeSources:
         return True
 
 
-def own_baseline(attr: SchedAttr, brake: dict) -> dict:
+def own_baseline(attr: SchedAttr, brake: dict, ioprio: int | None = None) -> dict:
     """Return the values a thread that inherited `brake` would have without it.
 
-    What the program added to its nice value itself, for example through nice(1), is kept.
+    What it has changed itself, or rtkit for it, is kept. That includes what the program added to
+    its nice value, for example through nice(1).
     """
-    baseline = fork_baseline(brake["baseline"])
-    added = max(0, attr.sched_nice - brake["nice"])
-    # Not above what it has: another thread of the app can have started it with a lower value.
-    return {**baseline, "nice": min(attr.sched_nice, int(baseline.get("nice", 0)) + added)}
+    own = {**fork_baseline(brake["baseline"]), "flags": int(attr.sched_flags) & SCHED_FLAG_RESET_ON_FORK}
+    if attr.sched_nice < TIER3_NICE:
+        own["nice"] = attr.sched_nice
+    else:
+        added = max(0, attr.sched_nice - brake["nice"])
+        # Not above what it has: another thread of the app can have started it with a lower value.
+        own["nice"] = min(attr.sched_nice, int(own.get("nice", 0)) + added)
+    if not looks_demoted(attr):
+        own["policy"] = attr.sched_policy
+    if ioprio is not None and ioprio_prio_class(ioprio) != IOPRIO_CLASS_IDLE:
+        own["ioprio"] = ioprio
+    return own
 
 
 def _release(tid: int, brake: dict, syscalls: SyscallOps) -> bool:
