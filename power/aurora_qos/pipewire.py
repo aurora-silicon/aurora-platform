@@ -216,6 +216,8 @@ class AudioClient:
     # only the number it has in its own PID namespace.
     reported: bool = False
     binary: str = ""
+    # Two sandboxes can report the same number and name. PipeWire uses each serial only once.
+    connection: int | None = None
 
 
 def _file_name(path: str) -> str:
@@ -346,7 +348,8 @@ class PipeWireState:
                         or client_props.get("application.process.binary")
                         or ""
                     )
-                    clients.add(AudioClient(pid, reported=True, binary=str(binary)))
+                    serial = _parse_positive_int(client_props.get("object.serial")) or client_id
+                    clients.add(AudioClient(pid, reported=True, binary=str(binary), connection=serial))
                 continue
 
             # Prefer pipewire.sec.pid (kernel SO_PEERCRED host PID) over application.process.id

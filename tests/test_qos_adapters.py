@@ -1142,8 +1142,8 @@ class PipeWireTests(unittest.TestCase):
             + stream(20, {"application.process.id": 2, "application.process.binary": "player"})
             + stream(30, {})
         )
-        host = AudioClient(4000, reported=True, binary="browser")
-        sandboxed = AudioClient(2, reported=True, binary="player")
+        host = AudioClient(4000, reported=True, binary="browser", connection=11)
+        sandboxed = AudioClient(2, reported=True, binary="player", connection=21)
         self.assertEqual(st.active_audio_clients(), {host, sandboxed})
 
         # What the stream does not say, or not as a number, the client does.
@@ -1211,6 +1211,48 @@ class PipeWireTests(unittest.TestCase):
             # A number that PipeWire itself determined is only checked for its owner.
             self.assertEqual(resolve(AudioClient(500)), {500})
             self.assertEqual(resolve(AudioClient(7001)), frozenset())
+
+    def test_second_sandbox_with_the_same_number_and_name(self):
+        def dump(node_id, client_id, serial, state="running"):
+            client = {"client.api": "pipewire-pulse", "object.serial": serial}
+            node = {
+                "media.class": "Stream/Output/Audio",
+                "client.id": client_id,
+                "client.api": "pipewire-pulse",
+                "application.process.id": 2,
+                "application.process.binary": "player",
+            }
+            return [
+                {"id": client_id, "type": "PipeWire:Interface:Client", "info": {"props": client}},
+                {"id": node_id, "type": "PipeWire:Interface:Node", "info": {"state": state, "props": node}},
+            ]
+
+        with tempfile.TemporaryDirectory() as td:
+            proc = Path(td)
+
+            def process(pid):
+                (proc / str(pid)).mkdir()
+                (proc / str(pid) / "exe").symlink_to("/app/bin/player")
+                (proc / str(pid) / "status").write_text(
+                    f"Name:\tplayer\nUid:\t1000\t1000\t1000\t1000\nNSpid:\t{pid}\t2\n", encoding="utf-8"
+                )
+
+            mon = PipeWireMonitor(1000, 1000, "/tmp", proc_root=str(proc))
+            process(5001)
+            mon._state.apply_dump(dump(10, 11, 100))
+            self.assertEqual(mon._resolve_active_pids(), {5001})
+            process(6001)
+            mon._state.apply_dump(dump(20, 21, 200))
+            self.assertEqual(mon._resolve_active_pids(), {5001, 6001})
+            # The number of the connection is used again at once, the serial is not.
+            process(7001)
+            mon._state.apply_dump([{"id": 20, "info": None}, {"id": 21, "info": None}])
+            mon._state.apply_dump(dump(20, 21, 300))
+            self.assertEqual(mon._resolve_active_pids(), {5001, 6001, 7001})
+            # What plays already is not searched for again.
+            with mock.patch("aurora_qos.pipewire.resolve_audio_client", side_effect=AssertionError):
+                mon._state.apply_dump(dump(20, 21, 300))
+                self.assertEqual(mon._resolve_active_pids(), {5001, 6001, 7001})
 
     def test_audio_client_is_looked_up_once_per_stream(self):
         looked_up = []
