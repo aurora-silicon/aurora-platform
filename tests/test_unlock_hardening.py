@@ -330,6 +330,28 @@ class KeyboardTests(unittest.TestCase):
                 for name in ('ordinary', 'alternate'):
                     self.assertFalse((root / name).exists())
 
+    def test_mkinitcpio_also_needs_room_for_depmod(self):
+        stubs = r"""
+            command() { [[ ${2:-} != dracut ]] && builtin command "$@"; }
+            lsinitcpio() {
+                [[ $1 == -x ]] || return 0
+                mkdir -p usr/lib/modules/example
+            }
+            mkinitcpio() { echo "build $TMPDIR"; }
+            initrd_depmod_fits() {
+                [[ -d usr/lib/modules/example && $PWD == /var/tmp/* && $allow == yes ]]
+            }
+        """
+        for allow, expected in [('yes', 'build /var/tmp'), ('no', '')]:
+            with self.subTest(allow=allow), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'boot').mkdir()
+                (root / 'boot/initramfs-test.img').touch()
+                result = self.run_keyboard(root, stubs + f'allow={allow}; TMPDIR={tmp}; rebuild_initrds')
+                self.assertEqual((result.returncode, result.stdout.strip()),
+                                 (0 if expected else 1, expected), result.stderr)
+                self.assertFalse(list(root.glob('aurora-check.*')))
+
     def test_unreadable_initrds_are_rebuilt_before_the_key_goes(self):
         for action, rebuilt in (('prompt_follows_keyboard certain', True), ('sync_initrd_keymap', False)):
             with self.subTest(action), tempfile.TemporaryDirectory() as temporary:

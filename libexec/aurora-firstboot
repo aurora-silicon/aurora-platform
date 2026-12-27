@@ -1084,6 +1084,22 @@ initrds_have_keyboard() {
   return $result
 }
 
+# During a build mkinitcpio copies modules.order and the builtin lists,
+# then depmod writes indexes. Many of those files are gone by the time
+# the image is packed. Allow room for the installed kernel's metadata
+# alongside the extracted image, even on filesystems that support reflinks.
+initrd_depmod_fits() {
+  local tree source reserve
+  for tree in usr/lib/modules/*; do
+    [[ -d $tree ]] || continue
+    source=/usr/lib/modules/${tree##*/}
+    [[ -f $source/modules.order ]] || continue
+    reserve=$(mktemp -d ./aurora-depmod.XXXXXXXX) || return 1
+    cp --reflink=never --sparse=never -- "$source"/modules.* "$reserve/" || return 1
+  done
+  return 0
+}
+
 # mkinitcpio can replace a working image even after its temporary
 # directory fills up. Check that the current images fit, one at a time,
 # before asking it to rebuild them. A damaged image may itself need a
@@ -1095,7 +1111,8 @@ initrd_workspace_fits() {
     lsinitcpio "$image" >/dev/null 2>&1 || continue
     probe=$(mktemp -d "$dir/aurora-check.XXXXXXXX") || return 1
     status=0
-    (cd "$probe" && TMPDIR="$probe" lsinitcpio -x "$image") >/dev/null 2>&1 || status=1
+    (cd "$probe" && TMPDIR="$probe" lsinitcpio -x "$image" &&
+      initrd_depmod_fits) >/dev/null 2>&1 || status=1
     rm -rf -- "$probe"
     (( status == 0 )) || return 1
   done
