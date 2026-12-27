@@ -756,7 +756,6 @@ class ReencryptResumeTests(unittest.TestCase):
                 f'BOOT_MNT="{base}/boot"\n'
                 'ROOT_DEV="/dev/fake-root"\n'
                 f'PROGRESS_FILE="{base}/progress"\n'
-                f'FAILURE_FILE="{base}/failure"\n'
                 f'CONSOLE_DEV="{base}/console"\n'
                 'touch "$CONSOLE_DEV"\n'
                 'sync() { :; }\n'
@@ -797,7 +796,11 @@ class ReencryptResumeTests(unittest.TestCase):
                 '            n=$((n + 1))\n'
                 f'            echo "$n" > "{base}/resume-count"\n'
                 '            if [[ $n == 1 && -n "${FIRST_RESUME_ERR:-}" ]]; then\n'
-                '                printf "%s\\n" "$FIRST_RESUME_ERR" >&2\n'
+                '                if [[ ${LC_ALL:-} != C && $FIRST_RESUME_ERR == "Device requires reencryption recovery. Run repair first." ]]; then\n'
+                '                    echo "translated recovery diagnostic" >&2\n'
+                '                else\n'
+                '                    printf "%s\\n" "$FIRST_RESUME_ERR" >&2\n'
+                '                fi\n'
                 '                return 1\n'
                 '            fi\n'
                 '            return 0\n'
@@ -809,6 +812,10 @@ class ReencryptResumeTests(unittest.TestCase):
                 'printf "UUID=%s\\n" "$LUKS_UUID"\n'
             )
             env = dict(os.environ)
+            # Model a translated cryptsetup without requiring a locale pack.
+            env.pop("LC_ALL", None)
+            env["OMARCHY_MAC_ENCRYPT_FAILED_FILE"] = str(base / "failure")
+            env["OMARCHY_MAC_ENCRYPT_CONSOLE"] = str(base / "console")
             if first_resume_err is not None:
                 env["FIRST_RESUME_ERR"] = first_resume_err
             res = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, timeout=15)
@@ -832,6 +839,15 @@ class ReencryptResumeTests(unittest.TestCase):
         self.assertIn("UUID=11111111-2222-3333-4444-555555555555", res.stdout)
         self.assertEqual(sum(1 for c in calls if c.startswith("reencrypt ")), 1, calls)
         self.assertEqual(sum(1 for c in calls if c.startswith("repair ")), 1, calls)
+
+    def test_resume_does_not_treat_segment_error_as_repair_request(self):
+        res, calls = self.run_resume(
+            self.REMAINING_AFTER_REPAIR_META,
+            first_resume_err="Failed to set device segments for next reencryption hotzone.",
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(any(c.startswith("repair ") for c in calls))
+        self.assertNotIn("UUID=", res.stdout)
 
     def test_resume_continues_after_repair_when_hotzones_remain(self):
         res, calls = self.run_resume(
