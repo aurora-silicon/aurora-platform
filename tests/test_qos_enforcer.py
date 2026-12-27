@@ -366,6 +366,40 @@ class EnforcerTests(unittest.TestCase):
         self.assertEqual(self.syscalls.attrs[2002].sched_nice, 0)
         self.assertEqual(self.syscalls.attrs[2002].sched_util_min, 256)
 
+    def test_grace_that_expires_during_a_pass_is_still_due(self):
+        for pid in (2001, 2002):
+            _make_fake_proc(self.proc, pid, comm="app", starttime=pid, cgroup_rel="/user.slice/app.slice")
+            self.syscalls.init_thread(pid)
+        enf = QosEnforcer(
+            QosConfig(),
+            self.topo,
+            self.syscalls,
+            self.state,
+            proc_root=str(self.proc),
+            cgroup_root=str(self.cg),
+            foreground_busy_fn=lambda _: False,
+        )
+
+        def hide(*pids: int, now: float) -> None:
+            windows = tuple(WindowInfo(str(pid), pid, "app", focused=False, visible=False) for pid in pids)
+            enf.apply(DesktopSnapshot("kwin", None, "kwin_wayland", windows, has_visibility=True), PowerState(), now=now)
+
+        self.assertIsNone(enf.next_grace_deadline(now=9.0))
+        hide(2001, now=10.0)
+        hide(2001, 2002, now=10.25)
+        self.assertEqual(enf.next_grace_deadline(now=10.5), 1.0)
+        self.assertEqual(enf.next_grace_deadline(now=11.5), 0.0)
+
+        # This pass slows the first app down and takes until the time of the second one is over, too.
+        hide(2001, 2002, now=11.5)
+        self.assertEqual([self.syscalls.attrs[pid].sched_policy for pid in (2001, 2002)], [SCHED_BATCH, SCHED_NORMAL])
+        self.assertEqual(enf.next_grace_deadline(now=11.625), 0.125)
+        self.assertEqual(enf.next_grace_deadline(now=12.0), 0.0)
+
+        hide(2001, 2002, now=12.0)
+        self.assertEqual(self.syscalls.attrs[2002].sched_policy, SCHED_BATCH)
+        self.assertIsNone(enf.next_grace_deadline(now=12.0))
+
     def test_live_sched_getattr_recheck_skips_protected_policies(self):
         _make_fake_proc(
             self.proc,
@@ -931,6 +965,77 @@ class EnforcerTests(unittest.TestCase):
         fake_pw = pwd.struct_passwd(("gdm-greeter-2", "x", 60578, 60578, "", "/", "/sbin/nologin"))
         with mock.patch("aurora_qos.daemon.pwd.getpwuid", return_value=fake_pw):
             self.assertTrue(_is_greeter_username(60578))
+
+    def test_loop_does_not_wait_for_the_reconcile_after_a_slow_pass(self):
+        """Two windows are hidden 10 ms apart, and slowing the first one takes 50 ms."""
+        from aurora_qos.daemon import QosDaemon, UserSession
+        from aurora_qos.power import PowerMonitor
+        from unittest import mock
+
+        for pid in (2001, 2002):
+            _make_fake_proc(self.proc, pid, comm="app", starttime=pid, cgroup_rel="/user.slice/app.slice")
+            self.syscalls.init_thread(pid)
+        now = [100.0]
+        slowed: dict[int, float] = {}
+        plain_setattr = self.syscalls.sched_setattr
+
+        def slow_setattr(tid, attr):
+            plain_setattr(tid, attr)
+            if attr.sched_policy == SCHED_BATCH:
+                slowed.setdefault(tid, now[0])
+                now[0] += 0.05
+
+        class _Adapter:
+            name = "kwin"
+            has_visibility = True
+            name_lost = False
+            hidden = [2001]
+
+            def connect(self) -> bool:
+                return True
+
+            def close(self) -> None:
+                pass
+
+            def fileno(self) -> int | None:
+                return None
+
+            def is_waiting_for_initial_snapshot(self) -> bool:
+                return False
+
+            def poll_events(self, timeout: float = 0.0) -> bool:
+                if len(slowed) == 2 or now[0] > 120.0:
+                    daemon.request_stop()
+                if len(self.hidden) == 1:
+                    self.hidden.append(2002)
+                    now[0] += 0.01
+                    return True
+                now[0] += timeout
+                return False
+
+            def snapshot(self) -> DesktopSnapshot:
+                windows = tuple(WindowInfo(str(pid), pid, "app", focused=False, visible=False) for pid in self.hidden)
+                return DesktopSnapshot(self.name, None, "kwin_wayland", windows, has_visibility=True)
+
+        daemon = QosDaemon(
+            QosConfig(compositor_rt="off"),
+            state_path=str(self.base / "state.json"),
+            status_path=str(self.base / "status.json"),
+            cpu_root=str(self.base / "no-cpu"),
+            proc_root=str(self.proc),
+            cgroup_root=str(self.cg),
+            syscalls=self.syscalls,
+            power_monitor=PowerMonitor(profile_reader=lambda: "balanced", ac_reader=lambda: True),
+            adapter=_Adapter(),
+            session=UserSession(uid=1000, gid=1000, runtime_dir=str(self.base), app_slice_dir=None, background_slice_dir=None),
+            persist_state=False,
+            clock=lambda: now[0],
+        )
+        with mock.patch.object(self.syscalls, "sched_setattr", slow_setattr), \
+             mock.patch("aurora_qos.daemon.signal.signal"):
+            self.assertEqual(daemon.run(once=False), 0)
+        self.assertAlmostEqual(slowed[2001], 101.5, delta=0.1)
+        self.assertAlmostEqual(slowed[2002], 101.5, delta=0.2)
 
     def test_strict_non_overlap_ownership_contract(self):
         """Explicitly verify aurora-qos never writes or references forbidden system/kernel knobs."""

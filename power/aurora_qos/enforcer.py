@@ -611,6 +611,8 @@ class QosEnforcer:
 
         self._hidden_pid_since: dict[int, float] = {}
         self._hidden_cg_since: dict[str, float] = {}
+        # The time that the last pass went by.
+        self._applied_at = self._clock()
         self._applied_pid_state: dict[int, tuple[int, int | None, int | None]] = {}
         self._applied_pid_tids: dict[int, set[tuple[int, int]]] = {}
         self._applied_cg_state: dict[str, tuple[int, int | None]] = {}
@@ -1168,6 +1170,7 @@ class QosEnforcer:
         session_uid: int | None = None,
     ) -> EnforcementSummary:
         t = self._clock() if now is None else now
+        self._applied_at = t
         eff_uid = self.session_uid if session_uid is None else session_uid
         self._current_session_uid = eff_uid
         summary = EnforcementSummary()
@@ -1349,15 +1352,18 @@ class QosEnforcer:
         return summary
 
     def next_grace_deadline(self, now: float | None = None) -> float | None:
-        """Return seconds until the earliest pending Tier-3 grace period expires, or None."""
+        """Return seconds until the earliest pending Tier-3 grace period expires, or None.
+
+        0 if one has expired since the last pass, for example while that pass was still running.
+        """
         t = self._clock() if now is None else now
-        earliest: float | None = None
-        for since in list(self._hidden_pid_since.values()) + list(self._hidden_cg_since.values()):
-            rem = (since + self.demotion_grace_seconds) - t
-            if rem > 0:
-                if earliest is None or rem < earliest:
-                    earliest = rem
-        return earliest
+        grace = self.demotion_grace_seconds
+        pending = [
+            since
+            for since in (*self._hidden_pid_since.values(), *self._hidden_cg_since.values())
+            if (self._applied_at - since) < grace
+        ]
+        return max(0.0, grace - (t - min(pending))) if pending else None
 
     def restore_all(self) -> None:
         for pid in list(self._applied_pid_state):
