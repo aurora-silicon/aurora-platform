@@ -541,7 +541,8 @@ omarchy_mac_encrypt_reencrypt() {
         error_file=/run/aurora-root/reencrypt-resume.stderr
         mkdir -p /run/aurora-root
         umask 077
-        if ! cryptsetup reencrypt --batch-mode --resume-only --key-file "$BOOT_KEY" \
+        # The recovery decision below matches cryptsetup's English diagnostic.
+        if ! LC_ALL=C cryptsetup reencrypt --batch-mode --resume-only --key-file "$BOOT_KEY" \
             --keyfile-size "$KEY_BYTES" --progress-frequency 1 --progress-json "$ROOT_DEV" \
             2>"$error_file" | omarchy_mac_encrypt_follow_reencrypt; then
             cat "$error_file" >&2
