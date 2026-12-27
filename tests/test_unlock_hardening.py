@@ -298,6 +298,38 @@ class KeyboardTests(unittest.TestCase):
                 self.assertEqual((Path(temporary) / 'log').exists(), mode != 'direct')
                 self.assertFalse((Path(temporary) / 'extracted').exists())
 
+    def test_mkinitcpio_checks_space_for_each_image_before_rebuilding(self):
+        stubs = r"""
+            command() { [[ ${2:-} != dracut ]] && builtin command "$@"; }
+            mktemp() {
+                local name=ordinary
+                [[ $2 != /var/tmp/* ]] || name=alternate
+                mkdir "$AURORA_RUN_DIR/$name" || return 1
+                echo "$AURORA_RUN_DIR/$name"
+            }
+            lsinitcpio() {
+                [[ $1 == -x ]] || return 0
+                touch partial
+                [[ $2 == *fallback* ]] || return 0
+                [[ $mode == enough || ( $mode == retry && $PWD == */alternate ) ]]
+            }
+            mkinitcpio() {
+                [[ $1 == -P ]]
+                echo "build $TMPDIR"
+            }
+        """
+        for mode, expected in [('enough', 'build /limited'), ('retry', 'build /var/tmp'), ('full', '')]:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'boot').mkdir()
+                for image in ('initramfs-test.img', 'initramfs-z-fallback.img'):
+                    (root / 'boot' / image).touch()
+                result = self.run_keyboard(root, f'mode={mode}; TMPDIR=/limited; rebuild_initrds', extra=stubs)
+                self.assertEqual((result.returncode, result.stdout.strip()),
+                                 (0 if expected else 1, expected), result.stderr)
+                for name in ('ordinary', 'alternate'):
+                    self.assertFalse((root / name).exists())
+
     def test_unreadable_initrds_are_rebuilt_before_the_key_goes(self):
         for action, rebuilt in (('prompt_follows_keyboard certain', True), ('sync_initrd_keymap', False)):
             with self.subTest(action), tempfile.TemporaryDirectory() as temporary:

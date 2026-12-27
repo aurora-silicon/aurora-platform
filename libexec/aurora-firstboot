@@ -1084,6 +1084,23 @@ initrds_have_keyboard() {
   return $result
 }
 
+# mkinitcpio can replace a working image even after its temporary
+# directory fills up. Check that the current images fit, one at a time,
+# before asking it to rebuild them. A damaged image may itself need a
+# rebuild, so skip images that cannot even be listed.
+initrd_workspace_fits() {
+  local dir=$1 image probe status
+  for image in "$initrd_dir"/initramfs-*.img "$initrd_dir"/initrd.img-*; do
+    [[ -f $image && $image != *rescue* && $image != *kdump* ]] || continue
+    lsinitcpio "$image" >/dev/null 2>&1 || continue
+    probe=$(mktemp -d "$dir/aurora-check.XXXXXXXX") || return 1
+    status=0
+    (cd "$probe" && TMPDIR="$probe" lsinitcpio -x "$image") >/dev/null 2>&1 || status=1
+    rm -rf -- "$probe"
+    (( status == 0 )) || return 1
+  done
+}
+
 rebuild_initrds() {
   if command -v dracut >/dev/null 2>&1; then
     # --regenerate-all writes each kernel's image under dracut's configured
@@ -1091,7 +1108,13 @@ rebuild_initrds() {
     # 01-debian.conf sets initrdname. The tests stub dracut and don't see this.
     dracut --regenerate-all --force
   elif command -v mkinitcpio >/dev/null 2>&1; then
-    mkinitcpio -P
+    local dir=${TMPDIR:-/tmp}
+    if command -v lsinitcpio >/dev/null 2>&1 && ! initrd_workspace_fits "$dir"; then
+      dir=/var/tmp
+      initrd_workspace_fits "$dir" ||
+        { warn 'cannot stage the current initrds in temporary storage'; return 1; }
+    fi
+    TMPDIR="$dir" mkinitcpio -P
   else
     return 1
   fi
