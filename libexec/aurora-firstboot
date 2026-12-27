@@ -1018,11 +1018,24 @@ prompt_keyboard() {
   keyboard_settings < <(cat -- "$(prompt_keyboard_file)" 2>/dev/null)
 }
 
+# lsinitcpio -x always extracts the entire image. Check the extraction
+# and the read before treating an empty file as the default US keyboard.
+extract_initrd_keyboard() {
+  local extract result=0
+  extract=$(mktemp -d "$3/aurora-initrd.XXXXXXXX") || return 1
+  if ! (cd "$extract" && TMPDIR="$extract" lsinitcpio -x "$1") >/dev/null 2>&1 ||
+     ! cat -- "$extract/$2" 2>/dev/null; then
+    result=1
+  fi
+  rm -rf -- "$extract"
+  return "$result"
+}
+
 # The same settings in an initrd image (dracut's lsinitrd, mkinitcpio's
 # lsinitcpio). Status 1: the image can't be read. Status 2: it carries no such
 # file, so its prompt types US and no rebuild changes that.
 initrd_keyboard() {
-  local text='' extract name=etc/vconsole.conf listing
+  local text='' name=etc/vconsole.conf listing
   ! follows_debian_keyboard || name=etc/default/keyboard
   if command -v lsinitrd >/dev/null 2>&1; then
     listing=$(lsinitrd "$1" 2>/dev/null) || return 1
@@ -1030,12 +1043,15 @@ initrd_keyboard() {
     text=$(lsinitrd "$1" -f "$name" 2>/dev/null) || return 1
   elif command -v lsinitcpio >/dev/null 2>&1; then
     listing=$(lsinitcpio "$1" 2>/dev/null) || return 1
-    grep -qx "$name" <<<"$listing" || return 2
-    extract=$(mktemp -d) || return 1
-    if (cd "$extract" && lsinitcpio -x "$1" "$name") >/dev/null 2>&1; then
-      text=$(cat -- "$extract/$name" 2>/dev/null || true)
+    grep -Fqx "$name" <<<"$listing" || return 2
+    # Read just the settings when possible. An early archive can hide the
+    # main one from bsdtar, and a symlink can give an empty result.
+    if [[ $(grep -Fxc "$name" <<<"$listing") != 1 ]] ||
+       ! text=$(bsdtar -xOf "$1" "$name" 2>/dev/null) || [[ -z $text ]]; then
+      # A small tmpfs might not fit the whole image. Retry on /var/tmp.
+      text=$(extract_initrd_keyboard "$1" "$name" "${TMPDIR:-/tmp}") ||
+        text=$(extract_initrd_keyboard "$1" "$name" /var/tmp) || return 1
     fi
-    rm -rf -- "$extract"
   else
     return 1
   fi

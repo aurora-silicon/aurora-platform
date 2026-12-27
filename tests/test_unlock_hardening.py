@@ -258,6 +258,46 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual((status, did), (0, False), log)
         self.assertIn('asks for the disk password with the US keyboard', log)
 
+    def test_mkinitcpio_reads_one_file_and_distinguishes_an_unreadable_image(self):
+        # Force the Arch reader even on hosts with dracut. The archive may
+        # be much larger than the space available for extraction.
+        stubs = r"""
+            command() { [[ ${2:-} != lsinitrd ]] && builtin command "$@"; }
+            mktemp() {
+                if [[ $mode == full && $2 != /var/tmp/* ]]; then return 1; fi
+                mkdir "$AURORA_RUN_DIR/extracted"
+                echo "$AURORA_RUN_DIR/extracted"
+            }
+            lsinitcpio() {
+                if [[ $1 != -x ]]; then echo etc/vconsole.conf; return; fi
+                echo extracted >> "$AURORA_RUN_DIR/log"
+                mkdir -p etc
+                case $mode in
+                    partial) echo KEYMAP=fr > etc/vconsole.conf; return 1 ;;
+                    missing) return 0 ;;
+                    empty) : > etc/vconsole.conf ;;
+                    *) echo KEYMAP=de > etc/vconsole.conf ;;
+                esac
+            }
+            bsdtar() {
+                [[ $* == '-xOf image etc/vconsole.conf' ]] || return 1
+                case $mode in
+                    direct) echo KEYMAP=de ;;
+                    link) return 0 ;;
+                    *) echo KEYMAP=fr; return 1 ;;
+                esac
+            }
+        """
+        for mode, status, text in [('direct', 0, 'KEYMAP=de'), ('fallback', 0, 'KEYMAP=de'),
+                                   ('link', 0, 'KEYMAP=de'), ('full', 0, 'KEYMAP=de'),
+                                   ('empty', 0, 'us'),
+                                   ('partial', 1, ''), ('missing', 1, '')]:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                result = self.run_keyboard(temporary, f'mode={mode}; initrd_keyboard image', extra=stubs)
+                self.assertEqual((result.returncode, result.stdout.strip()), (status, text), result.stderr)
+                self.assertEqual((Path(temporary) / 'log').exists(), mode != 'direct')
+                self.assertFalse((Path(temporary) / 'extracted').exists())
+
     def test_unreadable_initrds_are_rebuilt_before_the_key_goes(self):
         for action, rebuilt in (('prompt_follows_keyboard certain', True), ('sync_initrd_keymap', False)):
             with self.subTest(action), tempfile.TemporaryDirectory() as temporary:
