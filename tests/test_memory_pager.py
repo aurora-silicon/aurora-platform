@@ -106,6 +106,7 @@ class MemoryPagerTests(unittest.TestCase):
                         'grow_cooldown_sec', 'lru_gen_min_ttl_ms',
                         'encrypt_unencrypted', 'zswap_mode'):
                 self.assertIn(key, conf_text)
+            self.assertIn('encrypt_unencrypted = require', conf_lines)
             self.assertIn('grow_cooldown_sec = 1', conf_lines)
             self.assertIn('lru_gen_min_ttl_ms = 0', conf_lines)
 

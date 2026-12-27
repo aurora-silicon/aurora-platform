@@ -28,7 +28,9 @@ pressure management to Aurora Linux:
   `dm-crypt`, and `dm-inlinecrypt` roots (including Btrfs anonymous `0:N`
   device mounts). On unencrypted filesystems, wraps dynamically created
   swapfiles in an ephemeral random-key plain `dm-crypt` mapping (`aes-xts-plain64`)
-  when `cryptsetup` and loop devices are available.
+  by default. Without `cryptsetup` or a loop device the pager refuses to
+  activate unencrypted swap. Existing configurations with an explicit
+  `encrypt_unencrypted = auto` still allow direct swap if wrapping fails.
 - **OOM-safe automatic shrink.** After pressure remains `normal` for the
   hysteresis window (`180 s` default), checks live per-file usage in `/proc/swaps`
   and guarantees `MemAvailable >= file_used + max(512 MiB, 15% RAM)` before

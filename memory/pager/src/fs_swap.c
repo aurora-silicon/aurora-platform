@@ -567,11 +567,12 @@ int pager_create_and_activate_swapfile(const struct pager_fs_ops *ops,
 		goto fail_fd;
 	}
 
-	bool need_wrap = false;
-	if (enc && !enc->encrypted) {
-		if (cfg->encrypt_unencrypted == ENCRYPT_MODE_AUTO ||
-		    cfg->encrypt_unencrypted == ENCRYPT_MODE_REQUIRE)
-			need_wrap = true;
+	bool need_wrap = (!enc || !enc->encrypted) &&
+			 cfg->encrypt_unencrypted != ENCRYPT_MODE_NEVER;
+	if (need_wrap && !ops->do_wrap_dmcrypt &&
+	    cfg->encrypt_unencrypted == ENCRYPT_MODE_REQUIRE) {
+		rc = -EOPNOTSUPP;
+		goto fail_fd;
 	}
 
 	char label[16];

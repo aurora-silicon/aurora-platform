@@ -139,7 +139,7 @@ void pager_config_defaults(struct pager_config *cfg)
 	cfg->swapoff_headroom_pct = 15;
 	cfg->swapoff_min_headroom_mib = 512;
 
-	cfg->encrypt_unencrypted = ENCRYPT_MODE_AUTO;
+	cfg->encrypt_unencrypted = ENCRYPT_MODE_REQUIRE;
 	cfg->zswap_mode = ZSWAP_MODE_AUTO;
 	cfg->apply_vm_tuning = true;
 	cfg->zswap_max_pool_pct = 0; /* auto */

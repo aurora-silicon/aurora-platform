@@ -199,7 +199,7 @@ static void test_config_defaults_and_loading(void)
 	assert(cfg.min_free_percent == 10);
 	assert(cfg.shrink_hysteresis_sec == 180);
 	assert(cfg.grow_cooldown_sec == 1);
-	assert(cfg.encrypt_unencrypted == ENCRYPT_MODE_AUTO);
+	assert(cfg.encrypt_unencrypted == ENCRYPT_MODE_REQUIRE);
 	assert(cfg.zswap_mode == ZSWAP_MODE_AUTO);
 	assert(cfg.vm_watermark_scale == 200);
 	assert(cfg.lru_gen_min_ttl_ms == 0);
@@ -217,7 +217,7 @@ static void test_config_defaults_and_loading(void)
 		"min_free_percent = 15\n"
 		"shrink_hysteresis_sec = 240\n"
 		"grow_cooldown_sec = 4\n"
-		"encrypt_unencrypted = require\n"
+		"encrypt_unencrypted = auto\n"
 		"zswap_mode = enable\n"
 		"vm_swappiness = 180\n"
 		"vm_watermark_scale_factor = 250\n"
@@ -231,7 +231,7 @@ static void test_config_defaults_and_loading(void)
 	assert(cfg.min_free_percent == 15);
 	assert(cfg.shrink_hysteresis_sec == 240);
 	assert(cfg.grow_cooldown_sec == 4);
-	assert(cfg.encrypt_unencrypted == ENCRYPT_MODE_REQUIRE);
+	assert(cfg.encrypt_unencrypted == ENCRYPT_MODE_AUTO);
 	assert(cfg.zswap_mode == ZSWAP_MODE_ENABLE);
 	assert(cfg.vm_swappiness == 180);
 	assert(cfg.vm_watermark_scale == 250);
@@ -451,12 +451,18 @@ static void test_btrfs_and_ext4_swapfile_creation(void)
 	assert(stat(f2.backing_path, &st) < 0 && errno == ENOENT);
 
 	/* 5. ENCRYPT_MODE_REQUIRE fails cleanly if dm-crypt unavailable */
-	cfg.encrypt_unencrypted = ENCRYPT_MODE_REQUIRE;
 	ctx.fail_wrap = 1;
 	struct pager_managed_file f3;
 	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_no,
 						  FS_KIND_EXT4, 3, sz, 16384,
 						  130, &f3) < 0);
+	assert(stat(f3.backing_path, &st) < 0 && errno == ENOENT);
+
+	/* Unknown backing and a missing wrapper cannot allow plain swap. */
+	ops.do_wrap_dmcrypt = NULL;
+	assert(pager_create_and_activate_swapfile(&ops, &cfg, NULL,
+						  FS_KIND_EXT4, 3, sz, 16384,
+						  130, &f3) == -EOPNOTSUPP);
 	assert(stat(f3.backing_path, &st) < 0 && errno == ENOENT);
 
 	rm_rf_temp(tmp);
