@@ -436,6 +436,8 @@ static void test_btrfs_and_ext4_swapfile_creation(void)
 	assert(f2.encrypted_ephemeral == true);
 	assert(strcmp(f2.dm_name, "aurora-swap2") == 0);
 	assert(strcmp(ctx.last_swapon_path, f2.active_path) == 0);
+	assert(!(ctx.last_swapon_flags & SWAP_FLAG_DISCARD));
+	assert(!(ctx.last_swapon_flags & SWAP_FLAG_DISCARD_ONCE));
 	/* Header written to active dm device, not raw backing file */
 	fd = open(f2.active_path, O_RDONLY);
 	assert(fd >= 0);
@@ -599,7 +601,7 @@ static void test_policy_growth_and_psi_zswap(void)
 	m.disk.total_bytes = 53ULL * PAGER_GIB;
 	m.disk.avail_bytes = 30ULL * PAGER_GIB;
 
-	struct pager_managed_file files[PAGER_MAX_SWAPFILES];
+	struct pager_managed_file files[PAGER_MAX_SWAPFILES] = {0};
 	size_t file_count = 0;
 	struct pager_action act;
 
