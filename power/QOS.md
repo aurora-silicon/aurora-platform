@@ -40,13 +40,17 @@ as the app itself is free of it.
 - A program got the values from an app if it started after the app was demoted,
   and everything between the two did as well. Between nested apps the nearest
   one counts.
-- If the app is not among its ancestors any more, its cgroup decides. In a
-  cgroup that several apps share, only programs that lost their parent count.
+- If the app is not among its ancestors any more, its cgroup decides, and of
+  two cgroups the inner one. In a cgroup that several apps share, only programs
+  that lost their parent count. They stay as they are while the app that can
+  have started them is hidden.
 - What a program added to its nice value itself is kept. So is every value that
   a thread changed itself while it was demoted or promoted, for example the
   realtime policy that it gets from `rtkit` to play sound.
-- Processes of root are never touched, so one that a hidden app starts, for
-  example through `pkexec`, keeps the values until it ends.
+- A program gets what the app would have handed down without the demotion. With
+  reset-on-fork, which `rtkit` sets, that is no negative nice value.
+- Processes of root and of other users are never touched, so one that a hidden
+  app starts, for example through `pkexec`, keeps the values until it ends.
 
 ## Strict non-overlap ownership contract
 
