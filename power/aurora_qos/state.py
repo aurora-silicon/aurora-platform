@@ -357,6 +357,11 @@ class StateStore:
         self.dirty = False
         return True
 
+    def has_thread(self, tid: int, starttime: int | None) -> bool:
+        """True if there is a record of this very thread, not of an earlier one with the number."""
+        entry = self.threads.get(str(tid))
+        return entry is not None and starttime is not None and entry.get("starttime") == starttime
+
     def record_thread(
         self,
         tid: int,
@@ -418,7 +423,7 @@ class StateStore:
         self,
         pid: int,
         *,
-        start: int | None,
+        start: int,
         since: int,
         cgroup: str | None,
         own_cgroup: bool,

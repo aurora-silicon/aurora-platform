@@ -619,6 +619,7 @@ class QosEnforcer:
         self._hidden_pid_since: dict[int, float] = {}
         self._hidden_cg_since: dict[str, float] = {}
         self._applied_pid_state: dict[int, tuple[int, int | None, int | None]] = {}
+        self._applied_pid_start: dict[int, int] = {}
         self._applied_pid_tids: dict[int, set[tuple[int, int]]] = {}
         self._applied_cg_state: dict[str, tuple[int, int | None]] = {}
         self._prev_fg_cpu_ticks: dict[int, tuple[float, int]] = {}
@@ -734,10 +735,11 @@ class QosEnforcer:
             self._restore_cgroup_attr(cg_dir, attr_name)
         self._applied_cg_state.pop(cg_dir, None)
 
-    def _find_clean_pid_baseline(self, pid: int) -> dict | None:
+    def _find_clean_pid_baseline(self, pid: int, pid_start: int) -> dict | None:
         leader = self.state.threads.get(str(pid))
         if leader is not None and leader.get("pid") == pid:
-            return dict(leader)
+            # With another start time, the records are of an earlier process with this number.
+            return dict(leader) if leader.get("starttime") == pid_start else None
         for entry in self.state.threads.values():
             if entry.get("pid") == pid:
                 return dict(entry)
@@ -762,7 +764,7 @@ class QosEnforcer:
             pid
             for pid in pids
             if pid not in self._applied_pid_state
-            and str(pid) not in self.state.threads
+            and not self.state.has_thread(pid, read_proc_starttime(pid, proc_root=self.proc_root))
             and self._starts_demoted(pid)
         ]
         if not demoted:
@@ -850,16 +852,27 @@ class QosEnforcer:
             except OSError:
                 continue
         self._applied_pid_state.pop(pid, None)
+        self._applied_pid_start.pop(pid, None)
         self._applied_pid_tids.pop(pid, None)
 
+    def _drop_ended_pids(self) -> None:
+        """Forget apps that have ended. Their numbers can belong to other processes by now."""
+        for pid, start in list(self._applied_pid_start.items()):
+            if read_proc_starttime(pid, proc_root=self.proc_root) != start:
+                self._hidden_pid_since.pop(pid, None)
+                self._restore_pid(pid)
+
     def _apply_tier1_pid(self, pid: int, power: PowerState) -> None:
+        pid_start = read_proc_starttime(pid, proc_root=self.proc_root)
+        if pid_start is None:
+            return
         uclamp_min = compute_tier1_uclamp_min(power)
         desired_state = (TIER_FOCUSED, uclamp_min if self.syscalls.uclamp_supported else None, None)
         prev_state = self._applied_pid_state.get(pid)
         prev_tier = None if prev_state is None else prev_state[0]
         same_state = prev_state == desired_state
         already_tids = self._applied_pid_tids.get(pid, set()) if same_state else set()
-        existing_baseline = self._find_clean_pid_baseline(pid)
+        existing_baseline = self._find_clean_pid_baseline(pid, pid_start)
         new_applied_tids: set[tuple[int, int]] = set()
 
         # Always scan /proc/<pid>/task so newly spawned threads inherit clean baselines and convergence.
@@ -943,6 +956,7 @@ class QosEnforcer:
                 new_applied_tids.add(tid_key)
 
         self._applied_pid_state[pid] = desired_state
+        self._applied_pid_start[pid] = pid_start
         self._applied_pid_tids[pid] = new_applied_tids
 
     def _apply_tier3_pid(
@@ -953,6 +967,9 @@ class QosEnforcer:
         inherited: dict | None = None,
     ) -> bool:
         """Demote pid. True if what it started before can have an E-core cap that it no longer has."""
+        pid_start = read_proc_starttime(pid, proc_root=self.proc_root)
+        if pid_start is None:
+            return False
         desired_state = (TIER_HIDDEN, None, ecore_cap if self.syscalls.uclamp_supported else None)
         prev_state = self._applied_pid_state.get(pid)
         if prev_state is not None and prev_state[0] == TIER_FOCUSED:
@@ -960,7 +977,7 @@ class QosEnforcer:
             self._restore_pid(pid)
         same_state = prev_state == desired_state
         already_tids = self._applied_pid_tids.get(pid, set()) if same_state else set()
-        existing_baseline = self._find_clean_pid_baseline(pid)
+        existing_baseline = self._find_clean_pid_baseline(pid, pid_start)
         since = self._boot_ticks()
         if inherited is not None:
             # What this app started before now runs with the brake it got itself.
@@ -1013,7 +1030,7 @@ class QosEnforcer:
                 # Recorded before the brake is set: from here on a new process can inherit it.
                 self.state.record_brake(
                     pid,
-                    start=read_proc_starttime(pid, proc_root=self.proc_root),
+                    start=pid_start,
                     since=since,
                     cgroup=cg_dir,
                     own_cgroup=is_isolated_app_cgroup(cg_dir),
@@ -1048,6 +1065,7 @@ class QosEnforcer:
             new_applied_tids.add(tid_key)
 
         self._applied_pid_state[pid] = desired_state
+        self._applied_pid_start[pid] = pid_start
         self._applied_pid_tids[pid] = new_applied_tids
         had_cap = inherited is not None if prev_state is None else prev_state[2] is not None
         return had_cap and desired_state[2] is None
@@ -1261,6 +1279,8 @@ class QosEnforcer:
 
         fg_busy = self._is_foreground_busy(result.foreground_pids, t)
 
+        self._drop_ended_pids()
+
         # Apps that a hidden app started and that now have a window of their own.
         inherited = self._find_inherited(result.pid_tiers)
 
@@ -1278,11 +1298,12 @@ class QosEnforcer:
         # Before the promotion, so that it finds and records the program's own values.
         started = {}
         for pid, brake in inherited.items():
-            if result.pid_tiers[pid] != TIER_HIDDEN:
+            pid_start = read_proc_starttime(pid, proc_root=self.proc_root)
+            if result.pid_tiers[pid] != TIER_HIDDEN and pid_start is not None:
                 own_cgroup = is_isolated_app_cgroup(pid_to_cgroup.get(pid))
                 started[pid] = {
                     **brake,
-                    "start": read_proc_starttime(pid, proc_root=self.proc_root),
+                    "start": pid_start,
                     # What else is in a shared one can belong to the app that is still hidden.
                     "cgroup": pid_to_cgroup.get(pid) if own_cgroup else None,
                     "own_cgroup": own_cgroup,
@@ -1404,4 +1425,5 @@ class QosEnforcer:
         self._background_slice_capped.clear()
         self._hidden_pid_since.clear()
         self._hidden_cg_since.clear()
+        self._applied_pid_start.clear()
         self._applied_pid_tids.clear()

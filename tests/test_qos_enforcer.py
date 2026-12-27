@@ -1,6 +1,7 @@
 import errno
 import os
 from pathlib import Path
+import shutil
 import stat
 import sys
 import tempfile
@@ -1224,8 +1225,6 @@ class InheritedBrakeTests(unittest.TestCase):
                 self.syscalls.ioprios[tid] = self.syscalls.ioprios[source]
 
     def _exit(self, pid, orphans=()):
-        import shutil
-
         shutil.rmtree(self.proc / str(pid))
         del self.syscalls.attrs[pid], self.syscalls.ioprios[pid]
         for child in orphans:
@@ -1466,6 +1465,49 @@ class InheritedBrakeTests(unittest.TestCase):
         recover_state(self.state.path, syscalls=self.syscalls, proc_root=str(self.proc), cgroup_root=str(self.cg))
         self._assert_braked(105)
         self.assertEqual(self.syscalls.attrs[105].sched_nice, 12)
+
+    def test_app_that_ends_while_it_is_slowed_down(self):
+        self._begin()
+        self._start(100, 1, at=1000, tids=[100, 190])
+        (self.proc / "100" / "stat").unlink()
+        self._show(p100=False)
+        self.assertEqual(self.state.brakes, {})
+        self.assertEqual(self.state.threads, {})
+
+    def test_number_of_a_hidden_app_was_given_to_another_hidden_app(self):
+        self._begin()
+        self._start(100, 1, at=1000, nice=5)
+        self._show(p100=False)
+        self._start(101, 100)
+        self._assert_braked(100, 101)
+        self._exit(100, orphans=[101])
+        # Started from somewhere else, with values of its own.
+        self._start(100, 1, self.OWN, nice=2, ioprio=DEFAULT_IOPRIO_BE)
+        self._show(p100=False)
+        self._assert_released(101, nice=5)
+        self._assert_braked(100)
+        self._start(102, 100, self.OWN)
+        self._show(p100=True)
+        self._assert_released(100, 102, nice=2)
+
+    def test_number_of_a_thread_was_given_to_a_program(self):
+        # 190 was a thread of 120, which stays hidden, and is a program from 100 now.
+        for shown in ({"p100": True}, {"p100": False, "p190": True}):
+            with self.subTest(shown):
+                self.tearDown()
+                self.setUp()
+                self._begin()
+                self._start(100, 1, at=1000)
+                self._start(120, 1, self.SESSION, at=1000, tids=[120, 190])
+                self._show(p100=False, p120=False)
+                self.assertIn("190", self.state.threads)
+                shutil.rmtree(self.proc / "120" / "task" / "190")
+                self._exit(190)
+                self._start(190, 100, self.OWN)
+                self._assert_braked(190)
+                self._show(p120=False, **shown)
+                self._assert_released(190)
+                self._assert_braked(120)
 
     def test_cap_that_was_passed_on_goes_with_the_cap_of_the_app(self):
         self._begin()

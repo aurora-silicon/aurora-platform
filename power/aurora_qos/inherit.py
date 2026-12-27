@@ -50,7 +50,7 @@ def boot_ticks() -> int:
 
 def parse_brake(record: dict) -> dict:
     """Return a saved brake record with checked types, or raise if it is damaged."""
-    start, cap, cgroup = record.get("start"), record.get("cap"), record.get("cgroup")
+    cap, cgroup = record.get("cap"), record.get("cgroup")
     baseline = dict(record["baseline"])
     if cgroup is not None and not isinstance(cgroup, str):
         raise TypeError(f"cgroup is {cgroup!r}")
@@ -58,7 +58,7 @@ def parse_brake(record: dict) -> dict:
     if baseline.get("ioprio") is not None:
         baseline["ioprio"] = int(baseline["ioprio"])
     return {
-        "start": None if start is None else int(start),
+        "start": int(record["start"]),
         "since": int(record["since"]),
         "cgroup": cgroup,
         "own_cgroup": bool(record.get("own_cgroup")),
@@ -85,7 +85,7 @@ class BrakeSources:
     def _is_app(self, pid: int) -> bool:
         """True for the process the record is about, not for a later one with the same number."""
         brake = self.brakes.get(pid)
-        return brake is not None and brake.get("start") in (None, self.table[pid][1])
+        return brake is not None and brake.get("start") == self.table[pid][1]
 
     def find(self, pid: int) -> list[int]:
         """Return the app whose brake pid has, or every one that fits if the app is no ancestor."""
@@ -202,13 +202,12 @@ def _change_inheritors(
                 again = True
                 continue
             for tid in tids:
-                if str(tid) in state.threads:
+                started = read_proc_starttime(tid, proc_root=proc_root)
+                if state.has_thread(tid, started):
                     continue
-                if pid == app:
-                    # Of the app itself only threads that were started with the brake.
-                    started = read_proc_starttime(tid, proc_root=proc_root)
-                    if started is None or started < brake["since"]:
-                        continue
+                # Of the app itself only threads that were started with the brake.
+                if pid == app and (started is None or started < brake["since"]):
+                    continue
                 try:
                     again |= change(tid, brake, syscalls)
                 except OSError as exc:
