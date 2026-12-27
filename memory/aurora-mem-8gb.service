@@ -1,0 +1,16 @@
+[Unit]
+Description=Tune memory defaults for 8 GB of memory
+Documentation=man:tmpfiles.d(5) man:journald.conf(5)
+DefaultDependencies=no
+Before=systemd-tmpfiles-setup.service systemd-journald.service
+# 8 GB Macs report 7.3 to 7.9 GiB. Larger ones keep the distribution defaults.
+ConditionMemory=<=9G
+ConditionPathExists=!/etc/aurora/no-mem-8gb
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StandardOutput=null
+StandardError=kmsg
+ExecStart=/usr/bin/install -Dm644 /usr/lib/aurora/mthp-8gb.conf /run/tmpfiles.d/99-aurora-mthp-2m.conf
+ExecStart=/usr/bin/install -Dm644 /usr/lib/aurora/journald-8gb.conf /run/systemd/journald.conf.d/50-aurora-mem-8gb.conf
