@@ -278,13 +278,17 @@ static int default_wrap_dmcrypt(void *ctx, const char *backing_path, int index,
 	snprintf(dm_name_out, dm_name_sz, "aurora-swap%d", index);
 	snprintf(active_out, active_sz, "/dev/mapper/%s", dm_name_out);
 
+	/*
+	 * Do not pass --allow-discards: forwarding BLKDISCARD through dm-crypt
+	 * and loop triggers FALLOC_FL_PUNCH_HOLE on the fallocate()'d backing
+	 * file. Ephemeral swapfile blocks are freed via unlink() on swapoff.
+	 */
 	const char *argv[] = {
 		"cryptsetup", "open", "--batch-mode",
 		"--type", "plain",
 		"--cipher", "aes-xts-plain64",
 		"--key-size", "256",
 		"--key-file", "/dev/urandom",
-		"--allow-discards",
 		loop_out, dm_name_out,
 		NULL,
 	};
@@ -636,7 +640,14 @@ int pager_create_and_activate_swapfile(const struct pager_fs_ops *ops,
 
 	int flags = SWAP_FLAG_PREFER |
 		    ((out->priority << SWAP_FLAG_PRIO_SHIFT) & SWAP_FLAG_PRIO_MASK);
-	if (cfg->discard)
+	/*
+	 * Ephemeral plain dm-crypt swapfiles over loop must not enable swapon
+	 * discard: BLKDISCARD translates into FALLOC_FL_PUNCH_HOLE on the
+	 * fallocate()'d backing file, collapsing its allocated size to 0 and
+	 * skewing policy disk free-space accounting. Blocks are reclaimed via
+	 * unlink() on swapoff.
+	 */
+	if (cfg->discard && !out->encrypted_ephemeral)
 		flags |= SWAP_FLAG_DISCARD | SWAP_FLAG_DISCARD_ONCE;
 
 	rc = ops->do_swapon(ops->ctx, out->active_path, flags);
