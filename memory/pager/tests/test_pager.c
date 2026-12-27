@@ -1102,12 +1102,11 @@ static void test_tuning_wkdm_fallback_zram_and_mglru(void)
 	read_file_str(p, val, sizeof(val));
 	assert(strcmp(val, "N") == 0);
 
-	/* Stock kernel with zstd-only zswap on 8 GiB RAM (no backingless, no fallback): 50% */
+	/* Stock kernel with zstd and lz4 on 8 GiB RAM, no backingless mode. */
 	m.swaps.has_zram = false;
-	snprintf(p, sizeof(p), "%s/module/zswap/parameters/fallback_compressor", paths.sys_root);
-	unlink(p);
+	/* An exposed fallback knob must not make zstd its own fallback. */
 	snprintf(p, sizeof(p), "%s/crypto", paths.proc_root);
-	write_file_str(p, "name : zstd\ntype : scomp\n");
+	write_file_str(p, "name : zstd\ntype : scomp\n\nname : lz4\ntype : scomp\n");
 
 	assert(pager_apply_tuning(&paths, &cfg, &m, &rep) == 0);
 	assert(rep.wkdm_available == false);
@@ -1118,7 +1117,9 @@ static void test_tuning_wkdm_fallback_zram_and_mglru(void)
 	read_file_str(p, val, sizeof(val));
 	assert(strcmp(val, "50") == 0);
 
-	/* Stock kernel without wkdm (only zstd), 16 GiB RAM, no zram0: 35% */
+	/* Stock kernel without WKdm or a fallback knob, 16 GiB RAM: 35% */
+	snprintf(p, sizeof(p), "%s/module/zswap/parameters/fallback_compressor", paths.sys_root);
+	unlink(p);
 	m.mem.mem_total_bytes = 16ULL * PAGER_GIB;
 	assert(pager_apply_tuning(&paths, &cfg, &m, &rep) == 0);
 	assert(rep.wkdm_available == false);
@@ -1128,6 +1129,34 @@ static void test_tuning_wkdm_fallback_zram_and_mglru(void)
 	snprintf(p, sizeof(p), "%s/module/zswap/parameters/compressor", paths.sys_root);
 	read_file_str(p, val, sizeof(val));
 	assert(strcmp(val, "zstd") == 0);
+
+	char crypto[PAGER_PATH_MAX + 32];
+	snprintf(crypto, sizeof(crypto), "%s/crypto", paths.proc_root);
+	write_file_str(crypto, "name : lz4\ntype : acomp\n");
+	assert(pager_apply_tuning(&paths, &cfg, &m, &rep) == 0);
+	assert(strcmp(rep.active_compressor, "lz4") == 0);
+	read_file_str(p, val, sizeof(val));
+	assert(strcmp(val, "lz4") == 0);
+
+	/* No registered compressor we can use: preserve the kernel choice. */
+	write_file_str(crypto, "name : lz4\ntype : shash\n");
+	write_file_str(p, "lzo");
+	assert(pager_apply_tuning(&paths, &cfg, &m, &rep) == 0);
+	assert(!rep.active_compressor[0]);
+	read_file_str(p, val, sizeof(val));
+	assert(strcmp(val, "lzo") == 0);
+
+	/* Do not claim WKdm or program its fallback if selection failed. */
+	unlink(p);
+	snprintf(p, sizeof(p), "%s/module/zswap/parameters/fallback_compressor", paths.sys_root);
+	write_file_str(p, "none");
+	write_file_str(crypto, "name : wkdm\ntype : acomp\n\nname : zstd\ntype : scomp\n");
+	assert(pager_apply_tuning(&paths, &cfg, &m, &rep) == 0);
+	assert(!rep.active_compressor[0]);
+	assert(!rep.zswap_fallback_set);
+	assert(rep.active_max_pool_pct == 35);
+	read_file_str(p, val, sizeof(val));
+	assert(strcmp(val, "none") == 0);
 
 	rm_rf_temp(tmp);
 }

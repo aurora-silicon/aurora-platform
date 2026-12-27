@@ -114,24 +114,30 @@ int pager_apply_tuning(const struct pager_paths *paths,
 	}
 
 	if (want_zswap) {
+		/*
+		 * apple-wkdm registers as "wkdm". /proc/crypto lists candidates,
+		 * but zswap may reject a registered algorithm. Leave the kernel's
+		 * current compressor alone if none of the writes succeed.
+		 */
+		snprintf(p, sizeof(p), "%s/module/zswap/parameters/compressor",
+			 paths->sys_root);
+		bool using_wkdm = report->wkdm_available && !write_sysfs_str(p, "wkdm");
 		const char *primary = NULL;
-		if (report->wkdm_available)
+		if (using_wkdm)
 			primary = "wkdm";
-		else if (report->zstd_available)
+		else if (report->zstd_available && !write_sysfs_str(p, "zstd"))
 			primary = "zstd";
+		else if (pager_crypto_has_alg(paths, "lz4") && !write_sysfs_str(p, "lz4"))
+			primary = "lz4";
 
-		if (primary) {
-			snprintf(p, sizeof(p), "%s/module/zswap/parameters/compressor",
-				 paths->sys_root);
-			if (write_sysfs_str(p, primary) == 0)
-				snprintf(report->active_compressor,
-					 sizeof(report->active_compressor), "%s", primary);
-		}
+		if (primary)
+			snprintf(report->active_compressor,
+				 sizeof(report->active_compressor), "%s", primary);
 
 		/* Adaptive fallback compressor (wkdm -> zstd) when exposed by zswap. */
 		snprintf(p, sizeof(p), "%s/module/zswap/parameters/fallback_compressor",
 			 paths->sys_root);
-		if (path_exists(p) && report->zstd_available) {
+		if (using_wkdm && report->zstd_available && path_exists(p)) {
 			if (write_sysfs_str(p, "zstd") == 0) {
 				report->zswap_fallback_set = true;
 				snprintf(report->active_fallback,
@@ -145,7 +151,7 @@ int pager_apply_tuning(const struct pager_paths *paths,
 			(void)write_sysfs_str(p, "Y");
 
 		bool high_density = (backingless_param != NULL) ||
-				    (report->wkdm_available && report->zswap_fallback_set);
+				    report->zswap_fallback_set;
 		unsigned int max_pool = choose_max_pool_pct(cfg, metrics->mem.mem_total_bytes,
 							    high_density);
 		snprintf(p, sizeof(p), "%s/module/zswap/parameters/max_pool_percent",

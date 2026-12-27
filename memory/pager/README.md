@@ -38,7 +38,12 @@ pressure management to Aurora Linux:
   and unlinking the highest-index swapfile (LIFO priority order) to return SSD
   space.
 - **Progressive enhancement across kernels.**
-  - Detects `wkdm` and `zstd` dynamically in `/proc/crypto` and configures
+  - The service requests the optional `apple-wkdm`, `zstd`, `lz4` and `loop`
+    modules before probing `/proc/crypto`. It tries registered compressors in
+    order (`wkdm`, `zstd`, `lz4`) until zswap accepts one. Otherwise the kernel
+    keeps its compressor. With WKdm the pager also requests zstd for pages
+    that compress poorly if the kernel offers a fallback.
+  - Configures
     `/sys/module/zswap/parameters/*` (`compressor=wkdm`, `fallback_compressor=zstd`
     when exposed, `shrinker_enabled=Y`, backingless mode when exposed,
     RAM-adaptive `max_pool_percent` — `55%` on `<= 10 GiB` with backingless or

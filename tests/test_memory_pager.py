@@ -89,6 +89,12 @@ class MemoryPagerTests(unittest.TestCase):
             # Must NOT enable ProtectKernelTunables: writes /proc/sys/vm and /sys/module/zswap.
             self.assertNotIn('ProtectKernelTunables=yes', unit_lines)
 
+            modules = _unit_settings(unit_path.parent / 'aurora-pagerd.service.d/20-modules.conf')
+            for key in ('Wants', 'After'):
+                units = next(line.split('=', 1)[1] for line in modules if line.startswith(key + '='))
+                for module in ('apple_wkdm', 'zstd', 'lz4', 'loop'):
+                    self.assertIn(f'modprobe@{module}.service', units.split())
+
             preset = stage / 'usr/lib/systemd/system-preset/90-aurora-pagerd.preset'
             self.assertEqual(_unit_settings(preset), ['enable aurora-pagerd.service'])
 

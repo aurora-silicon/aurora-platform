@@ -47,6 +47,7 @@ install: $(BIN)
 	install -Dm644 aurora-pagerd.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-pagerd.service
 	sed -i 's|/usr/bin/aurora-pagerd|$(BINDIR)/aurora-pagerd|g' \
 		$(DESTDIR)$(LIBDIR)/systemd/system/aurora-pagerd.service
+	install -Dm644 20-modules.conf $(DESTDIR)$(LIBDIR)/systemd/system/aurora-pagerd.service.d/20-modules.conf
 	install -Dm644 90-aurora-pagerd.preset $(DESTDIR)$(LIBDIR)/systemd/system-preset/90-aurora-pagerd.preset
 	install -Dm644 90-aurora-pagerd-zram.conf $(DESTDIR)$(LIBDIR)/systemd/zram-generator.conf.d/90-aurora-pagerd.conf
 	install -Dm644 pager.conf $(DESTDIR)$(SYSCONFDIR)/aurora/pager.conf
