@@ -2,6 +2,6 @@
   "source_repository": "https://github.com/aurora-silicon/omarchy-pkgs",
   "checkout_head": "96d1cbcec74f51e42e6c7910d2722dfbe484fa36",
   "source_path": "omarchy-mac-boot/files/usr/lib/omarchy/initcpio/omarchy-mac-encrypt",
-  "file_sha256": "9b2e42697a3068045632f60870a8b8b9c6160a8116bf989c88323cdf51f530be",
+  "file_sha256": "799a2f66ab53375159681837f634a03c15579da5adbf10254aac27cb2742c7cd",
   "scope": "Based on the captured Btrfs conversion and durable phase journal. Aurora adds guarded recovery of an abruptly interrupted LUKS2 hotzone before resume. It also opens the root with discards allowed, stores that flag in the LUKS2 header once after conversion, and writes discard into crypttab. The file hash identifies this patched implementation; checkout_head and source_path identify its upstream base."
 }
