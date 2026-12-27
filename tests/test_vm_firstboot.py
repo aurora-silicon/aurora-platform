@@ -57,6 +57,13 @@ def make_fake_uki(linux_bytes, initrd_bytes, cmdline_bytes):
 
 
 class TestVmFirstboot(unittest.TestCase):
+    def test_unlock_prompts_in_new_and_existing_images(self):
+        for label in ('Aurora disk password', 'Unlock Aurora root'):
+            for keyboard in ('', ' (de keyboard)'):
+                self.assertRegex(f'{label}{keyboard}:', VM.UNLOCK_PROMPT)
+        self.assertRegex('Please enter passphrase for disk', VM.UNLOCK_PROMPT)
+        self.assertNotRegex('Retype disk password:', VM.UNLOCK_PROMPT)
+
     def test_arm64_kernel_page_size(self):
         with tempfile.TemporaryDirectory() as td:
             p16 = Path(td) / 'k16'

@@ -272,10 +272,10 @@ class KeyboardTests(unittest.TestCase):
         script = (ROOT / 'libexec/aurora-initrd-root').read_text()
         prompt = script[script.index('aurora_unlock_prompt() {'):script.index('omarchy_mac_encrypt_open_continue() {')]
         self.assertIn('--id=aurora-root "$(aurora_unlock_prompt)"', script)
-        plain = 'Unlock Aurora root:\n'
+        plain = 'Aurora disk password:\n'
         for keyboard, vconsole, expected in (
-                ('XKBLAYOUT="de"\n', 'KEYMAP=us\n', 'Unlock Aurora root (de keyboard):\n'),
-                ('XKBLAYOUT="us"\n', None, plain), (None, 'KEYMAP=de\nXKBLAYOUT=de,us\n', 'Unlock Aurora root (de keyboard):\n'),
+                ('XKBLAYOUT="de"\n', 'KEYMAP=us\n', 'Aurora disk password (de keyboard):\n'),
+                ('XKBLAYOUT="us"\n', None, plain), (None, 'KEYMAP=de\nXKBLAYOUT=de,us\n', 'Aurora disk password (de keyboard):\n'),
                 (None, 'KEYMAP=us\n', plain), (None, None, plain), ('XKBLAYOUT="$(reboot)"\n', None, plain)):
             with self.subTest(keyboard=keyboard, vconsole=vconsole), tempfile.TemporaryDirectory() as temporary:
                 for name, text in (('keyboard', keyboard), ('vconsole.conf', vconsole)):
