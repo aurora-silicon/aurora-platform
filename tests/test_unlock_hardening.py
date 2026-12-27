@@ -258,6 +258,33 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual((status, did), (0, False), log)
         self.assertIn('asks for the disk password with the US keyboard', log)
 
+    def test_lsinitrd_reports_an_empty_file_for_links(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            (Path(temporary) / 'default-keyboard').touch()
+            (Path(temporary) / 'debian_version').touch()
+            stubs = r'''
+                lsinitrd() {
+                    if [[ ${2:-} == -f ]]; then
+                        if [[ $3 == etc/real ]]; then echo 'XKBLAYOUT="de"'; fi
+                        return 0
+                    fi
+                    echo '-rw-r--r-- 1 root root 15 Dec 28 12:00 etc/real'
+                    echo 'lrwxrwxrwx 1 root root  4 Dec 28 12:00 etc/link -> real'
+                    echo 'lrwxrwxrwx 1 root root  8 Dec 28 12:00 top -> etc/real'
+                    echo "$entry"
+                }'''
+            for target, status, text in [
+                    ('../real', 0, 'XKBLAYOUT=de'), ('/etc/link', 0, 'XKBLAYOUT=de'),
+                    ('/top', 0, 'XKBLAYOUT=de'), ('keyboard', 1, ''), ('missing', 1, ''), ('../*', 1, ''),
+                    ('empty', 0, 'us'), ('hardlink', 1, '')]:
+                with self.subTest(target):
+                    entry = f'lrwxrwxrwx 1 root root 4 Dec 28 12:00 etc/default/keyboard -> {target}'
+                    if target in ('empty', 'hardlink'):
+                        links = 1 if target == 'empty' else 2
+                        entry = f'-rw-r--r-- {links} root root 0 Dec 28 12:00 etc/default/keyboard'
+                    result = self.run_keyboard(temporary, f"entry='{entry}'; initrd_keyboard image", extra=stubs)
+                    self.assertEqual((result.returncode, result.stdout.strip()), (status, text), result.stderr)
+
     def test_mkinitcpio_reads_one_file_and_distinguishes_an_unreadable_image(self):
         # Force the Arch reader even on hosts with dracut. The archive may
         # be much larger than the space available for extraction.
