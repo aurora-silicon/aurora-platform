@@ -28,11 +28,11 @@ from .state import (
     build_restore_sched_attr,
     carries_brake,
     fork_baseline,
+    is_pid_owned_by_uid,
     looks_demoted,
     read_cgroup_members,
     read_inner_pid,
     read_proc_starttime,
-    read_proc_uids,
     read_process_table,
     release_thread,
 )
@@ -56,9 +56,11 @@ def boot_ticks() -> int:
     return int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK"))
 
 
-def parse_brake(record: dict) -> dict:
-    """Return a saved brake record with checked types, or raise if it is damaged."""
-    cap, cgroup = record.get("cap"), record.get("cgroup")
+def parse_brake(pid: int, record: dict) -> dict:
+    """Return the saved brake record of pid with checked types, or raise if it is damaged."""
+    uid, cap, cgroup = int(record["uid"]), record.get("cap"), record.get("cgroup")
+    if pid <= 0 or uid <= 0:
+        raise ValueError(f"pid is {pid} and uid is {uid}")
     baseline = dict(record["baseline"])
     if cgroup is not None and not isinstance(cgroup, str):
         raise TypeError(f"cgroup is {cgroup!r}")
@@ -66,6 +68,7 @@ def parse_brake(record: dict) -> dict:
     if baseline.get("ioprio") is not None:
         baseline["ioprio"] = int(baseline["ioprio"])
     return {
+        "uid": uid,
         "start": int(record["start"]),
         "since": int(record["since"]),
         "cgroup": cgroup,
@@ -186,32 +189,22 @@ def _lift_cap(tid: int, brake: dict, syscalls: SyscallOps) -> bool:
     return True
 
 
-def _is_user_process(pid: int, proc_root: str) -> bool:
-    uids = read_proc_uids(pid, proc_root=proc_root)
-    return uids is not None and 0 not in uids
-
-
 def _change_inheritors(
     change: Callable[[int, dict, SyscallOps], bool],
     apps: Mapping[int, dict],
     state: StateStore,
     syscalls: SyscallOps,
     *,
-    allowed: Callable[[int], bool] | None = None,
     proc_root: str = "/proc",
     cgroup_root: str = DEFAULT_CGROUP_ROOT,
 ) -> None:
     """Call `change` for every thread that got its brake from one of `apps` ({pid: brake}).
 
     Threads with a baseline of their own in the state store are not touched, and neither is what
-    belongs to another app in the store.
+    belongs to another app in the store or to another user.
     """
     if not apps:
         return
-    if allowed is None:
-        def allowed(pid: int) -> bool:
-            return _is_user_process(pid, proc_root)
-
     brakes = {**{int(pid): brake for pid, brake in state.brakes.items()}, **apps}
     oldest = min(brake["since"] for brake in apps.values())
 
@@ -222,7 +215,7 @@ def _change_inheritors(
             if start < oldest and pid not in apps:
                 continue
             app = next((app for app in sources.find(pid) if app in apps), None)
-            if app is None or not allowed(pid):
+            if app is None or not is_pid_owned_by_uid(pid, apps[app]["uid"], proc_root=proc_root):
                 continue
             brake = apps[app]
             try:

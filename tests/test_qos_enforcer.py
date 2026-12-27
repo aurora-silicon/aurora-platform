@@ -662,6 +662,11 @@ class EnforcerTests(unittest.TestCase):
             "5": {**good, "cgroup": str(outside), "since": 0},
             "6": {**good, "cgroup": str(self.cg / "link"), "since": 0},
             "7": {**good, "cgroup": str(self.cg), "since": 0},
+            "0": good,
+            "-100": good,
+            "10": {**good, "uid": 0},
+            "11": {name: value for name, value in good.items() if name != "uid"},
+            "12": {**good, "start": None},
             "100": good,
         }
         self.state.threads["9"] = "text"
@@ -679,7 +684,7 @@ class EnforcerTests(unittest.TestCase):
         )
         self._assert_released(100, 101, 201, 104, 110, 111)
         self._assert_braked(103)
-        self.assertEqual(len(result.errors), 6, result.errors)
+        self.assertEqual(len(result.errors), 11, result.errors)
         self.assertFalse(os.path.exists(self.state.path))
 
     def test_strict_uid_and_cgroup_ownership_rejects_root_and_foreign_users(self):
@@ -1947,11 +1952,14 @@ class InheritedBrakeTests(unittest.TestCase):
                 self._show(p100=False)
                 self._start(101, 100, uid=0)
                 self._start(102, 100)
+                # From sudo -u: also what is in the cgroup of the app without a parent.
+                self._start(103, 100, uid=1001)
+                self._start(104, 1, uid=1001, parent=100)
                 self.syscalls.set_calls.clear()
                 {"shown": lambda: self._show(p100=True), "stopped": self.enf.restore_all, "recover": self._recover}[how]()
                 self._assert_released(100, 102)
-                self._assert_braked(101)
-                self.assertNotIn(101, {tid for tid, _attr in self.syscalls.set_calls})
+                self._assert_braked(101, 103, 104)
+                self.assertEqual({tid for tid, _attr in self.syscalls.set_calls}, {100, 102})
 
     def test_window_with_a_realtime_main_thread(self):
         self._begin()

@@ -786,9 +786,6 @@ class QosEnforcer:
             apps,
             self.state,
             self.syscalls,
-            allowed=lambda pid: is_pid_allowed_for_uid(
-                pid, self._current_session_uid, proc_root=self.proc_root
-            ),
             proc_root=self.proc_root,
             cgroup_root=self.cgroup_root,
         )
@@ -975,7 +972,8 @@ class QosEnforcer:
     ) -> bool:
         """Demote pid. True if what it started before can have an E-core cap that it no longer has."""
         pid_start = read_proc_starttime(pid, proc_root=self.proc_root)
-        if pid_start is None:
+        uids = read_proc_uids(pid, proc_root=self.proc_root)
+        if pid_start is None or uids is None:
             return False
         desired_state = (TIER_HIDDEN, None, ecore_cap if self.syscalls.uclamp_supported else None)
         prev_state = self._applied_pid_state.get(pid)
@@ -1033,6 +1031,7 @@ class QosEnforcer:
                 # Recorded before the brake is set: from here on a new process can inherit it.
                 self.state.record_brake(
                     pid,
+                    uid=uids[0],
                     start=pid_start,
                     since=since,
                     cgroup=cg_dir,

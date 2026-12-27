@@ -452,6 +452,7 @@ class StateStore:
         self,
         pid: int,
         *,
+        uid: int,
         start: int,
         since: int,
         cgroup: str | None,
@@ -462,10 +463,12 @@ class StateStore:
     ) -> None:
         """Remember when and how a hidden app was demoted, for the processes it starts from now on.
 
-        start is the start time of the app itself, own_cgroup tells whether nothing else is in cgroup.
+        uid and start are the user and the start time of the app itself, own_cgroup tells whether
+        nothing else is in cgroup.
         """
         if str(pid) not in self.brakes:
             self.brakes[str(pid)] = {
+                "uid": uid,
                 "start": start,
                 "since": since,
                 "cgroup": cgroup,
@@ -697,7 +700,7 @@ def recover_state(
     for key, brake in store.brakes.items():
         # A damaged record must not keep the others from being released.
         try:
-            released[int(key)] = parse_brake(brake)
+            released[int(key)] = parse_brake(int(key), brake)
         except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as exc:
             result.errors.append(f"inherited brake of {key}: {exc!r}")
     store.brakes = {}
