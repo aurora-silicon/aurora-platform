@@ -1033,19 +1033,36 @@ extract_initrd_keyboard() {
 
 # lsinitrd -f reports success with no text for a symlink. Resolve simple
 # links against the archive listing, without following links on the host.
-dracut_keyboard_file() {
+dracut_keyboard() {
   local name=$1 listing=$2 entry target hop
   for hop in {1..8}; do
     entry=$(awk -v name="$name" '
       $1 ~ /^-/ && $NF == name {
         # A second hard link can carry the data under another name.
-        if ($2 > 1 && $5 == 0) exit 1
+        if ($2 > 1 && $5 == 0) { print "hardlink"; exit }
         print "file"; exit
       }
       $1 ~ /^l/ && NF >= 4 && $(NF-2) == name && $(NF-1) == "->" {
         print "link " $NF; exit
       }' <<<"$listing") || return 1
-    if [[ $entry == file ]]; then printf '%s\n' "$name"; return 0; fi
+    if [[ $entry == file ]]; then
+      lsinitrd "$3" -f "$name" 2>/dev/null || return 1
+      return 0
+    fi
+    if [[ $entry == hardlink ]]; then
+      # -f gives no output when cpio stores the data in a later entry.
+      # Extract just this file and let cpio resolve the hard link.
+      local image=$3 extract result=0
+      [[ $image == /* ]] || image=$PWD/$image
+      extract=$(mktemp -d) || return 1
+      if ! (cd "$extract" && lsinitrd --unpack "$image" "$name") >/dev/null 2>&1 ||
+         [[ ! -f $extract/$name || -L $extract/$name || ! -s $extract/$name ]] ||
+         ! cat -- "$extract/$name" 2>/dev/null; then
+        result=1
+      fi
+      rm -rf -- "$extract"
+      return "$result"
+    fi
     if [[ -z $entry ]]; then
       (( hop == 1 )) && return 2
       return 1
@@ -1069,8 +1086,7 @@ initrd_keyboard() {
   ! follows_debian_keyboard || name=etc/default/keyboard
   if command -v lsinitrd >/dev/null 2>&1; then
     listing=$(lsinitrd "$1" 2>/dev/null) || return 1
-    name=$(dracut_keyboard_file "$name" "$listing") || return $?
-    text=$(lsinitrd "$1" -f "$name" 2>/dev/null) || return 1
+    text=$(dracut_keyboard "$name" "$listing" "$1") || return $?
   elif command -v lsinitcpio >/dev/null 2>&1; then
     listing=$(lsinitcpio "$1" 2>/dev/null) || return 1
     grep -Fqx "$name" <<<"$listing" || return 2

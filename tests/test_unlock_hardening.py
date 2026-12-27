@@ -285,6 +285,34 @@ class KeyboardTests(unittest.TestCase):
                     result = self.run_keyboard(temporary, f"entry='{entry}'; initrd_keyboard image", extra=stubs)
                     self.assertEqual((result.returncode, result.stdout.strip()), (status, text), result.stderr)
 
+    def test_dracut_hard_link_can_carry_data_under_another_name(self):
+        stubs = r"""
+            mktemp() {
+                mkdir "$AURORA_RUN_DIR/extract" || return 1
+                echo "$AURORA_RUN_DIR/extract"
+            }
+            lsinitrd() {
+                if [[ $1 == --unpack ]]; then
+                    [[ $2 == /*/image && $3 == etc/vconsole.conf && $# == 3 ]] || return 1
+                    mkdir etc
+                    case $mode in
+                        missing) return 0 ;;
+                        empty) : > "$3" ;;
+                        partial) echo KEYMAP=fr > "$3"; return 1 ;;
+                        *) echo KEYMAP=de > "$3" ;;
+                    esac
+                elif [[ ${2:-} != -f ]]; then
+                    echo '-rw-r--r-- 2 root root 0 Dec 28 12:00 etc/vconsole.conf'
+                    echo '-rw-r--r-- 2 root root 10 Dec 28 12:00 etc/other'
+                fi
+            }"""
+        for mode in ('complete', 'missing', 'empty', 'partial'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                result = self.run_keyboard(tmp, f'mode={mode}; initrd_keyboard image', extra=stubs)
+                expected = (0, 'KEYMAP=de') if mode == 'complete' else (1, '')
+                self.assertEqual((result.returncode, result.stdout.strip()), expected, result.stderr)
+                self.assertFalse((Path(tmp) / 'extract').exists())
+
     def test_mkinitcpio_reads_one_file_and_distinguishes_an_unreadable_image(self):
         # Force the Arch reader even on hosts with dracut. The archive may
         # be much larger than the space available for extraction.
