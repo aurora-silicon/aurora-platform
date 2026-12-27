@@ -526,6 +526,13 @@ omarchy_mac_encrypt_reencrypt_pending() {
     return 1
 }
 
+omarchy_mac_encrypt_save_resume_error() {
+    local dest=$BOOT_MNT/omarchy/reencrypt-last-error.txt
+    cat "$1" >&2
+    install -m 0600 "$1" "$dest"
+    sync "$dest"
+}
+
 omarchy_mac_encrypt_reencrypt() {
     local mode=${1:-encrypt} start now elapsed error_file backup temp saved_uuid current_uuid
     omarchy_mac_encrypt_ensure_key
@@ -545,9 +552,7 @@ omarchy_mac_encrypt_reencrypt() {
         if ! LC_ALL=C cryptsetup reencrypt --batch-mode --resume-only --key-file "$BOOT_KEY" \
             --keyfile-size "$KEY_BYTES" --progress-frequency 1 --progress-json "$ROOT_DEV" \
             2>"$error_file" | omarchy_mac_encrypt_follow_reencrypt; then
-            cat "$error_file" >&2
-            install -m 0600 "$error_file" "$BOOT_MNT/omarchy/reencrypt-last-error.txt"
-            sync "$BOOT_MNT/omarchy/reencrypt-last-error.txt"
+            omarchy_mac_encrypt_save_resume_error "$error_file"
             grep -Fq 'Device requires reencryption recovery. Run repair first.' "$error_file" ||
                 omarchy_mac_encrypt_fail "cryptsetup reencrypt --resume-only failed"
             backup=$BOOT_MNT/omarchy/luks-header-before-recovery.bin
@@ -575,10 +580,17 @@ omarchy_mac_encrypt_reencrypt() {
                 --keyfile-size "$KEY_BYTES" "$ROOT_DEV" ||
                 omarchy_mac_encrypt_fail "cryptsetup reencryption recovery failed"
             if omarchy_mac_encrypt_reencrypt_pending; then
-                cryptsetup reencrypt --batch-mode --resume-only --key-file "$BOOT_KEY" \
+                # The first diagnostic asks for a repair we just performed.
+                # If resuming fails again, leave the actual failure on Boot.
+                if ! cryptsetup reencrypt --batch-mode --resume-only --key-file "$BOOT_KEY" \
                     --keyfile-size "$KEY_BYTES" --progress-frequency 1 --progress-json "$ROOT_DEV" \
-                    | omarchy_mac_encrypt_follow_reencrypt ||
-                    omarchy_mac_encrypt_fail "cryptsetup reencrypt --resume-only failed after recovery"
+                    2>"$error_file" | omarchy_mac_encrypt_follow_reencrypt; then
+                    local reason="cryptsetup reencrypt --resume-only failed after recovery"
+                    [[ -s $error_file ]] || printf '%s\n' "$reason" >"$error_file"
+                    omarchy_mac_encrypt_save_resume_error "$error_file"
+                    omarchy_mac_encrypt_fail "$reason"
+                fi
+                if [[ -s $error_file ]]; then cat "$error_file" >&2 || :; fi
             else
                 omarchy_mac_encrypt_say "recovery completed the final LUKS2 hotzone"
             fi

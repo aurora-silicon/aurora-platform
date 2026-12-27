@@ -732,7 +732,8 @@ class ReencryptResumeTests(unittest.TestCase):
     ACTIVE_HOTZONE_META = '{"keyslots":{"0":{"type":"luks2"},"1":{"type":"reencrypt"}},"segments":{"0":{"type":"crypt"},"1":{"type":"crypt","flags":["in-reencryption"]},"2":{"type":"linear"}},"config":{"requirements":{"mandatory":["online-reencrypt-v2"]}}}'
     REMAINING_AFTER_REPAIR_META = '{"keyslots":{"0":{"type":"luks2"},"1":{"type":"reencrypt"}},"segments":{"0":{"type":"crypt"},"1":{"type":"linear"}},"config":{"requirements":{"mandatory":["online-reencrypt-v2"]}}}'
 
-    def run_resume(self, initial_meta, after_repair_meta=None, dump_rc=0, first_resume_err=None):
+    def run_resume(self, initial_meta, after_repair_meta=None, dump_rc=0,
+                   first_resume_err=None, retry_err=None):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             boot_omarchy = base / "boot/omarchy"
@@ -803,6 +804,10 @@ class ReencryptResumeTests(unittest.TestCase):
                 '                fi\n'
                 '                return 1\n'
                 '            fi\n'
+                '            if [[ $n == 2 && -v RETRY_ERR ]]; then\n'
+                '                printf "%s" "$RETRY_ERR" >&2\n'
+                '                return 1\n'
+                '            fi\n'
                 '            return 0\n'
                 '            ;;\n'
                 '    esac\n'
@@ -818,8 +823,15 @@ class ReencryptResumeTests(unittest.TestCase):
             env["OMARCHY_MAC_ENCRYPT_CONSOLE"] = str(base / "console")
             if first_resume_err is not None:
                 env["FIRST_RESUME_ERR"] = first_resume_err
+            env.pop("RETRY_ERR", None)
+            if retry_err is not None:
+                env["RETRY_ERR"] = retry_err
             res = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, timeout=15)
             calls = (base / "calls").read_text().splitlines()
+            error = boot_omarchy / "reencrypt-last-error.txt"
+            self.last_error = error.read_text() if error.exists() else None
+            if error.exists():
+                self.assertEqual(error.stat().st_mode & 0o777, 0o600)
             return res, calls
 
     def test_resume_skips_when_reencrypt_already_completed(self):
@@ -859,6 +871,26 @@ class ReencryptResumeTests(unittest.TestCase):
         self.assertIn("UUID=11111111-2222-3333-4444-555555555555", res.stdout)
         self.assertEqual(sum(1 for c in calls if c.startswith("reencrypt ")), 2, calls)
         self.assertEqual(sum(1 for c in calls if c.startswith("repair ")), 1, calls)
+        self.assertEqual(self.last_error, "Device requires reencryption recovery. Run repair first.\n")
+
+    def test_resume_records_the_failure_after_repair(self):
+        for message in ("Input/output error\n", ""):
+            with self.subTest(message=message):
+                res, calls = self.run_resume(
+                    self.ACTIVE_HOTZONE_META,
+                    after_repair_meta=self.REMAINING_AFTER_REPAIR_META,
+                    first_resume_err="Device requires reencryption recovery. Run repair first.",
+                    retry_err=message,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertNotIn("UUID=", res.stdout)
+                self.assertIn("failed after recovery", res.stderr)
+                if message:
+                    self.assertIn(message, res.stderr)
+                self.assertEqual(sum(c.startswith("repair ") for c in calls), 1)
+                self.assertEqual(sum(c.startswith("reencrypt ") for c in calls), 2)
+                expected = message or "cryptsetup reencrypt --resume-only failed after recovery\n"
+                self.assertEqual(self.last_error, expected)
 
     def test_resume_fails_closed_when_metadata_dump_fails_or_is_empty(self):
         res_err, calls_err = self.run_resume(self.COMPLETED_META, dump_rc=1)
