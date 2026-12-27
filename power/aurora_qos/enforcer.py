@@ -1297,15 +1297,17 @@ class QosEnforcer:
 
         # Before the promotion, so that it finds and records the program's own values.
         started = {}
+        taken = {brake.get("cgroup") for brake in self.state.brakes.values()}
         for pid, brake in inherited.items():
             pid_start = read_proc_starttime(pid, proc_root=self.proc_root)
             if result.pid_tiers[pid] != TIER_HIDDEN and pid_start is not None:
-                own_cgroup = is_isolated_app_cgroup(pid_to_cgroup.get(pid))
+                cgroup = pid_to_cgroup.get(pid)
+                own_cgroup = is_isolated_app_cgroup(cgroup) and cgroup not in taken
                 started[pid] = {
                     **brake,
                     "start": pid_start,
                     # What else is in a shared one can belong to the app that is still hidden.
-                    "cgroup": pid_to_cgroup.get(pid) if own_cgroup else None,
+                    "cgroup": cgroup if own_cgroup else None,
                     "own_cgroup": own_cgroup,
                 }
         self._change_inherited(release_inherited, started)

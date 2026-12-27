@@ -127,6 +127,19 @@ def read_proc_uids(pid: int, proc_root: str = "/proc") -> tuple[int, int] | None
     return None
 
 
+def read_inner_pid(pid: int, proc_root: str = "/proc") -> int | None:
+    """Return the number pid has in its innermost PID namespace, or None on the host's."""
+    try:
+        with open(os.path.join(proc_root, str(pid), "status"), encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("NSpid:"):
+                    numbers = line.split()[1:]
+                    return int(numbers[-1]) if len(numbers) > 1 else None
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def is_pid_owned_by_uid(pid: int, expected_uid: int, proc_root: str = "/proc") -> bool:
     """True only when pid's real and effective UID both match non-root expected_uid."""
     if pid <= 0 or expected_uid <= 0:

@@ -1705,6 +1705,87 @@ class InheritedBrakeTests(unittest.TestCase):
         self._show(p100=True)
         self._assert_released(100, 101)
 
+    def test_helper_of_an_app_that_is_still_hidden_in_the_same_scope(self):
+        self._begin()
+        self._start(100, 1, at=1000)
+        self._show(p100=False)
+        self._start(101, 1, parent=100)
+        self._start(110, 100)
+        self._start(111, 110)
+        # A desktop can move an app to another scope later on.
+        (self.proc / "100" / "cgroup").write_text(f"0::/{self.OWN}\n", encoding="utf-8")
+        self._show(p100=False, p110=True)
+        self._assert_released(110, 111)
+        self._assert_braked(100, 101)
+        self._show(p100=True, p110=True)
+        self._assert_released(100, 101)
+
+    def test_scope_of_a_hidden_app_inside_the_scope_of_another_one(self):
+        inner = self.APP + "/app-tab-3.scope"
+        for order in ((100, 120), (120, 100)):
+            with self.subTest(order):
+                self.tearDown()
+                self.setUp()
+                self._begin()
+                self._start(100, 1, inner, at=1000, nice=5)
+                self._start(120, 1, at=1000)
+                self._show(**{f"p{pid}": False for pid in order})
+                self._start(101, 1, inner, parent=100)
+                self._start(121, 1, parent=120)
+                self._show(p100=False, p120=True)
+                self._assert_released(120, 121)
+                self._assert_braked(100, 101)
+                self._show(p100=True, p120=True)
+                self._assert_released(100, 101, nice=5)
+
+    def test_helper_that_is_older_than_the_program_that_was_hidden_itself(self):
+        # 110 has the brake for as long as 100, but did not start what was there before it.
+        self._begin()
+        self._start(50, 1, self.SESSION, at=500)
+        self._start(100, 50, self.SESSION, at=1000)
+        self._show(p100=False)
+        self._start(101, 1, self.SESSION, parent=100)
+        self.ticks += 10
+        self._start(110, 100, self.SESSION)
+        self._start(111, 1, self.SESSION, parent=110)
+        self._show(p100=False, p110=False)
+        self._show(p100=False, p110=True)
+        self._assert_released(110, 111)
+        self._assert_braked(100, 101)
+        self._show(p100=True, p110=True)
+        self._assert_released(100, 101)
+
+    def test_helper_that_is_older_than_the_program_in_a_scope_of_its_own(self):
+        # Like the D-Bus proxy of a sandbox. There is no other app that it could belong to.
+        for hidden_before in (False, True):
+            with self.subTest(hidden_before=hidden_before):
+                self.tearDown()
+                self.setUp()
+                self._begin()
+                self._start(100, 1, at=1000)
+                self._show(p100=False)
+                self._start(109, 1, self.OWN, parent=100)
+                self.ticks += 10
+                self._start(110, 100, self.OWN)
+                self._start(111, 109, self.OWN)
+                self._show(p100=False, p110=False) if hidden_before else None
+                self._show(p100=False, p110=True)
+                self._assert_released(109, 110, 111)
+                self._assert_braked(100)
+
+    def test_daemon_in_a_sandbox_without_an_app_scope(self):
+        self._begin()
+        self._start(50, 1, self.SESSION, at=500)
+        self._start(90, 50, self.SESSION, at=900)
+        with open(self.proc / "90" / "status", "a", encoding="utf-8") as status:
+            status.write("NSpid:\t90\t1\n")
+        self._start(100, 90, self.SESSION, at=1000)
+        self._show(p100=False)
+        self._start(101, 90, self.SESSION, parent=100)
+        self._assert_braked(101)
+        self._show(p100=True)
+        self._assert_released(100, 101)
+
     def test_older_program_in_the_cgroup_of_the_app(self):
         own = {"policy": SCHED_BATCH, "ioprio": self.IDLE}
         self._begin()

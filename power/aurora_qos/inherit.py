@@ -15,6 +15,7 @@ cgroup tells where it comes from.
 
 from __future__ import annotations
 
+from collections import Counter
 import errno
 import os
 import time
@@ -26,6 +27,7 @@ from .state import (
     build_restore_sched_attr,
     carries_brake,
     read_cgroup_members,
+    read_inner_pid,
     read_proc_starttime,
     read_proc_uids,
     read_process_table,
@@ -79,7 +81,9 @@ class BrakeSources:
     ):
         self.brakes = brakes
         self.table = read_process_table(proc_root)
+        self._proc_root = proc_root
         self._cgroup_root = cgroup_root
+        self._apps_in = Counter(brake.get("cgroup") for brake in brakes.values())
         self._members: dict[str, set[int]] = {}
 
     def _is_app(self, pid: int) -> bool:
@@ -102,12 +106,19 @@ class BrakeSources:
             parent, start = self.table[cur]
             between = start if between is None else min(between, start)
             cur = parent
-        return [app for app, brake in self.brakes.items() if app != cur and self._left_behind(pid, brake)]
+        found = [app for app, brake in self.brakes.items() if app != cur and self._left_behind(pid, brake)]
+        # The cgroup of one app can be inside that of another one: the innermost is the nearest.
+        depth = max((len(self.brakes[app]["cgroup"]) for app in found), default=0)
+        return [app for app in found if len(self.brakes[app]["cgroup"]) == depth]
 
     def _left_behind(self, pid: int, brake: dict) -> bool:
         """True if pid is in the app's cgroup and nothing else there explains where it comes from."""
         cgroup = brake.get("cgroup")
-        if not cgroup or pid not in self.table or self.table[pid][1] < brake["since"]:
+        oldest = brake["since"]
+        if not brake.get("own_cgroup") or self._apps_in[cgroup] > 1:
+            # In a cgroup of the app's own, what is older than the app was still started for it.
+            oldest = max(oldest, brake["start"])
+        if not cgroup or pid not in self.table or self.table[pid][1] < oldest:
             return False
         if cgroup not in self._members:
             self._members[cgroup] = read_cgroup_members(cgroup, self._cgroup_root)
@@ -123,8 +134,11 @@ class BrakeSources:
             parent = self.table[pid][0]
             if parent not in members or parent not in self.table:
                 break
+            if self.table[parent][1] < oldest:
+                # Too old to have the brake. But the init of a sandbox takes in what lost its parent there.
+                return read_inner_pid(parent, self._proc_root) == 1
             pid = parent
-        return self.table[pid][1] >= brake["since"]
+        return True
 
 
 def own_baseline(attr: SchedAttr, brake: dict) -> dict:

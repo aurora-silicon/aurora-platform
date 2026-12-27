@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
-from .state import is_pid_owned_by_uid
+from .state import is_pid_owned_by_uid, read_inner_pid
 
 PR_SET_PDEATHSIG = 1
 MAX_BUFFER_BYTES = 4 * 1024 * 1024  # 4 MiB hard cap against overflow/garbage
@@ -230,19 +230,6 @@ def _program_name(pid: int, proc_root: str) -> str:
         return ""
 
 
-def _inner_pid(pid: int, proc_root: str) -> int | None:
-    """Return the number pid has in its innermost PID namespace, or None on the host's."""
-    try:
-        with open(os.path.join(proc_root, str(pid), "status"), encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if line.startswith("NSpid:"):
-                    numbers = line.split()[1:]
-                    return int(numbers[-1]) if len(numbers) > 1 else None
-    except (OSError, ValueError):
-        pass
-    return None
-
-
 def resolve_audio_client(client: AudioClient, uid: int, proc_root: str = "/proc") -> frozenset[int]:
     """Return the user's host processes that client stands for.
 
@@ -269,7 +256,7 @@ def resolve_audio_client(client: AudioClient, uid: int, proc_root: str = "/proc"
     inside = frozenset(
         pid
         for pid in pids
-        if _inner_pid(pid, proc_root) == client.pid
+        if read_inner_pid(pid, proc_root) == client.pid
         and is_pid_owned_by_uid(pid, uid, proc_root=proc_root)
     )
     return named(inside) or inside | on_host
