@@ -220,8 +220,9 @@ def _change_inheritors(
             brake = apps[app]
             try:
                 tids = [int(name) for name in os.listdir(os.path.join(proc_root, str(pid), "task"))]
-            except (OSError, ValueError):
-                again = True
+            except OSError as exc:
+                # Anything else than a process that has ended stays the same the next time.
+                again |= exc.errno in (errno.ENOENT, errno.ESRCH)
                 continue
             for tid in tids:
                 started = read_proc_starttime(tid, proc_root=proc_root)

@@ -24,8 +24,9 @@ from aurora_qos.enforcer import (
     classify_apps,
     is_tier0_pid,
 )
+from aurora_qos.inherit import MAX_ROUNDS
 from aurora_qos.power import PowerState
-from aurora_qos.state import DEFAULT_IOPRIO_BE, StateStore, recover_state
+from aurora_qos.state import DEFAULT_IOPRIO_BE, StateStore, read_process_table, recover_state
 from aurora_qos.syscalls import (
     IOPRIO_CLASS_BE,
     IOPRIO_CLASS_IDLE,
@@ -1977,6 +1978,31 @@ class InheritedBrakeTests(unittest.TestCase):
                 self._assert_released(100, 102)
                 self._assert_braked(101, 103, 104)
                 self.assertEqual({tid for tid, _attr in self.syscalls.set_calls}, {100, 102})
+
+    def test_process_that_cannot_be_read_is_not_tried_again_and_again(self):
+        for error, rounds in ((errno.EACCES, 2), (errno.ENOENT, MAX_ROUNDS), (errno.ESRCH, MAX_ROUNDS)):
+            with self.subTest(errno.errorcode[error]):
+                self.tearDown()
+                self.setUp()
+                self._begin()
+                self._start(100, 1, at=1000)
+                self._show(p100=False)
+                self._start(101, 100)
+                self._start(102, 100)
+                plain = os.listdir
+
+                def listdir(path):
+                    if str(path) == str(self.proc / "101" / "task"):
+                        raise OSError(error, os.strerror(error))
+                    return plain(path)
+
+                with (
+                    mock.patch("aurora_qos.inherit.os.listdir", side_effect=listdir),
+                    mock.patch("aurora_qos.inherit.read_process_table", side_effect=read_process_table) as scan,
+                ):
+                    self._show(p100=True)
+                self.assertEqual(scan.call_count, rounds)
+                self._assert_released(100, 102)
 
     def test_kernel_without_clamps(self):
         # The first one that is set tells. From then on none is set and nothing looks for one.
