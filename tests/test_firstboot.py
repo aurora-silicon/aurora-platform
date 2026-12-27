@@ -216,6 +216,37 @@ class UnitTests(unittest.TestCase):
         # set -e must stay in force, so each attempt runs as its own process.
         self.assertIn('until "$BASH" "${BASH_SOURCE[0]}" --attempt "$mode"; do', script)
 
+    def test_account_retry_takes_the_console_without_a_splash(self):
+        script = (ROOT / 'libexec/aurora-firstboot').read_text()
+        retry = re.search(r'(?ms)^until .*? --attempt "\$mode"; do\n.*?^done$', script).group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = Path(tmp) / 'setup'
+            runner.write_text(r'''set -eu
+error_file=reason
+if [[ ${1:-} == --attempt ]]; then
+  echo "$2" >>attempts
+  [[ -f $error_file ]] && exit 0
+  echo "Setup step failed" >"$error_file"
+  exit 1
+fi
+mode=account
+splash_up() { return 1; }
+release_splash() { echo release >>events; }
+show_text_console() {
+  echo console >>events
+  exec 0<enter 1>screen 2>&1
+}
+''' + retry)
+            (Path(tmp) / 'enter').write_text('\n')
+            result = subprocess.run(['bash', runner], cwd=tmp, stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((Path(tmp) / 'events').read_text().splitlines(), ['release', 'console'])
+            self.assertEqual((Path(tmp) / 'attempts').read_text().splitlines(), ['account', 'account'])
+            screen = (Path(tmp) / 'screen').read_text()
+            self.assertIn('Setup step failed', screen)
+            self.assertIn('press Enter', screen)
+
     def release(self, lifetime):
         """Run release_splash against a stand-in splash process; return (seconds, log)."""
         script = (ROOT / 'libexec/aurora-firstboot').read_text()
