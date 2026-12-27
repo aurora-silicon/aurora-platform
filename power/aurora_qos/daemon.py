@@ -798,7 +798,7 @@ class QosDaemon:
                     break
 
                 now_after = self._clock()
-                grace_expired = (grace_rem is not None) and (self.enforcer.next_grace_deadline(now=now_after) is None or (now_after - now) >= grace_rem)
+                grace_expired = self.enforcer.next_grace_deadline(now=now_after) == 0
                 waiting_expired = was_waiting and (self.adapter is None or not self.adapter.is_waiting_for_initial_snapshot())
                 reconcile_due = (now_after - self._last_full_step) >= reconcile_interval
                 if event_changed or grace_expired or waiting_expired or reconcile_due:
