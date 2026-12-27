@@ -1216,13 +1216,21 @@ class InheritedBrakeTests(unittest.TestCase):
             _make_app_cgroup(self.cg, cgroup, [])
         procs.write_text(procs.read_text() + f"{pid}\n", encoding="utf-8")
         for tid in tids or [pid]:
-            attr = self.syscalls.attrs.get(source)
-            if attr is None or values:
+            if source not in self.syscalls.attrs or values:
                 self.syscalls.init_thread(tid, nice=nice, **{"ioprio": DEFAULT_IOPRIO_BE, **values})
             else:
-                self.syscalls.attrs[tid] = attr.clone()
-                self.syscalls.attrs[tid].sched_nice = min(19, attr.sched_nice + nice)
-                self.syscalls.ioprios[tid] = self.syscalls.ioprios[source]
+                self._fork(source, tid)
+                self._change(tid, nice=min(19, self.syscalls.attrs[tid].sched_nice + nice))
+
+    def _fork(self, source, tid):
+        attr = self.syscalls.attrs[source].clone()
+        if attr.sched_flags & SCHED_FLAG_RESET_ON_FORK:
+            # sched_fork() and uclamp_fork() for a thread that is not realtime.
+            attr.sched_nice = max(0, attr.sched_nice)
+            attr.sched_flags = attr.sched_util_min = 0
+            attr.sched_util_max = 1024
+        self.syscalls.attrs[tid] = attr
+        self.syscalls.ioprios[tid] = self.syscalls.ioprios[source]
 
     def _exit(self, pid, orphans=()):
         shutil.rmtree(self.proc / str(pid))
@@ -1421,13 +1429,12 @@ class InheritedBrakeTests(unittest.TestCase):
                 self._assert_released(100, 191, 101, 102, 103)
 
     def _add_thread(self, pid, tid):
-        attr, ioprio = self.syscalls.attrs[pid].clone(), self.syscalls.ioprios[pid]
+        self._fork(pid, tid)
         (self.proc / str(pid) / "task" / str(tid)).mkdir()
         _make_fake_proc(self.proc, tid, comm="thread", starttime=self.ticks, cgroup_rel="/" + self.APP, ppid=1)
         # A thread is not listed in /proc.
         (self.proc / str(tid)).rename(self.proc / f"t{tid}")
         (self.proc / str(tid)).symlink_to(self.proc / f"t{tid}")
-        self.syscalls.attrs[tid], self.syscalls.ioprios[tid] = attr, ioprio
 
     def test_app_that_slowed_itself_down_is_left_as_it_was(self):
         self._begin()
@@ -1596,6 +1603,47 @@ class InheritedBrakeTests(unittest.TestCase):
                 self.assertEqual(self.syscalls.attrs[194].sched_policy, SCHED_IDLE)
                 self.assertEqual(self.syscalls.attrs[194].sched_nice, 0)
                 self.assertEqual(self.syscalls.attrs[194].sched_util_max, 1024)
+
+    def test_high_priority_from_rtkit_is_not_handed_down(self):
+        ways = {
+            "neutral": lambda: self._show(self.AC, p100=True, p110=True),
+            "focused": lambda: self._show(self.AC, focused=100, p100=True, p110=True),
+            "closed": lambda: self._show(self.AC),
+            "stopped": lambda: self.enf.restore_all(),
+            "recover": self._recover,
+        }
+        for how, release in ways.items():
+            for second_pass in (False, True):
+                with self.subTest(how, second_pass=second_pass):
+                    self.tearDown()
+                    self.setUp()
+                    self._begin()
+                    self._start(100, 1, at=1000)
+                    self._change(100, nice=-11, flags=SCHED_FLAG_RESET_ON_FORK)
+                    self._show(p100=False)
+                    self.assertEqual(self.syscalls.attrs[100].sched_flags, SCHED_FLAG_RESET_ON_FORK)
+                    self._add_thread(100, 190)
+                    self._start(101, 100)
+                    self._start(110, 100, self.OWN)
+                    self._assert_braked(100, 101, 110, 190)
+                    if second_pass:
+                        self._show(p100=False, p110=False)
+                    release()
+                    self._assert_released(100, nice=-11)
+                    self._assert_released(101, 110, 190)
+                    for tid, flags in ((100, SCHED_FLAG_RESET_ON_FORK), (101, 0), (110, 0), (190, 0)):
+                        self.assertEqual(self.syscalls.attrs[tid].sched_flags, flags, tid)
+
+    def test_negative_nice_value_never_comes_back_without_reset_on_fork(self):
+        self._begin()
+        self._start(100, 1, at=1000)
+        self._change(100, nice=-11, flags=SCHED_FLAG_RESET_ON_FORK)
+        self._show(p100=False)
+        # Something else with the right to do that has set the policy meanwhile.
+        self._change(100, flags=0)
+        self._show(p100=True)
+        self._assert_released(100, nice=-11)
+        self.assertEqual(self.syscalls.attrs[100].sched_flags, SCHED_FLAG_RESET_ON_FORK)
 
     def test_nice_value_chosen_while_focused_stays(self):
         self._begin()

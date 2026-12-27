@@ -26,6 +26,7 @@ from .state import (
     StateStore,
     build_restore_sched_attr,
     carries_brake,
+    fork_baseline,
     read_cgroup_members,
     read_inner_pid,
     read_proc_starttime,
@@ -146,7 +147,7 @@ def own_baseline(attr: SchedAttr, brake: dict) -> dict:
 
     What the program added to its nice value itself, for example through nice(1), is kept.
     """
-    baseline = brake["baseline"]
+    baseline = fork_baseline(brake["baseline"])
     added = max(0, attr.sched_nice - brake["nice"])
     # Not above what it has: another thread of the app can have started it with a lower value.
     return {**baseline, "nice": min(attr.sched_nice, int(baseline.get("nice", 0)) + added)}

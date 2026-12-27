@@ -29,6 +29,7 @@ from .state import (
     build_restore_sched_attr,
     carries_brake,
     extract_io_weight_default,
+    fork_baseline,
     is_cgroup_owned_by_uid,
     is_pid_owned_by_uid,
     looks_demoted,
@@ -736,13 +737,14 @@ class QosEnforcer:
         self._applied_cg_state.pop(cg_dir, None)
 
     def _find_clean_pid_baseline(self, pid: int, pid_start: int) -> dict | None:
+        """Return the values for a new thread of pid: what an older one hands down."""
         leader = self.state.threads.get(str(pid))
         if leader is not None and leader.get("pid") == pid:
             # With another start time, the records are of an earlier process with this number.
-            return dict(leader) if leader.get("starttime") == pid_start else None
+            return fork_baseline(leader) if leader.get("starttime") == pid_start else None
         for entry in self.state.threads.values():
             if entry.get("pid") == pid:
-                return dict(entry)
+                return fork_baseline(entry)
         return None
 
     def _starts_demoted(self, pid: int) -> bool:

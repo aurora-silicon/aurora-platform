@@ -268,6 +268,22 @@ def build_restore_sched_attr(entry: dict, include_uclamp: bool = True) -> SchedA
     return attr
 
 
+def fork_baseline(baseline: dict) -> dict:
+    """Return what a thread with these values hands down to a new one.
+
+    With reset-on-fork, which rtkit sets, that is neither a negative nice value nor a clamp.
+    """
+    if not int(baseline.get("flags", 0)) & SCHED_FLAG_RESET_ON_FORK:
+        return dict(baseline)
+    return {
+        **baseline,
+        "nice": max(0, int(baseline.get("nice", 0))),
+        "flags": 0,
+        "uclamp_min": UCLAMP_MIN_DEFAULT,
+        "uclamp_max": UCLAMP_MAX_DEFAULT,
+    }
+
+
 def looks_demoted(attr: SchedAttr) -> bool:
     """True for the policy and nice value that Tier 3 sets."""
     return attr.sched_policy == SCHED_BATCH and attr.sched_nice >= TIER3_NICE
@@ -285,7 +301,6 @@ def build_release_attr(live: SchedAttr, baseline: dict, include_uclamp: bool = T
     example for a thread that plays sound, and is kept.
     """
     attr = build_restore_sched_attr(baseline, include_uclamp=include_uclamp)
-    attr.sched_flags &= ~SCHED_FLAG_RESET_ON_FORK
     if live.sched_nice < TIER3_NICE:
         # Also a realtime thread, which has none.
         attr.sched_flags |= SCHED_FLAG_KEEP_ALL
@@ -300,6 +315,7 @@ def build_release_attr(live: SchedAttr, baseline: dict, include_uclamp: bool = T
 def _changes(live: SchedAttr, attr: SchedAttr) -> bool:
     if not attr.sched_flags & SCHED_FLAG_KEEP_ALL and (
         (attr.sched_policy, attr.sched_nice) != (live.sched_policy, live.sched_nice)
+        or (attr.sched_flags ^ int(live.sched_flags)) & SCHED_FLAG_RESET_ON_FORK
     ):
         return True
     if not attr.sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX:
