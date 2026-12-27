@@ -1192,7 +1192,11 @@ def run(args):
         except (Exception, KeyboardInterrupt):
             rollback()
             raise
-        reboot = reboot_trial(host, pre, plan, trial, nonce)
+        try:
+            reboot = reboot_trial(host, pre, plan, trial, nonce)
+        except (Exception, KeyboardInterrupt):
+            record_abnormal(host, args.out, board=board)
+            raise
         sentinel = f"FIRSTSTART_REBOOT_REQUESTED {nonce}"
         if reboot.returncode not in (0, 255) or sentinel not in reboot.stdout.splitlines():
             try:

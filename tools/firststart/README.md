@@ -170,9 +170,13 @@ core-count selections does not establish working graphics or individual fuses.
   The runner continues collecting other diagnostics even when one case fails.
 * Check `matrix/matrix.json`, `chain/chain.json` and each failing case's
   `stage2.log`, `uboot.log`, JSON and stderr. Return code zero requires
-  both stages green. A reduced model list is useful for diagnostics and will
-  fail release validation. `menu.py` on its own uses QEMU virt and AAVMF.
-  Its output cannot provide either required row.
+  both stages green. On the current Beta 4 signed deliveries, five variants
+  stop before Linux: `j833ct` 10-core (`10c-10g`, Stage 1 topology rejection),
+  `j873s` 15-core and 18-core (`15c-16g` and `18c-20g`, Stage 2 missing
+  `dcpext0` alias), and `j575d` 28-core and 32-core (`28c-60g` and `32c-80g`,
+  U-Boot unsupported `t6032`). A reduced model list is useful for diagnostics
+  and will fail release validation. `menu.py` on its own uses QEMU virt and
+  AAVMF. Its output cannot provide either required row.
 
 CPU state outside the specified handoff is reconstructed. Storage and display
 responses are modeled. Failures on unmodeled peripherals such as USB and

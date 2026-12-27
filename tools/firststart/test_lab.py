@@ -1696,6 +1696,29 @@ class LabTests(unittest.TestCase):
         self.assertFalse(self.abnormal.called)
         self.assert_released()
 
+    def test_reboot_timeout_records_abnormal_return_and_keeps_locks(self):
+        def timeout_on_reboot(host, cmd, **kwargs):
+            if "systemctl --no-block reboot" in cmd:
+                self.events.append("reboot-timeout")
+                raise subprocess.TimeoutExpired(["ssh", host], 15)
+            return self.simulate_ssh(host, cmd, **kwargs)
+
+        lab.hw._ssh.side_effect = timeout_on_reboot
+        with self.assertRaises(subprocess.TimeoutExpired):
+            lab.run(self.args)
+        self.assertEqual(self.events[-1], "reboot-timeout")
+        self.assertEqual([c.args[0] for c in self.abnormal.call_args_list], list(lab.HOSTS[BOARD]))
+        self.assertNotIn("cleanup", self.events)
+        self.assertNotIn("deadman-cancel", self.events)
+        self.assertNotIn(("release", BOARD), self.events)
+        self.assert_no_pass()
+        # Later recovery reconciles the trial without double-charging abnormal return.
+        lab.hw._ssh.side_effect = self.simulate_ssh
+        self.marker = "armed"
+        lab.recover(self.args)
+        self.assertEqual([c.args[0] for c in self.abnormal.call_args_list], list(lab.HOSTS[BOARD]))
+        self.assert_released()
+
     def test_mount_scripts_run_in_private_mount_namespace(self):
         wrapped = lab._private_mount_ns("echo ok")
         self.assertIn("unshare --mount --propagation private", wrapped)
