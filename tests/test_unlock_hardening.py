@@ -327,7 +327,17 @@ class KeyboardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             subprocess.run(['make', '-s', 'install-common', 'DESTDIR=' + temporary], cwd=ROOT, check=True)
             units = Path(temporary) / 'usr/lib/systemd/system'
-            self.assertTrue((units / 'aurora-initrd-keymap.path').is_file())
+            # A write after the last read must still queue a fresh check.
+            # A path stops watching while its target is active.
+            watch = (units / 'aurora-initrd-keymap.path').read_text().splitlines()
+            self.assertIn('PathChanged=/etc/default/keyboard', watch)
+            self.assertIn('PathChanged=/etc/vconsole.conf', watch)
+            self.assertIn('Unit=aurora-initrd-keymap-queue.service', watch)
+            queue = (units / 'aurora-initrd-keymap-queue.service').read_text().splitlines()
+            self.assertIn('After=aurora-initrd-keymap.service', queue)
+            self.assertIn('OnSuccess=aurora-initrd-keymap.service', queue)
+            self.assertIn('Type=oneshot', queue)
+            self.assertNotIn('RemainAfterExit=yes', queue)
             self.assertTrue((units / 'aurora-initrd-keymap.service').is_file())
 
 

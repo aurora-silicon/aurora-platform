@@ -1,0 +1,11 @@
+[Unit]
+Description=Queue a check of the keyboard in the Aurora initrd
+# A path stops watching while its target runs. Finish this short job
+# before starting the check so a change during the check queues another.
+# Wait for any running check first, or the two start jobs could coalesce.
+After=aurora-initrd-keymap.service
+OnSuccess=aurora-initrd-keymap.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/true

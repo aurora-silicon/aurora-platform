@@ -1084,8 +1084,8 @@ rebuild_initrds() {
 # Rebuild the initrds when the keyboard they carry is not the system's, and
 # read them back. Status 1: the prompt still has another keyboard. With
 # "certain", initrds that can't be read are rebuilt too.
-# The settings can change meanwhile, and systemd doesn't watch their file while
-# the service that it started runs. Debian's tools also write it twice for one
+# The settings can change during a rebuild. A queued check may follow, but
+# the initial setup needs the right keyboard now. Debian also writes twice for one
 # change. So they are read again after each rebuild, and before the end.
 # NixOS builds its initrd from its configuration.
 prompt_follows_keyboard() {
