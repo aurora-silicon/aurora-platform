@@ -3,7 +3,13 @@
 check() { [[ -f /etc/aurora/image-layout ]] || return 1; return 0; }
 depends() { echo 'systemd crypt btrfs'; }
 install() {
-  local binary unit keyctl layout=${AURORA_IMAGE_LAYOUT:-/etc/aurora/image-layout}
+  local binary unit units keyctl layout=${AURORA_IMAGE_LAYOUT:-/etc/aurora/image-layout}
+  # Require both device names before installing either timeout override.
+  if ! units=$("${AURORA_INITRD_ROOT:-/usr/lib/aurora/aurora-initrd-root}" --root-device-units "$layout") ||
+     [[ $units != *.device$'\n'*.device ]]; then
+    dfatal 'aurora-root: cannot determine root device units'
+    exit 1
+  fi
   for binary in bash cryptsetup btrfs blkid lsblk awk findmnt mount umount readlink stat modprobe \
     mkdir rmdir mktemp chmod dd date cat cp mv sync install grep sed kill sleep tr; do
     inst_binary "$(command -v "$binary")" || return 1
@@ -41,8 +47,11 @@ install() {
   # appears only after aurora-initrd-root has unlocked it, so waiting for it
   # must outlast the passphrase prompt instead of failing after 90 seconds.
   while IFS= read -r unit; do
-    mkdir -p "$initdir$systemdsystemunitdir/$unit.d"
-    inst_simple /usr/lib/aurora/initrd/aurora-root-mapper.conf "$systemdsystemunitdir/$unit.d/aurora-root.conf"
-  done < <("${AURORA_INITRD_ROOT:-/usr/lib/aurora/aurora-initrd-root}" --root-device-units "$layout")
+    if ! mkdir -p "$initdir$systemdsystemunitdir/$unit.d" ||
+       ! inst_simple /usr/lib/aurora/initrd/aurora-root-mapper.conf "$systemdsystemunitdir/$unit.d/aurora-root.conf"; then
+      dfatal "aurora-root: cannot install root device timeout for $unit"
+      exit 1
+    fi
+  done <<< "$units"
 }
 installkernel() { instmods apple_wdt dm-crypt btrfs vfat ext4; }
