@@ -352,6 +352,31 @@ class KeyboardTests(unittest.TestCase):
                                  (0 if expected else 1, expected), result.stderr)
                 self.assertFalse(list(root.glob('aurora-check.*')))
 
+    def test_sd_vconsole_can_add_the_first_keyboard_file(self):
+        # sd-vconsole skips missing and empty files on the initial build.
+        stubs = r"""
+            command() { [[ ${2:-} != lsinitrd && ${2:-} != dracut ]] && builtin command "$@"; }
+            lsinitcpio() {
+                if [[ $1 == -x ]]; then return 0; fi
+                echo usr/bin/loadkeys
+                if [[ $hook == yes ]]; then echo usr/lib/systemd/systemd-vconsole-setup; fi
+                if [[ -f $AURORA_RUN_DIR/carried ]]; then echo etc/vconsole.conf; fi
+            }
+            bsdtar() { cat "$AURORA_RUN_DIR/carried"; }
+            mkinitcpio() {
+                echo rebuilt
+                cp "$AURORA_VCONSOLE_CONF" "$AURORA_RUN_DIR/carried"
+            }
+        """
+        for hook, keymap, expected in [('yes', 'de', 'rebuilt'), ('yes', 'us', ''), ('no', 'de', '')]:
+            with self.subTest(hook=hook, keymap=keymap), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'boot').mkdir()
+                (root / 'boot/initramfs-test.img').touch()
+                result = self.run_keyboard(root, f'hook={hook}; prompt_follows_keyboard certain',
+                                           vconsole=f'KEYMAP={keymap}\n', extra=stubs)
+                self.assertEqual((result.returncode, result.stdout.strip()), (0, expected), result.stderr)
+
     def test_unreadable_initrds_are_rebuilt_before_the_key_goes(self):
         for action, rebuilt in (('prompt_follows_keyboard certain', True), ('sync_initrd_keymap', False)):
             with self.subTest(action), tempfile.TemporaryDirectory() as temporary:

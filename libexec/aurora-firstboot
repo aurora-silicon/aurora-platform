@@ -1043,7 +1043,15 @@ initrd_keyboard() {
     text=$(lsinitrd "$1" -f "$name" 2>/dev/null) || return 1
   elif command -v lsinitcpio >/dev/null 2>&1; then
     listing=$(lsinitcpio "$1" 2>/dev/null) || return 1
-    grep -Fqx "$name" <<<"$listing" || return 2
+    if ! grep -Fqx "$name" <<<"$listing"; then
+      # sd-vconsole includes its tools but omits an empty or missing
+      # vconsole.conf. Its US default can follow the first layout change.
+      [[ $name == etc/vconsole.conf ]] &&
+        grep -Fqx usr/lib/systemd/systemd-vconsole-setup <<<"$listing" &&
+        grep -Fqx usr/bin/loadkeys <<<"$listing" || return 2
+      printf 'us\n'
+      return 0
+    fi
     # Read just the settings when possible. An early archive can hide the
     # main one from bsdtar, and a symlink can give an empty result.
     if [[ $(grep -Fxc "$name" <<<"$listing") != 1 ]] ||
