@@ -1,12 +1,16 @@
+import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 VR_DIR = ROOT / 'secboot/verified-root'
@@ -16,7 +20,9 @@ DRACUT_MOD = VR_DIR / 'dracut/95aurora-verified-root'
 HASH_A = '11' * 16 + 'aa' * 16
 HASH_B = '22' * 16 + 'bb' * 16
 STATE_UUID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+STATE_UUID_HEX = STATE_UUID.replace('-', '')
 WRONG_UUID = '99999999-8888-7777-6666-555555555555'
+WRONG_UUID_HEX = WRONG_UUID.replace('-', '')
 KVER = '7.3.0-88.fc45.aurora.aarch64'
 
 
@@ -34,7 +40,7 @@ class VerifiedRootFixture:
         self.install_fakes()
 
     def install_fakes(self):
-        self.write_fake('veritysetup', f"""#!/usr/bin/env python3
+        self.write_fake('veritysetup', """#!/usr/bin/env python3
 import os, sys
 open(os.environ['VR_FAKE_LOG'], 'a').write('veritysetup ' + ' '.join(sys.argv[1:]) + '\\n')
 args = sys.argv[1:]
@@ -66,7 +72,7 @@ if cmd == 'verify':
     sys.exit(0)
 sys.exit(2)
 """)
-        self.write_fake('aurora-secboot', f"""#!/usr/bin/env python3
+        self.write_fake('aurora-secboot', """#!/usr/bin/env python3
 import os, sys
 open(os.environ['VR_FAKE_LOG'], 'a').write('aurora-secboot ' + ' '.join(sys.argv[1:]) + '\\n')
 args = sys.argv[1:]
@@ -80,13 +86,15 @@ if args[:2] == ['uki', 'build']:
     target = root + out if (root and out.startswith('/') and not out.startswith(root)) else out
     os.makedirs(os.path.dirname(target), exist_ok=True)
     open(target, 'wb').write(b'SIGNED-UKI')
-    print(target)
+    print(f'{target}: signed with db.crt, sha256 ' + 'ab' * 32)
+    print('cmdline: root=/dev/mapper/root ro lockdown=integrity module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0')
     sys.exit(0)
 if args[:2] == ['uki', 'verify']:
     if os.environ.get('VR_UKI_FAIL'):
         sys.stderr.write('uki verify failed\\n')
         sys.exit(1)
-    print(f"{{args[2]}}: verified")
+    path = args[2] if len(args) > 2 else '/boot/efi/EFI/Linux/aurora.efi'
+    print(f'{path}: verified')
     sys.exit(0)
 if args[:1] == ['enable']:
     print('enabled')
@@ -101,7 +109,7 @@ if args[:2] == ['status', 'root']:
     print(os.environ.get('VR_DM_STATUS_ROOT', '0 16 verity V'))
     sys.exit(0)
 if args[:2] == ['table', 'root']:
-    print(os.environ.get('VR_DM_TABLE_ROOT', '0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 ' + '11' * 32))
+    print(os.environ.get('VR_DM_TABLE_ROOT', '0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 ' + '11' * 32 + ' -'))
     sys.exit(0)
 if args[:3] == ['status', '--target', 'integrity']:
     print(os.environ.get('VR_DM_INTEGRITY_STATUS', '0 524288 integrity'))
@@ -116,7 +124,7 @@ if args[:2] == ['create', 'state-scan']:
         open(mapper + '/state-scan', 'wb').write(b'')
     sys.exit(0)
 if args[:2] == ['status', 'state-scan']:
-    print('0 524288 snapshot 0/65536 0')
+    print(os.environ.get('VR_DM_STATE_SCAN_STATUS', '0 524288 snapshot 0/65536 0'))
     sys.exit(0)
 if args[:2] == ['remove', '--retry']:
     sys.exit(0)
@@ -126,6 +134,10 @@ sys.exit(0)
 import os, sys
 open(os.environ['VR_FAKE_LOG'], 'a').write('cryptsetup ' + ' '.join(sys.argv[1:]) + '\\n')
 args = sys.argv[1:]
+if args and args[0] == 'isLuks':
+    if os.environ.get('VR_NOT_LUKS2'):
+        sys.exit(1)
+    sys.exit(0)
 if args[:2] == ['status', 'persistent']:
     if os.environ.get('VR_PLAIN_LUKS'):
         print('/dev/mapper/persistent is active.')
@@ -162,9 +174,51 @@ if dev and sys.argv[1:3] == ['attach', 'root']:
     open(dev + '/mapper/root', 'wb').write(b'')
 sys.exit(0)
 """)
+        self.write_fake('systemd-cryptsetup', """#!/usr/bin/env python3
+import os, sys
+open(os.environ['VR_FAKE_LOG'], 'a').write('systemd-cryptsetup ' + ' '.join(sys.argv[1:]) + '\\n')
+args = sys.argv[1:]
+dev = os.environ.get('VR_DEV_DIR', '')
+if args[:2] == ['attach', 'persistent']:
+    if dev:
+        os.makedirs(dev + '/mapper', exist_ok=True)
+        open(dev + '/mapper/persistent', 'wb').write(b'\\x00' * 1024)
+    sys.exit(0)
+if args[:2] == ['detach', 'persistent']:
+    p = dev + '/mapper/persistent'
+    if dev and os.path.exists(p):
+        os.unlink(p)
+    sys.exit(0)
+sys.exit(0)
+""")
+        self.write_fake('modprobe', """#!/usr/bin/env python3
+import os, sys
+open(os.environ['VR_FAKE_LOG'], 'a').write('modprobe ' + ' '.join(sys.argv[1:]) + '\\n')
+args = sys.argv[1:]
+if os.environ.get('VR_MODPROBE_FAIL'):
+    sys.exit(1)
+if args and args[0] == 'brd':
+    dev = os.environ.get('VR_DEV_DIR', '')
+    sysd = os.environ.get('AURORA_VR_SYS', '')
+    rd_size = 65536
+    for a in args[1:]:
+        if a.startswith('rd_size='):
+            rd_size = int(a.split('=', 1)[1])
+    if dev:
+        open(dev + '/ram0', 'wb').write(b'\\x00' * 1024)
+    if sysd:
+        os.makedirs(sysd + '/class/block/ram0', exist_ok=True)
+        open(sysd + '/class/block/ram0/size', 'w').write(str(rd_size * 2) + '\\n')
+sys.exit(0)
+""")
         self.write_fake('blkid', """#!/usr/bin/env python3
 import os, sys
 args = sys.argv[1:]
+if '-t' in args and 'PARTLABEL=aurora-trial' in args:
+    devs = os.environ.get('VR_BLKID_TRIAL_DEVS', '')
+    if devs:
+        print(devs)
+    sys.exit(0 if devs else 2)
 if 'TYPE' in args:
     print(os.environ.get('VR_BLKID_TYPE', 'crypto_LUKS'))
 elif 'UUID' in args:
@@ -180,8 +234,9 @@ sys.exit(0)
     def env(self, extra=None):
         return {
             **os.environ,
-            'PATH': f'{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin',
+            'PATH': '/usr/sbin:/usr/bin:/sbin:/bin',
             'VR_FAKE_LOG': str(self.log),
+            'AURORA_VR_TEST_BIN': str(self.bin),
             'AURORA_VERIFIED_ROOT_VERITYSETUP': str(self.bin / 'veritysetup'),
             'AURORA_SECBOOT_CLI': str(self.bin / 'aurora-secboot'),
             **(extra or {}),
@@ -207,7 +262,8 @@ class VerifiedRootCliTests(unittest.TestCase):
         img.write_bytes(marker.ljust(8192, b'\0'))
         return img
 
-    def setup_runtime_health(self, fx, *, root_ro='1', mount_opts='rw,nosuid,nodev'):
+    def setup_runtime_health(self, fx, *, root_ro='1', mount_opts='rw,nosuid,nodev',
+                             dm_uuid=None, home_symlink=True):
         sys_dm0 = fx.root / 'sys/block/dm-0'
         (sys_dm0 / 'dm').mkdir(parents=True, exist_ok=True)
         (sys_dm0 / 'dm/name').write_text('root\n')
@@ -217,7 +273,7 @@ class VerifiedRootCliTests(unittest.TestCase):
         sys_dm1 = fx.root / 'sys/block/dm-1'
         (sys_dm1 / 'dm').mkdir(parents=True, exist_ok=True)
         (sys_dm1 / 'dm/name').write_text('persistent\n')
-        (sys_dm1 / 'dm/uuid').write_text(f'CRYPT-LUKS2-{STATE_UUID}-persistent\n')
+        (sys_dm1 / 'dm/uuid').write_text((dm_uuid or f'CRYPT-LUKS2-{STATE_UUID_HEX}-persistent') + '\n')
         (sys_dm1 / 'dev').write_text('253:1\n')
 
         proc = fx.root / 'proc/self'
@@ -228,8 +284,36 @@ class VerifiedRootCliTests(unittest.TestCase):
         )
         (fx.root / 'var/home').mkdir(parents=True, exist_ok=True)
         home = fx.root / 'home'
-        if not home.is_symlink():
+        if home.is_symlink() or home.is_file():
+            home.unlink()
+        elif home.is_dir():
+            shutil.rmtree(home)
+        if home_symlink:
             home.symlink_to('var/home')
+        else:
+            home.mkdir()
+
+    def copy_etc_to_run_handoff(self, fx, trial_dev=None, include_active_trial=True):
+        etc = fx.root / 'etc/aurora/verified-root'
+        run = fx.root / 'run/aurora-verified-root'
+        run.mkdir(parents=True, exist_ok=True)
+        for rel in ('policy.json', 'candidate-slot', 'fallback-slot', 'expected-A',
+                    'expected-B', 'state.uuid', 'require-authenticated-state', 'expected-kernel'):
+            src = etc / rel
+            if src.is_file():
+                shutil.copy2(src, run / rel)
+        if (etc / 'trial/spent').is_file():
+            (run / 'trial').mkdir(parents=True, exist_ok=True)
+            shutil.copy2(etc / 'trial/spent', run / 'trial/spent')
+        if include_active_trial:
+            if (etc / 'trial/spent').is_file():
+                shutil.copy2(etc / 'trial/spent', run / 'spent')
+            if (etc / 'trial/good').is_file():
+                shutil.copy2(etc / 'trial/good', run / 'good')
+            if trial_dev is not None:
+                (run / 'trial-device').write_text(str(trial_dev) + '\n')
+            if (etc / 'candidate-slot').is_file():
+                (run / 'selected-slot').write_text((etc / 'candidate-slot').read_text())
 
     def test_seal_verify_stage_commit_rollback_lifecycle(self):
         fx = VerifiedRootFixture(self.tmp)
@@ -273,11 +357,24 @@ class VerifiedRootCliTests(unittest.TestCase):
         st = json.loads(fx.run('status', '--json', '--trial-dev', str(trial_dev)).stdout)
         self.assertEqual(st['trial_state'], 'armed')
 
-        # Commit must refuse while trial is still armed (not yet spent by initrd)
         self.setup_runtime_health(fx)
-        (fx.root / 'run/aurora-verified-root/trial-device').write_text(str(trial_dev) + '\n')
-        cand_table = f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} '
-        fb_table = f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_A} '
+        cand_table = f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} -'
+        fb_table = f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_A} -'
+
+        # Trust boundary: commit & rollback MUST refuse when metadata exists only in /etc, not /run
+        trial_dev.write_bytes((etc / 'trial/spent').read_bytes())
+        r_no_handoff = fx.run('commit', '--trial-dev', str(trial_dev), extra_env={'VR_DM_TABLE_ROOT': cand_table})
+        self.assertEqual(r_no_handoff.returncode, 1)
+        self.assertIn('/run/aurora-verified-root', r_no_handoff.stderr)
+        r_rb_no_handoff = fx.run('rollback', '--trial-dev', str(trial_dev))
+        self.assertEqual(r_rb_no_handoff.returncode, 1)
+        self.assertIn('/run/aurora-verified-root', r_rb_no_handoff.stderr)
+
+        # Populate signed initramfs handoff under /run/aurora-verified-root/
+        self.copy_etc_to_run_handoff(fx, trial_dev=trial_dev)
+
+        # Commit must refuse while trial is still armed (not yet spent by initrd)
+        trial_dev.write_bytes((etc / 'trial/armed').read_bytes())
         r_c_armed = fx.run('commit', extra_env={'VR_DM_TABLE_ROOT': cand_table})
         self.assertEqual(r_c_armed.returncode, 1)
         self.assertIn('spent', r_c_armed.stderr)
@@ -285,34 +382,109 @@ class VerifiedRootCliTests(unittest.TestCase):
         # Simulate initrd consuming armed -> spent
         trial_dev.write_bytes((etc / 'trial/spent').read_bytes())
 
+        # Trust boundary: even if /etc/aurora/verified-root is tampered/removed, commit trusts /run
+        (etc / 'policy.json').write_text(json.dumps({
+            'candidate_slot': 'A',
+            'state_uuid': WRONG_UUID,
+            'require_authenticated_state': False,
+            'slots': {'A': {'roothash': HASH_A, 'sectors': 16}},
+        }))
+
         # Commit must refuse if booted on fallback root hash instead of staged candidate hash
         r_c_fb = fx.run('commit', extra_env={'VR_DM_TABLE_ROOT': fb_table})
         self.assertEqual(r_c_fb.returncode, 1)
         self.assertIn('staged candidate roothash', r_c_fb.stderr)
         self.assertEqual(trial_dev.read_bytes(), (etc / 'trial/spent').read_bytes())
 
-        # Commit refuses if authenticated profile (hmac(sha256)) is missing
+        # Commit refuses if authenticated profile (hmac(sha256)) is missing (still enforced from /run!)
         r_c_plain = fx.run('commit', extra_env={'VR_PLAIN_LUKS': '1', 'VR_DM_TABLE_ROOT': cand_table})
         self.assertEqual(r_c_plain.returncode, 1)
         self.assertIn('hmac(sha256)', r_c_plain.stderr)
+
+        # Commit refuses if persistent DM UUID does not match state.uuid from /run
+        self.setup_runtime_health(fx, dm_uuid=f'CRYPT-LUKS2-{WRONG_UUID_HEX}-persistent')
+        r_c_wrong_uuid = fx.run('commit', extra_env={'VR_DM_TABLE_ROOT': cand_table})
+        self.assertEqual(r_c_wrong_uuid.returncode, 1)
+        self.assertIn('does not match expected state UUID', r_c_wrong_uuid.stderr)
+        # Case-insensitive hex in DM UUID must succeed
+        self.setup_runtime_health(fx, dm_uuid=f'CRYPT-LUKS2-{STATE_UUID_HEX.upper()}-persistent')
 
         # Dry-run succeeds without writing good
         r_dry = fx.run('commit', '--dry-run', extra_env={'VR_DM_TABLE_ROOT': cand_table})
         self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
         self.assertEqual(trial_dev.read_bytes(), (etc / 'trial/spent').read_bytes())
 
-        # Real commit writes good
-        r_c = fx.run('commit', extra_env={'VR_DM_TABLE_ROOT': cand_table})
+        # Real commit writes good (also verify safe fail-closed opt param restart_on_corruption accepted)
+        cand_table_opt = f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} {"00" * 32} 1 restart_on_corruption'
+        r_c = fx.run('commit', extra_env={'VR_DM_TABLE_ROOT': cand_table_opt})
         self.assertEqual(r_c.returncode, 0, r_c.stderr)
         self.assertIn('TRIAL committed', r_c.stdout)
         self.assertEqual(trial_dev.read_bytes(), (etc / 'trial/good').read_bytes())
 
-        # Explicit rollback writes spent
+        # Explicit rollback writes spent using /run/aurora-verified-root/trial/spent (even after /run/spent removed)
+        (fx.root / 'run/aurora-verified-root/spent').unlink()
         r_rb = fx.run('rollback', '--trial-dev', str(trial_dev), '--uki', uki_out)
         self.assertEqual(r_rb.returncode, 0, r_rb.stderr)
         self.assertEqual(trial_dev.read_bytes(), (etc / 'trial/spent').read_bytes())
 
-    def test_refusals_on_invalid_inputs_and_health_failures(self):
+    def test_dm_verity_table_anchoring_and_edge_refusals(self):
+        fx = VerifiedRootFixture(self.tmp)
+        self.setup_runtime_health(fx)
+        trial_dev = fx.base / 'trial.img'
+        trial_dev.write_bytes(b's' * 4096)
+
+        run = fx.root / 'run/aurora-verified-root'
+        (run / 'candidate-slot').write_text('B\n')
+        (run / 'expected-B').write_text(
+            f'B {HASH_B} 00000000-0000-0000-0000-000000000001 00000000-0000-0000-0000-000000000002 16\n'
+        )
+        (run / 'state.uuid').write_text(STATE_UUID + '\n')
+        (run / 'spent').write_bytes(b's' * 4096)
+        (run / 'good').write_bytes(b'g' * 4096)
+        (run / 'trial-device').write_text(str(trial_dev) + '\n')
+
+        bad_tables = [
+            # Missing salt
+            f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B}',
+            # ignore_corruption must be rejected
+            f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} - 1 ignore_corruption',
+            # ignore_zero_blocks must be rejected
+            f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} - 1 ignore_zero_blocks',
+            # check_at_most_once must be rejected
+            f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} - 1 check_at_most_once',
+            # Unknown optional parameter
+            f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} - 1 bogus_opt',
+            # Mismatched opt count
+            f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} - 2 restart_on_corruption',
+            # Multi-segment DM table (extra linear segment)
+            f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} -\n16 16 linear 253:9 0',
+            # Wrong sector count
+            f'0 24 verity 1 253:1 253:2 4096 4096 3 1 sha256 {HASH_B} -',
+            # Invalid odd-length hex salt
+            f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} abc',
+        ]
+        for tbl in bad_tables:
+            r = fx.run('commit', '--dry-run', extra_env={'VR_DM_TABLE_ROOT': tbl})
+            self.assertEqual(r.returncode, 1, f'table should have been rejected: {tbl!r}')
+
+        # Good tables with 0 opt params and panic_on_corruption must pass
+        for tbl in (
+            f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} -',
+            f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} - 0',
+            f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} abcd 1 panic_on_corruption',
+        ):
+            r = fx.run('commit', '--dry-run', extra_env={'VR_DM_TABLE_ROOT': tbl})
+            self.assertEqual(r.returncode, 0, f'table should have passed: {tbl!r}: {r.stderr}')
+
+        # /home as plain directory (not symlink to var/home) must fail health check
+        self.setup_runtime_health(fx, home_symlink=False)
+        r_home = fx.run('commit', '--dry-run', extra_env={
+            'VR_DM_TABLE_ROOT': f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} -',
+        })
+        self.assertEqual(r_home.returncode, 1)
+        self.assertIn('/home must be a symlink', r_home.stderr)
+
+    def test_refusals_on_invalid_inputs_trial_size_bare_paths_and_env_gating(self):
         fx = VerifiedRootFixture(self.tmp)
         bad_img = fx.base / 'bad.img'
         bad_img.write_bytes(b'not-4k-aligned')
@@ -320,19 +492,74 @@ class VerifiedRootCliTests(unittest.TestCase):
 
         img_a = self.make_slot_image(fx, 'slot-a.img', b'SLOT_A')
         self.assertEqual(fx.run('seal', str(img_a), '--slot', 'A', '--state-uuid', 'not-a-uuid').returncode, 1)
-        self.assertEqual(fx.run('seal', str(img_a), '--slot', 'A', '--state-uuid', STATE_UUID).returncode, 0)
 
-        # Staging with identical hashes or unsealed slot fails
+        # Bare filename for --tree (empty dirname) must not fail os.makedirs('')
+        r_bare = subprocess.run(
+            [sys.executable, str(CLI), '--root', str(fx.root), 'seal', str(img_a),
+             '--slot', 'A', '--tree', 'bare.tree', '--state-uuid', STATE_UUID],
+            cwd=str(fx.base), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=fx.env(),
+        )
+        self.assertEqual(r_bare.returncode, 0, r_bare.stderr)
+        self.assertTrue((fx.base / 'bare.tree').is_file())
+
+        # Staging with identical hashes fails
         img_dup = self.make_slot_image(fx, 'slot-b-dup.img', b'SLOT_A')
         self.assertEqual(fx.run('seal', str(img_dup), '--slot', 'B').returncode, 0)
         r_dup = fx.run('stage', '--candidate', 'B', '--kver', KVER, '--no-uki')
         self.assertEqual(r_dup.returncode, 1)
         self.assertIn('distinct root hashes', r_dup.stderr)
 
+        # Seal real slot B and verify stage WITHOUT --uki-output works cleanly
+        img_b = self.make_slot_image(fx, 'slot-b.img', b'SLOT_B')
+        self.assertEqual(fx.run('seal', str(img_b), '--slot', 'B').returncode, 0)
+        trial_ok = fx.base / 'trial-ok.img'
+        trial_ok.write_bytes(b'\0' * 4096)
+        r_no_out = fx.run('stage', '--candidate', 'B', '--kver', KVER, '--trial-dev', str(trial_ok), '--enable')
+        self.assertEqual(r_no_out.returncode, 0, r_no_out.stderr)
+        self.assertIn('UKI: ', r_no_out.stdout)
+        self.assertNotIn('cmdline:', r_no_out.stdout)
+
+        # write_trial_record MUST refuse oversized or undersized trial devices without clobbering byte 0
+        oversized = fx.base / 'oversized.img'
+        oversized.write_bytes(b'KEEP' + b'\0' * 8188)
+        r_over = fx.run('stage', '--candidate', 'B', '--kver', KVER, '--no-uki', '--trial-dev', str(oversized))
+        self.assertEqual(r_over.returncode, 1)
+        self.assertIn('must be exactly 4096 bytes', r_over.stderr)
+        self.assertEqual(oversized.read_bytes()[:4], b'KEEP')
+
+        undersized = fx.base / 'undersized.img'
+        undersized.write_bytes(b'TINY' + b'\0' * 508)
+        r_under = fx.run('stage', '--candidate', 'B', '--kver', KVER, '--no-uki', '--trial-dev', str(undersized))
+        self.assertEqual(r_under.returncode, 1)
+        self.assertIn('must be exactly 4096 bytes', r_under.stderr)
+        self.assertEqual(undersized.read_bytes()[:4], b'TINY')
+
+        # Production CLI (without --root) MUST ignore AURORA_VERIFIED_ROOT_VERITYSETUP and poisoned PATH
+        poison_dir = fx.base / 'poison'
+        poison_dir.mkdir()
+        marker = fx.base / 'pwned'
+        poison_bin = poison_dir / 'veritysetup'
+        poison_bin.write_text(f'#!/bin/sh\ntouch {marker}\nexit 0\n')
+        poison_bin.chmod(0o755)
+        r_prod_env = subprocess.run(
+            [sys.executable, str(CLI), 'seal', str(img_a), '--slot', 'A'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env={
+                **os.environ,
+                'PATH': f'{poison_dir}:/usr/sbin:/usr/bin:/sbin:/bin',
+                'AURORA_VERIFIED_ROOT_VERITYSETUP': str(poison_bin),
+                'AURORA_VR_TEST_BIN': str(poison_dir),
+            },
+        )
+        self.assertNotEqual(r_prod_env.returncode, 0)
+        self.assertFalse(marker.exists(), 'CLI executed poisoned veritysetup outside test mode!')
+
         # Commit fails if root is writable or /var lacks nosuid,nodev
         self.setup_runtime_health(fx, root_ro='0')
         trial_dev = fx.base / 'trial.img'
         trial_dev.write_bytes(b'x' * 4096)
+        self.copy_etc_to_run_handoff(fx, trial_dev=trial_dev)
         self.assertEqual(fx.run('commit', '--trial-dev', str(trial_dev)).returncode, 1)
         self.setup_runtime_health(fx, root_ro='1', mount_opts='rw')
         self.assertEqual(fx.run('commit', '--trial-dev', str(trial_dev)).returncode, 1)
@@ -340,16 +567,11 @@ class VerifiedRootCliTests(unittest.TestCase):
 
         # Commit accepts rw,nodev,nosuid option order when candidate root matches
         self.setup_runtime_health(fx, root_ro='1', mount_opts='rw,nodev,nosuid')
-        etc = fx.root / 'etc/aurora/verified-root'
-        (etc / 'trial').mkdir(parents=True, exist_ok=True)
-        (etc / 'trial/spent').write_bytes(b's' * 4096)
-        (etc / 'trial/good').write_bytes(b'g' * 4096)
+        run = fx.root / 'run/aurora-verified-root'
+        (run / 'spent').write_bytes(b's' * 4096)
+        (run / 'good').write_bytes(b'g' * 4096)
         trial_dev.write_bytes(b's' * 4096)
-        # Missing candidate policy must refuse commit
-        self.assertEqual(fx.run('commit', '--trial-dev', str(trial_dev), '--dry-run').returncode, 1)
-        (etc / 'candidate-slot').write_text('B\n')
-        (etc / 'expected-B').write_text(f'B {HASH_B} 00000000-0000-0000-0000-000000000001 00000000-0000-0000-0000-000000000002 16\n')
-        cand_table = f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} '
+        cand_table = f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} -'
         self.assertEqual(
             fx.run('commit', '--trial-dev', str(trial_dev), '--dry-run',
                    extra_env={'VR_DM_TABLE_ROOT': cand_table}).returncode,
@@ -440,6 +662,42 @@ class VerifiedRootCliTests(unittest.TestCase):
         self.assertEqual(r_bad.returncode, 1)
         self.assertIn('malformed', r_bad.stderr)
 
+    def test_write_trial_record_block_device_size_and_blkflsbuf(self):
+        loader = importlib.machinery.SourceFileLoader('aurora_vr_cli', str(CLI))
+        spec = importlib.util.spec_from_loader('aurora_vr_cli', loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        dev_file = Path(self.tmp) / 'fake-blk'
+        dev_file.write_bytes(b'\0' * 4096)
+        rec = b'A' * 4096
+
+        blk_stat = os.stat_result((stat.S_IFBLK | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        ioctls = []
+
+        def fake_ioctl_ok(fd, req, arg=0):
+            ioctls.append(req)
+            if req == mod.BLKGETSIZE64:
+                return struct.pack('Q', 4096)
+            if req == mod.BLKFLSBUF:
+                return 0
+            raise AssertionError(f'unexpected ioctl {req:#x}')
+
+        with mock.patch.object(mod.os, 'fstat', return_value=blk_stat), \
+             mock.patch.object(mod.fcntl, 'ioctl', side_effect=fake_ioctl_ok):
+            mod.write_trial_record(str(dev_file), rec)
+        self.assertEqual(ioctls, [mod.BLKGETSIZE64, mod.BLKFLSBUF])
+        self.assertEqual(dev_file.read_bytes(), rec)
+
+        # Oversized block device must be refused before any write
+        dev_file.write_bytes(b'ORIG' + b'\0' * 4092)
+        with mock.patch.object(mod.os, 'fstat', return_value=blk_stat), \
+             mock.patch.object(mod.fcntl, 'ioctl', return_value=struct.pack('Q', 8192)):
+            with self.assertRaises(mod.Refusal) as ctx:
+                mod.write_trial_record(str(dev_file), rec)
+        self.assertIn('must be exactly 4096 bytes', str(ctx.exception))
+        self.assertEqual(dev_file.read_bytes()[:4], b'ORIG')
+
 
 class DracutModuleAndHooksTests(unittest.TestCase):
     def setUp(self):
@@ -464,11 +722,15 @@ class DracutModuleAndHooksTests(unittest.TestCase):
                   sysd / 'firmware/efi/efivars', sysd / 'block/dm-0/dm',
                   sysd / 'block/dm-1/dm', sysd / 'class/block/vdb1', sysd / 'class/block/vdb2',
                   sysd / 'class/block/vdc', sysd / 'class/block/vde1', sysd / 'class/block/vde2',
-                  sysd / 'class/block/vdf', dev / 'disk/by-partuuid', dev / 'disk/by-uuid',
+                  sysd / 'class/block/vdf', sysd / 'class/block/ram0',
+                  dev / 'disk/by-partuuid', dev / 'disk/by-uuid', dev / 'disk/by-partlabel',
                   dev / 'mapper', sysroot / 'var/home', sd_run):
             d.mkdir(parents=True, exist_ok=True)
 
         (proc / '1/comm').write_text('systemd\n')
+        (proc / 'cmdline').write_text(
+            f'root=/dev/mapper/root ro roothash={HASH_A} lockdown=integrity module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1\n'
+        )
         (fx.root / 'etc/initrd-release').write_text('NAME=dracut\n')
         (sysd / 'kernel/security/lockdown').write_text('none [integrity] confidentiality\n')
         (sysd / 'module/module/parameters/sig_enforce').write_text('Y\n')
@@ -488,6 +750,19 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         (etc / 'fallback-slot').write_text('A\n')
         (etc / 'expected-kernel').write_text(KVER + '\n')
         (etc / 'state.uuid').write_text(STATE_UUID + '\n')
+        (etc / 'policy.json').write_text(json.dumps({
+            'version': 1,
+            'generation': '12345678-1234-1234-1234-123456789abc',
+            'candidate_slot': 'B',
+            'fallback_slot': 'A',
+            'kernel': KVER,
+            'state_uuid': STATE_UUID,
+            'require_authenticated_state': False,
+            'slots': {
+                'A': {'roothash': HASH_A, 'data_partuuid': left_a, 'hash_partuuid': right_a, 'sectors': 16},
+                'B': {'roothash': HASH_B, 'data_partuuid': left_b, 'hash_partuuid': right_b, 'sectors': 16},
+            },
+        }) + '\n')
 
         gen = '12345678-1234-1234-1234-123456789abc'
         for st in ('armed', 'spent', 'good'):
@@ -516,13 +791,14 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         (dev / 'disk/by-uuid' / STATE_UUID).symlink_to(state_blk)
         (sysd / 'class/block/vdc/size').write_text('524288\n')
         (dev / 'ram0').write_bytes(b'\0' * 1024)
+        (sysd / 'class/block/ram0/size').write_text('131072\n')
 
         (sysd / 'block/dm-0/dm/name').write_text('root\n')
         (sysd / 'block/dm-0/ro').write_text('1\n')
         (sysd / 'block/dm-0/size').write_text('16\n')
         (sysd / 'block/dm-0/dev').write_text('253:0\n')
         (sysd / 'block/dm-1/dm/name').write_text('persistent\n')
-        (sysd / 'block/dm-1/dm/uuid').write_text(f'CRYPT-LUKS2-{STATE_UUID}-persistent\n')
+        (sysd / 'block/dm-1/dm/uuid').write_text(f'CRYPT-LUKS2-{STATE_UUID_HEX}-persistent\n')
         (sysd / 'block/dm-1/dev').write_text('253:1\n')
 
         (proc / 'self/mountinfo').write_text(
@@ -531,6 +807,7 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         (sysroot / 'home').symlink_to('var/home')
 
         env = fx.env({
+            'AURORA_VR_TEST_MODE': '1',
             'AURORA_VR_ETC': str(etc),
             'AURORA_VR_PROC': str(proc),
             'AURORA_VR_SYS': str(sysd),
@@ -539,7 +816,12 @@ class DracutModuleAndHooksTests(unittest.TestCase):
             'AURORA_VR_SYSROOT': str(sysroot),
             'AURORA_VR_INITRD_RELEASE': str(fx.root / 'etc/initrd-release'),
             'AURORA_VR_VERITYSETUP': str(fx.bin / 'veritysetup'),
+            'AURORA_VR_DMSETUP': str(fx.bin / 'dmsetup'),
+            'AURORA_VR_CRYPTSETUP': str(fx.bin / 'cryptsetup'),
+            'AURORA_VR_BLKID': str(fx.bin / 'blkid'),
+            'AURORA_VR_MODPROBE': str(fx.bin / 'modprobe'),
             'AURORA_VR_SYSTEMD_VERITYSETUP': str(fx.bin / 'systemd-veritysetup'),
+            'AURORA_VR_SYSTEMD_CRYPTSETUP': str(fx.bin / 'systemd-cryptsetup'),
             'AURORA_VR_SYSTEMD_RUN_DIR': str(sd_run),
             'AURORA_VR_SELECT_BIN': str(DRACUT_MOD / 'aurora-verified-root-select'),
             'AURORA_VR_TRIAL_DEV': str(trial_dev),
@@ -554,6 +836,11 @@ class DracutModuleAndHooksTests(unittest.TestCase):
             initdir = Path(tmp) / 'initdir'
             etc = root / 'etc/aurora/verified-root'
             (etc / 'trial').mkdir(parents=True)
+            (root / 'usr/lib/systemd').mkdir(parents=True)
+            for tool in ('systemd-veritysetup', 'systemd-cryptsetup'):
+                p = root / 'usr/lib/systemd' / tool
+                p.write_text('#!/bin/sh\n')
+                p.chmod(0o755)
             initdir.mkdir()
 
             # check() fails when unconfigured
@@ -595,25 +882,37 @@ class DracutModuleAndHooksTests(unittest.TestCase):
             self.assertIn('systemd systemd-veritysetup dm crypt', lines)
             self.assertIn('bin|/usr/bin/veritysetup', lines)
             self.assertIn('bin|/usr/bin/cryptsetup', lines)
-            self.assertIn('bin|/usr/bin/cp', lines)
-            self.assertIn('bin|/usr/bin/head', lines)
+            self.assertIn('bin|/usr/bin/modprobe', lines)
+            self.assertIn('bin|/usr/bin/chmod', lines)
+            self.assertIn('bin|/usr/lib/systemd/systemd-veritysetup', lines)
+            self.assertIn('bin|/usr/lib/systemd/systemd-cryptsetup', lines)
             self.assertIn(f'script|{DRACUT_MOD / "aurora-verified-root-select"}|/usr/libexec/aurora/aurora-verified-root-select', lines)
             self.assertIn(f'script|{DRACUT_MOD / "aurora-verified-root-verity"}|/usr/libexec/aurora/aurora-verified-root-verity', lines)
             self.assertIn(f'script|{DRACUT_MOD / "aurora-verified-root-state"}|/usr/libexec/aurora/aurora-verified-root-state', lines)
             self.assertIn(f'simple|{root}/etc/aurora/verified-root/policy.json|/etc/aurora/verified-root/policy.json', lines)
-            self.assertIn(f'simple|{root}/etc/aurora/verified-root/candidate-slot|/etc/aurora/verified-root/candidate-slot', lines)
-            self.assertIn(f'simple|{root}/etc/aurora/verified-root/fallback-slot|/etc/aurora/verified-root/fallback-slot', lines)
-            self.assertIn(f'simple|{root}/etc/aurora/verified-root/state.uuid|/etc/aurora/verified-root/state.uuid', lines)
-            self.assertIn(f'simple|{DRACUT_MOD / "aurora-precheck.conf"}|/usr/lib/systemd/system/systemd-veritysetup@root.service.d/aurora-precheck.conf', lines)
             self.assertIn(f'simple|{DRACUT_MOD / "aurora-verified-root-select.service"}|/usr/lib/systemd/system/aurora-verified-root-select.service', lines)
             self.assertIn('ln|/usr/lib/systemd/system/aurora-verified-root-select.service|/usr/lib/systemd/system/initrd-root-device.target.wants/aurora-verified-root-select.service', lines)
             self.assertIn('mods|dm_verity dm_crypt dm_integrity dm_snapshot authenc brd ext4 erofs', lines)
 
-    def test_verity_select_trial_consume_fallback_and_retire(self):
+            # Missing systemd-veritysetup must fail install() cleanly
+            (root / 'usr/lib/systemd/systemd-veritysetup').unlink()
+            r_miss_vs = subprocess.run(['bash', '-e', '-c', script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertNotEqual(r_miss_vs.returncode, 0)
+            self.assertIn('systemd-veritysetup not found', r_miss_vs.stdout)
+
+            # Restore systemd-veritysetup and verify failing inst_simple aborts install()
+            p = root / 'usr/lib/systemd/systemd-veritysetup'
+            p.write_text('#!/bin/sh\n')
+            p.chmod(0o755)
+            fail_simple_script = script.replace('inst_simple() { printf \'simple|%s|%s\\n\' "$1" "${2:-$1}"; }', 'inst_simple() { return 1; }')
+            r_fail_simple = subprocess.run(['bash', '-e', '-c', fail_simple_script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertNotEqual(r_fail_simple.returncode, 0)
+
+    def test_verity_select_trial_consume_fallback_retire_and_handoff(self):
         etc, run, dev, trial_dev, sd_run, env = self.setup_dracut_env()
         verity_script = str(DRACUT_MOD / 'aurora-verified-root-verity')
 
-        # 1. Armed trial -> consumes to spent, verifies B, attaches root, installs reboot-force drop-in
+        # 1. Armed trial -> consumes to spent, persists verified handoff (0700/0600), attaches root, installs drop-in
         trial_dev.write_bytes((etc / 'trial/armed').read_bytes())
         r = subprocess.run(['bash', verity_script, 'select'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
@@ -622,15 +921,54 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         self.assertEqual(trial_dev.read_bytes(), (etc / 'trial/spent').read_bytes())
         self.assertEqual((run / 'selected-slot').read_text().strip(), 'B')
         self.assertTrue((sd_run / 'aurora-verified-root-commit.service.d/trial.conf').is_file())
+        self.assertTrue((sd_run / 'multi-user.target.wants/aurora-verified-root-commit.service').is_symlink())
+        # Verify signed handoff persisted to /run with strict 0700/0600 permissions
+        self.assertEqual(stat.S_IMODE(run.stat().st_mode), 0o700)
+        for fname in ('policy.json', 'candidate-slot', 'fallback-slot', 'expected-A',
+                      'expected-B', 'state.uuid', 'spent', 'good', 'trial-device', 'selected-slot'):
+            p = run / fname
+            self.assertTrue(p.is_file(), f'missing handoff file {fname}')
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600, f'bad mode on {fname}')
+        self.assertTrue((run / 'trial/spent').is_file())
+        self.assertEqual(stat.S_IMODE((run / 'trial/spent').stat().st_mode), 0o600)
 
-        # 2. Verify active mapping
-        env_v = {**env, 'VR_DM_TABLE_ROOT': f'0 16 verity 1 254:1 254:2 4096 4096 2 1 sha256 {HASH_B} '}
+        # 2. Verify active mapping (strict anchored table check)
+        env_v = {**env, 'VR_DM_TABLE_ROOT': f'0 16 verity 1 254:1 254:2 4096 4096 2 1 sha256 {HASH_B} -'}
         rv = subprocess.run(['bash', verity_script, 'verify'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_v)
         self.assertEqual(rv.returncode, 0, rv.stderr + rv.stdout)
         self.assertIn('VERITY verified B', rv.stdout)
         self.assertEqual((run / 'checked-root').read_text().strip(), 'B')
 
-        # 3. Damaged armed B -> consumes trial, refuses B integrity, clears trial-device, activates fallback A
+        # 2b. Verify rejects ignore_corruption, ignore_zero_blocks, unknown opts, multi-line tables, bad selected-slot
+        for bad_tbl in (
+            f'0 16 verity 1 254:1 254:2 4096 4096 2 1 sha256 {HASH_B} - 1 ignore_corruption',
+            f'0 16 verity 1 254:1 254:2 4096 4096 2 1 sha256 {HASH_B} - 1 ignore_zero_blocks',
+            f'0 16 verity 1 254:1 254:2 4096 4096 2 1 sha256 {HASH_B} - 1 unknown_flag',
+            f'0 16 verity 1 254:1 254:2 4096 4096 2 1 sha256 {HASH_B}',
+            f'0 16 verity 1 254:1 254:2 4096 4096 2 1 sha256 {HASH_B} -\n16 16 linear 254:9 0',
+        ):
+            r_bt = subprocess.run(
+                ['bash', verity_script, 'verify'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env={**env, 'VR_DM_TABLE_ROOT': bad_tbl},
+            )
+            self.assertNotEqual(r_bt.returncode, 0, f'should reject table: {bad_tbl!r}')
+
+        # Valid safe fail-closed opt param passes
+        r_opt = subprocess.run(
+            ['bash', verity_script, 'verify'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env={**env, 'VR_DM_TABLE_ROOT': f'0 16 verity 1 254:1 254:2 4096 4096 2 1 sha256 {HASH_B} abcd 1 restart_on_corruption'},
+        )
+        self.assertEqual(r_opt.returncode, 0, r_opt.stderr)
+
+        # Invalid selected-slot traversal rejected
+        (run / 'selected-slot').write_text('../root\n')
+        r_bad_sel = subprocess.run(['bash', verity_script, 'verify'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_v)
+        self.assertNotEqual(r_bad_sel.returncode, 0)
+        (run / 'selected-slot').write_text('B\n')
+
+        # 3. Damaged armed B -> consumes trial, refuses B integrity, clears trial-device/wants, activates fallback A
         (dev / 'mapper/root').unlink()
         trial_dev.write_bytes((etc / 'trial/armed').read_bytes())
         env_bad_b = {**env, 'VR_VERIFY_FAIL_vde1': 'integrity'}
@@ -646,6 +984,7 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         self.assertFalse((run / 'good').exists())
         self.assertFalse((run / 'confirmed-device').exists())
         self.assertFalse((sd_run / 'aurora-verified-root-commit.service.d/trial.conf').exists())
+        self.assertFalse((sd_run / 'multi-user.target.wants/aurora-verified-root-commit.service').exists())
 
         # 4. Confirmed (good) B damaged -> retires good -> spent and activates A
         (dev / 'mapper/root').unlink()
@@ -675,40 +1014,106 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         self.assertEqual(r_op.returncode, 5)
         self.assertNotIn('VERITY direct A', r_op.stdout)
 
-        # 7. Oversized trial device falls back to A without consuming candidate
+        # 7. Symlinked AURORA_VR_TRIAL_DEV pointing to oversized device must resolve via readlink -f and fall back
+        trial_link = dev / 'trial-symlink'
+        trial_link.symlink_to(trial_dev)
         (self.fx.root / 'sys/class/block/vdf/size').write_text('16\n')
         trial_dev.write_bytes((etc / 'trial/armed').read_bytes())
-        r_sz = subprocess.run(['bash', verity_script, 'select'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        r_sz = subprocess.run(
+            ['bash', verity_script, 'select'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env={**env, 'AURORA_VR_TRIAL_DEV': str(trial_link)},
+        )
         self.assertEqual(r_sz.returncode, 0, r_sz.stderr + r_sz.stdout)
         self.assertIn('trial device size != 4096 bytes', r_sz.stdout)
         self.assertEqual((run / 'selected-slot').read_text().strip(), 'A')
         self.assertEqual(trial_dev.read_bytes(), (etc / 'trial/armed').read_bytes())
         (self.fx.root / 'sys/class/block/vdf/size').write_text('8\n')
 
-        # 7b. Read-only partition reported under sys/class/block/<part>/ro falls back to A
+        # 7b. Read-only partition reported under sys/class/block/<part>/ro falls back to A (even via symlink)
         (dev / 'mapper/root').unlink()
         (self.fx.root / 'sys/class/block/vdf/ro').write_text('1\n')
         trial_dev.write_bytes((etc / 'trial/armed').read_bytes())
-        r_ro = subprocess.run(['bash', verity_script, 'select'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        r_ro = subprocess.run(
+            ['bash', verity_script, 'select'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env={**env, 'AURORA_VR_TRIAL_DEV': str(trial_link)},
+        )
         self.assertEqual(r_ro.returncode, 0, r_ro.stderr + r_ro.stdout)
         self.assertIn('trial device read-only', r_ro.stdout)
         self.assertEqual((run / 'selected-slot').read_text().strip(), 'A')
         self.assertEqual(trial_dev.read_bytes(), (etc / 'trial/armed').read_bytes())
         (self.fx.root / 'sys/class/block/vdf/ro').unlink()
 
-        # 8. Duplicate aurora-trial serial falls back to A
+        # 8. Duplicate PARTLABEL=aurora-trial devices reported by blkid must fall back to A
         (dev / 'mapper/root').unlink()
-        env_dup = {k: v for k, v in env.items() if k != 'AURORA_VR_TRIAL_DEV'}
+        env_no_override = {k: v for k, v in env.items() if k != 'AURORA_VR_TRIAL_DEV'}
+        dup_part = dev / 'nvme0n1p9'
+        dup_part.write_bytes((etc / 'trial/armed').read_bytes())
+        r_dup_lbl = subprocess.run(
+            ['bash', verity_script, 'select'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env={**env_no_override, 'VR_BLKID_TRIAL_DEVS': f'{trial_dev}\n{dup_part}'},
+        )
+        self.assertEqual(r_dup_lbl.returncode, 0, r_dup_lbl.stderr + r_dup_lbl.stdout)
+        self.assertIn('duplicate trial device', r_dup_lbl.stdout)
+        self.assertEqual((run / 'selected-slot').read_text().strip(), 'A')
+
+        # 8b. Duplicate aurora-trial serial also falls back to A
+        (dev / 'mapper/root').unlink()
         dup_sys = self.fx.root / 'sys/block/vdg'
         dup_sys.mkdir(parents=True, exist_ok=True)
         (dup_sys / 'serial').write_text('aurora-trial\n')
         (dev / 'vdg').write_bytes((etc / 'trial/armed').read_bytes())
-        r_dup = subprocess.run(['bash', verity_script, 'select'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_dup)
+        r_dup = subprocess.run(['bash', verity_script, 'select'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_no_override)
         self.assertEqual(r_dup.returncode, 0, r_dup.stderr + r_dup.stdout)
         self.assertIn('duplicate trial device', r_dup.stdout)
         self.assertEqual((run / 'selected-slot').read_text().strip(), 'A')
 
-    def test_state_uuid_and_authenticated_profile_checks(self):
+    def test_precheck_cmdline_tokenization_spec_validation_and_env_gating(self):
+        etc, _, _, _, _, env = self.setup_dracut_env()
+        proc = self.fx.root / 'proc'
+        verity_script = str(DRACUT_MOD / 'aurora-verified-root-verity')
+
+        # Valid single exact roothash passes
+        r_ok = subprocess.run(['bash', verity_script, 'precheck'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+
+        # Duplicate roothash= arguments MUST fail even when one or both match
+        for bad_cmd in (
+            f'root=/dev/mapper/root roothash={HASH_A} roothash={HASH_B}\n',
+            f'root=/dev/mapper/root roothash={HASH_A} roothash={HASH_A}\n',
+            f'root=/dev/mapper/root foo_roothash={HASH_A}\n',
+            'root=/dev/mapper/root ro\n',
+        ):
+            (proc / 'cmdline').write_text(bad_cmd)
+            r_bad = subprocess.run(['bash', verity_script, 'precheck'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            self.assertNotEqual(r_bad.returncode, 0, f'cmdline should have failed: {bad_cmd!r}')
+        (proc / 'cmdline').write_text(f'root=/dev/mapper/root roothash={HASH_A}\n')
+
+        # sectors % 8 != 0 and malformed UUID in expected-root MUST fail
+        orig_spec = (etc / 'expected-root').read_text()
+        left_a = f'{HASH_A[0:8]}-{HASH_A[8:12]}-{HASH_A[12:16]}-{HASH_A[16:20]}-{HASH_A[20:32]}'
+        right_a = f'{HASH_A[32:40]}-{HASH_A[40:44]}-{HASH_A[44:48]}-{HASH_A[48:52]}-{HASH_A[52:64]}'
+        (etc / 'expected-root').write_text(f'A {HASH_A} {left_a} {right_a} 17\n')
+        r_mod8 = subprocess.run(['bash', verity_script, 'precheck'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        self.assertNotEqual(r_mod8.returncode, 0)
+        (etc / 'expected-root').write_text(f'A {HASH_A} {"-" * 36} {right_a} 16\n')
+        r_bad_uuid = subprocess.run(['bash', verity_script, 'precheck'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        self.assertNotEqual(r_bad_uuid.returncode, 0)
+        (etc / 'expected-root').write_text(orig_spec)
+
+        # Without AURORA_VR_TEST_MODE=1, AURORA_VR_SELECT_BIN / AURORA_VR_PROC MUST be ignored (never sourced!)
+        marker = self.fx.base / 'sourced-evil'
+        evil = self.fx.base / 'evil.sh'
+        evil.write_text(f'touch {marker}\n')
+        env_no_test = {k: v for k, v in env.items() if k != 'AURORA_VR_TEST_MODE'}
+        env_no_test['AURORA_VR_SELECT_BIN'] = str(evil)
+        r_gated = subprocess.run(['bash', verity_script, 'select'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_no_test)
+        self.assertNotEqual(r_gated.returncode, 0)
+        self.assertFalse(marker.exists(), 'AURORA_VR_SELECT_BIN was sourced outside test mode!')
+
+    def test_state_uuid_interactive_unlock_brd_and_preopened_checks(self):
         etc, run, dev, _, _, env = self.setup_dracut_env()
         state_script = str(DRACUT_MOD / 'aurora-verified-root-state')
         (run / 'checked-root').write_text('B\n')
@@ -723,18 +1128,87 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         self.assertIn('STATE refused B state-uuid', rw.stderr)
         self.assertNotIn('cryptsetup open', self.fx.log.read_text() if self.fx.log.exists() else '')
 
-        # Matching UUID without integrity profile must fail state-profile
-        env_plain = {**env, 'AURORA_VR_KEY_FILE': str(key_file), 'VR_PLAIN_LUKS': '1'}
-        rp = subprocess.run(['bash', state_script, 'unlock'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_plain)
-        self.assertNotEqual(rp.returncode, 0)
-        self.assertIn('STATE refused B state-profile', rp.stderr)
+        # Non-LUKS2 (LUKS1) volume must be refused before unlock
+        env_luks1 = {**env, 'AURORA_VR_KEY_FILE': str(key_file), 'VR_NOT_LUKS2': '1'}
+        rl1 = subprocess.run(['bash', state_script, 'unlock'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_luks1)
+        self.assertNotEqual(rl1.returncode, 0)
+        self.assertIn('STATE refused B state-not-luks2', rl1.stderr)
 
-        # Valid UUID + authenticated profile succeeds and mounts cleanly
+        # Too-small /dev/ram0 must fail closed (state-cow-size)
+        (self.fx.root / 'sys/class/block/ram0/size').write_text('4096\n')
+        r_small_ram = subprocess.run(
+            ['bash', state_script, 'unlock'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env={**env, 'AURORA_VR_KEY_FILE': str(key_file)},
+        )
+        self.assertNotEqual(r_small_ram.returncode, 0)
+        self.assertIn('STATE refused B state-cow-size', r_small_ram.stderr)
+        (self.fx.root / 'sys/class/block/ram0/size').write_text('131072\n')
+
+        # Missing /dev/ram0 loads brd via modprobe with computed rd_size and succeeds
+        (dev / 'ram0').unlink()
+        (self.fx.root / 'sys/class/block/ram0/size').unlink()
+        if self.fx.log.exists():
+            self.fx.log.unlink()
         env_ok = {**env, 'AURORA_VR_KEY_FILE': str(key_file)}
         ru = subprocess.run(['bash', state_script, 'unlock'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_ok)
         self.assertEqual(ru.returncode, 0, ru.stderr)
+        self.assertIn('modprobe brd rd_nr=1 rd_size=65536', self.fx.log.read_text())
         self.assertEqual((run / 'authenticated-state').read_text().strip(), 'B')
-        rm = subprocess.run(['bash', state_script, 'mounted'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_ok)
+
+        # Interactive unlock (no AURORA_VR_KEY_FILE) MUST use systemd-cryptsetup AND run snapshot preflight!
+        (dev / 'mapper/persistent').unlink()
+        (run / 'authenticated-state').unlink()
+        self.fx.log.unlink()
+        r_int = subprocess.run(['bash', state_script, 'unlock'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        self.assertEqual(r_int.returncode, 0, r_int.stderr)
+        int_log = self.fx.log.read_text()
+        self.assertIn(f'systemd-cryptsetup attach persistent {dev}/mapper/state-scan none luks,readonly', int_log)
+        self.assertIn('systemd-cryptsetup detach persistent', int_log)
+        self.assertIn(f'systemd-cryptsetup attach persistent {dev}/vdc none luks', int_log)
+        self.assertNotIn('cryptsetup open', int_log)
+        self.assertEqual((run / 'authenticated-state').read_text().strip(), 'B')
+
+        # Interactive unlock WITHOUT require-authenticated-state MUST still use systemd-cryptsetup (not bare cryptsetup open)
+        (dev / 'mapper/persistent').unlink()
+        (etc / 'require-authenticated-state').unlink()
+        self.fx.log.unlink()
+        r_int_plain = subprocess.run(['bash', state_script, 'unlock'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        self.assertEqual(r_int_plain.returncode, 0, r_int_plain.stderr)
+        plain_log = self.fx.log.read_text()
+        self.assertIn(f'systemd-cryptsetup attach persistent {dev}/vdc none luks', plain_log)
+        self.assertNotIn('cryptsetup open', plain_log)
+        (etc / 'require-authenticated-state').write_text('1\n')
+
+        # Pre-existing /dev/mapper/persistent with WRONG DM UUID MUST fail closed in both unlock & mounted!
+        (self.fx.root / 'sys/block/dm-1/dm/uuid').write_text(f'CRYPT-LUKS2-{WRONG_UUID_HEX}-persistent\n')
+        r_pre_wrong = subprocess.run(['bash', state_script, 'unlock'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        self.assertNotEqual(r_pre_wrong.returncode, 0)
+        self.assertIn('STATE refused B state-uuid', r_pre_wrong.stderr)
+        r_mnt_wrong = subprocess.run(['bash', state_script, 'mounted'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        self.assertNotEqual(r_mnt_wrong.returncode, 0)
+        self.assertIn('STATE refused B state-uuid', r_mnt_wrong.stderr)
+
+        # Restore matching DM UUID (uppercase hex to test case-insensitive match)
+        (self.fx.root / 'sys/block/dm-1/dm/uuid').write_text(f'CRYPT-LUKS2-{STATE_UUID_HEX.upper()}-persistent\n')
+
+        # Pre-existing /dev/mapper/persistent WITHOUT authenticated-state marker MUST fail closed (preopened-unverified)
+        (run / 'authenticated-state').unlink()
+        r_pre_unv = subprocess.run(['bash', state_script, 'unlock'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        self.assertNotEqual(r_pre_unv.returncode, 0)
+        self.assertIn('STATE refused B preopened-unverified', r_pre_unv.stderr)
+
+        # When authenticated-state matches slot, idempotent unlock & mounted succeed (and still check profile!)
+        (run / 'authenticated-state').write_text('B\n')
+        r_pre_plain = subprocess.run(
+            ['bash', state_script, 'unlock'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env={**env, 'VR_PLAIN_LUKS': '1'},
+        )
+        self.assertNotEqual(r_pre_plain.returncode, 0)
+        r_pre_ok = subprocess.run(['bash', state_script, 'unlock'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        self.assertEqual(r_pre_ok.returncode, 0, r_pre_ok.stderr)
+        rm = subprocess.run(['bash', state_script, 'mounted'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.assertEqual(rm.returncode, 0, rm.stderr)
         self.assertIn('STATE mounted B luks2', rm.stdout)
 
@@ -742,41 +1216,32 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         (self.fx.root / 'proc/self/mountinfo').write_text(
             f'11 10 253:1 / {self.fx.root / "sysroot"}/var rw,nodev,nosuid,relatime - ext4 /dev/mapper/persistent rw\n'
         )
-        rm2 = subprocess.run(['bash', state_script, 'mounted'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_ok)
+        rm2 = subprocess.run(['bash', state_script, 'mounted'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.assertEqual(rm2.returncode, 0, rm2.stderr)
         self.assertIn('STATE mounted B luks2', rm2.stdout)
 
-        # Pre-existing /dev/mapper/persistent must still enforce authenticated profile and record authenticated-state
-        (run / 'authenticated-state').unlink()
-        if self.fx.log.exists():
-            self.fx.log.unlink()
-        r_pre_plain = subprocess.run(
-            ['bash', state_script, 'unlock'],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env={**env, 'VR_PLAIN_LUKS': '1'},
-        )
-        self.assertNotEqual(r_pre_plain.returncode, 0)
-        self.assertFalse((run / 'authenticated-state').exists())
-        r_pre_ok = subprocess.run(
-            ['bash', state_script, 'unlock'],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env=env,
-        )
-        self.assertEqual(r_pre_ok.returncode, 0, r_pre_ok.stderr)
-        self.assertEqual((run / 'authenticated-state').read_text().strip(), 'B')
-        self.assertNotIn('cryptsetup open', self.fx.log.read_text() if self.fx.log.exists() else '')
-
-    def test_commit_unit_and_make_install_verified_root(self):
+    def test_units_preset_and_make_install_verified_root(self):
         unit = (VR_DIR / 'aurora-verified-root-commit.service').read_text()
-        self.assertIn('Requires=boot-complete.target', unit)
-        self.assertIn('After=boot-complete.target local-fs.target', unit)
+        self.assertNotIn('Requires=boot-complete.target', unit)
+        self.assertIn('Wants=boot-complete.target systemd-boot-check-no-failures.service', unit)
+        self.assertIn('After=boot-complete.target systemd-boot-check-no-failures.service local-fs.target', unit)
+        self.assertIn('ExecStartPre=/usr/bin/systemctl is-active --quiet systemd-boot-check-no-failures.service', unit)
+        self.assertIn('ExecStartPre=/usr/bin/systemctl is-active --quiet boot-complete.target', unit)
         self.assertIn('ConditionPathExists=/run/aurora-verified-root/trial-device', unit)
         self.assertIn('FailureAction=reboot', unit)
         self.assertIn('ExecStart=/usr/bin/aurora-verified-root commit', unit)
 
         select_unit = (DRACUT_MOD / 'aurora-verified-root-select.service').read_text()
-        self.assertIn('dracut-initqueue.service', select_unit)
-        self.assertIn('systemd-udev-settle.service', select_unit)
+        self.assertNotIn('After=systemd-udevd.service systemd-udev-settle.service dracut-initqueue.service', select_unit)
+        self.assertIn('After=systemd-udevd.service systemd-udev-trigger.service systemd-udev-settle.service', select_unit)
+        self.assertIn('Before=dracut-initqueue.service aurora-verified-root-verify.service sysroot.mount initrd-root-device.target', select_unit)
+
+        unlock_conf = (DRACUT_MOD / 'aurora-unlock.conf').read_text()
+        self.assertIn('KeyringMode=shared', unlock_conf)
+        self.assertIn('TimeoutStartSec=infinity', unlock_conf)
+
+        preset = (VR_DIR / '90-aurora-verified-root.preset').read_text()
+        self.assertEqual(preset.strip(), 'enable aurora-verified-root-commit.service')
 
         for p in VR_DIR.rglob('*'):
             if p.is_file():
@@ -791,6 +1256,7 @@ class DracutModuleAndHooksTests(unittest.TestCase):
                 self.assertTrue((staged / 'usr/bin/aurora-verified-root').is_file())
                 self.assertTrue(os.access(staged / 'usr/bin/aurora-verified-root', os.X_OK))
                 self.assertTrue((staged / 'usr/lib/systemd/system/aurora-verified-root-commit.service').is_file())
+                self.assertTrue((staged / 'usr/lib/systemd/system-preset/90-aurora-verified-root.preset').is_file())
                 self.assertTrue((staged / 'usr/share/doc/aurora-verified-root/README.md').is_file())
                 self.assertTrue((staged / 'usr/lib/dracut/modules.d/95aurora-verified-root/module-setup.sh').is_file())
                 self.assertTrue((staged / 'usr/lib/dracut/modules.d/95aurora-verified-root/aurora-verified-root-verity').is_file())

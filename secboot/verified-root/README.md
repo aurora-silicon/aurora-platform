@@ -6,7 +6,7 @@ Unified Kernel Images (UKIs) managed by `aurora-secboot`.
 
 It promotes the verified boot, whole-device verity precheck, LUKS2-UUID binding, and one-shot A/B trial rollback
 design from [tests/owner-boot/](../../tests/owner-boot/README.md) into a Fedora dracut module, CLI helper,
-and systemd boot-confirmation service.
+systemd preset, and boot-confirmation service.
 
 ## Architecture
 
@@ -25,106 +25,168 @@ and systemd boot-confirmation service.
    - `/var` is backed by a dedicated LUKS2 volume (optionally formatted with `--integrity hmac-sha256`,
      pairing `dm-crypt` `aes-xts-plain64` with `dm-integrity` `hmac(sha256)`).
    - `/home` on the read-only root is a relative symlink to `var/home`.
-   - The expected LUKS2 volume UUID (`state.uuid`) is signed inside the initramfs policy and verified via `blkid`
-     before any unlock attempt, preventing accidental or malicious attachment of a wrong volume even if it shares
-     unlock credentials.
-   - When authenticated state (`require_authenticated_state`) is enabled, the key-file unlock path
-     (`AURORA_VR_KEY_FILE`) runs a non-merging `dm-snapshot` preflight scan backed by scratch RAM
-     (`/dev/ram0`) so the lower `dm-integrity` journal is never mutated during verification, while the
-     interactive unlock path validates the LUKS2 UUID before unlock and verifies the active `hmac(sha256)` /
-     `aes-xts-plain64` profile before mounting `/dev/mapper/persistent` read-write at `/var` (`rw,nosuid,nodev`).
+   - The expected LUKS2 volume UUID (`state.uuid`) is signed inside the initramfs policy and verified via
+     `blkid`, `cryptsetup isLuks --type luks2`, and the active device-mapper UUID
+     (`CRYPT-LUKS2-<uuid_hex_no_dashes>-*`), preventing accidental or malicious attachment of a wrong volume
+     even if it shares unlock credentials or was pre-opened before the hook runs.
+   - Interactive unlock uses `/usr/lib/systemd/systemd-cryptsetup` (supporting Plymouth/console prompts and
+     kernel keyring password caching via `KeyringMode=shared`).
+   - When authenticated state (`require-authenticated-state`) is enabled, **both** interactive
+     (`systemd-cryptsetup`) and key-file unlock paths run a non-merging `dm-snapshot` preflight scan backed by
+     a `brd` RAM disk (`modprobe brd rd_nr=1 rd_size=...`, with strict sysfs capacity verification) so the
+     lower `dm-integrity` journal is never mutated on disk before full-volume verification passes, and
+     pre-opened unverified `/dev/mapper/persistent` mappings are rejected fail-closed.
 
 3. **One-shot A/B trial record (`trial-v1`)**:
-   - An unencrypted 4096-byte raw record device or partition (`AURORA_VERIFIED_ROOT_TRIAL_DEV`, default
+   - An unencrypted 4096-byte raw record device or partition (`PARTLABEL=aurora-trial`, default
      `/dev/disk/by-partlabel/aurora-trial`) stores availability state only (`armed`, `spent`, `good`).
+   - Duplicate `PARTLABEL=aurora-trial` partitions or `aurora-trial` serial devices are rejected fail-closed
+     and force fallback.
    - Three exact 4096-byte templates bound to a fresh `generation` UUID, `(candidate_roothash, fallback_roothash)`,
      and `state_uuid` are embedded inside the signed UKI initramfs under `/etc/aurora/verified-root/trial/`.
    - The record device can never supply a root hash, partition UUID, kernel, or state UUID.
+
+### Expected Kernel Command Line
+
+The signed UKI command line must mount the verified device-mapper root read-only and enforce kernel boot
+lockdown:
+
+```text
+root=/dev/mapper/root ro lockdown=integrity module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0
+```
+
+- `aurora-secboot uki build` appends and enforces `lockdown=integrity` (or `lockdown=confidentiality`),
+  `module.sig_enforce=1`, `sysctl.kernel.kexec_load_disabled=1`, and `iommu.passthrough=0` automatically.
+- Linux parses `sysctl.kernel.kexec_load_disabled=1` directly in the kernel before PID 1 starts, so
+  `/proc/sys/kernel/kexec_load_disabled` is already latched to `1` when initramfs runs.
+- In single-root `precheck` mode (without A/B dual-slot selection), the signed command line also includes
+  exactly one `roothash=<64-hex>` token matching `/etc/aurora/verified-root/expected-root`; duplicate
+  `roothash=` arguments are rejected.
 
 ## Boot & Verification Flow
 
 1. **Boot chain preconditions (`aurora-verified-root-verity`)**:
    - Requires systemd PID 1 in initramfs (`/etc/initrd-release`), EFI Secure Boot enabled (`SecureBoot=1`),
-     kernel lockdown (`integrity` or `confidentiality`), `module.sig_enforce=1`, and `kexec_load_disabled=1`.
+     kernel lockdown (`integrity` or `confidentiality`), `module.sig_enforce=1`, and
+     `/proc/sys/kernel/kexec_load_disabled` equal to `1`.
 2. **A/B selection (`aurora-verified-root-select`)**:
+   - Ordered after `systemd-udevd.service`, `systemd-udev-trigger.service`, and `systemd-udev-settle.service`,
+     and **before** `dracut-initqueue.service` and `initrd-root-device.target` so `/dev/mapper/root` is
+     created without deadlocking `dracut-initqueue`.
+   - Persists the signed initramfs policy, slot expectations, `state.uuid`, `require-authenticated-state`,
+     and `trial/spent` into root-owned tmpfs under `/run/aurora-verified-root/` (`0700` directory, `0600`
+     files) so post-switch-root tools never trust `/etc/aurora/verified-root/` on the root filesystem.
    - Reads the 4096-byte trial record against the signed templates:
      - `good`: selects the confirmed candidate slot.
-     - `armed`: atomically writes, `fsync`s, and reads back `spent` **before** touching the candidate slot,
-       records `/run/aurora-verified-root/trial-device`, and installs a runtime systemd drop-in setting
-       `FailureAction=reboot-force` on `aurora-verified-root-commit.service`.
-     - Any other state (`spent`, torn, missing, read-only, or stale generation): selects the fallback slot.
+     - `armed`: atomically writes, `fsync`s, and reads back `spent` (using direct I/O on block devices)
+       **before** touching the candidate slot, records `/run/aurora-verified-root/trial-device`, and installs a
+       runtime systemd drop-in setting `FailureAction=reboot-force` on `aurora-verified-root-commit.service`.
+     - Any other state (`spent`, torn, missing, duplicate, wrong size, read-only, or stale generation):
+       selects the fallback slot.
 3. **Whole-device dm-verity precheck & activation**:
    - Runs `veritysetup verify` across the entire data partition **before** exposing `/dev/mapper/root` so udev
      never probes an unverified filesystem.
+   - Note: full-image verification adds proportional read time during early boot; real boot-time measurements
+     on Mac hardware are still pending the first live A/B boot.
    - Explicit integrity or root-hash errors (`Verification failed at position ...` or `Verification of root hash failed.`)
      on the candidate slot trigger automatic recovery to the fallback slot in the same boot; confirmed candidates
      are retired (`spent` written and verified) prior to fallback activation.
    - Operational errors or a damaged fallback slot halt the boot immediately without touching `/var`.
    - After `systemd-veritysetup attach`, verifies `/dev/mapper/root` is read-only (`ro=1`), matches exact sector
-     geometry, and reports `dmsetup status` `verity V`.
+     geometry, reports a single `dmsetup status` line `0 <sectors> verity V`, and matches the full anchored
+     `dmsetup table root` format (rejecting `ignore_corruption`, `ignore_zero_blocks`, `check_at_most_once`,
+     and any unknown optional parameters).
 4. **LUKS2 state verification (`aurora-verified-root-state`)**:
-   - Verifies `blkid` `TYPE=crypto_LUKS` and `UUID == state.uuid` before unlock, optionally runs the `dm-snapshot`
-     authenticated-state preflight, and verifies `/sysroot/var` mount device and `rw,nosuid,nodev` options before
-     `initrd-switch-root.service`.
+   - Verifies `blkid` `TYPE=crypto_LUKS`, `UUID == state.uuid`, and `cryptsetup isLuks --type luks2` before
+     unlock, runs the `dm-snapshot` authenticated-state preflight when required, verifies the active DM UUID
+     matches `CRYPT-LUKS2-<expected_uuid_hex>-*`, and verifies `/sysroot/var` mount options (`rw,nosuid,nodev`)
+     and `/sysroot/home -> var/home` before `initrd-switch-root.service`.
 5. **Health-gated confirmation (`aurora-verified-root-commit.service`)**:
-   - Ordered after `boot-complete.target` (which requires `systemd-boot-check-no-failures.service` via
-     `50-aurora-secboot.conf`), runs `aurora-verified-root commit`.
-   - Re-verifies read-only dm-verity root, LUKS2 `/var` mount, and `/var/home` readiness, then promotes the
-     `spent` trial record to `good`. Any failure reboots into the fallback slot via `spent`.
+   - Enabled via `90-aurora-verified-root.preset`, ordered `After=boot-complete.target systemd-boot-check-no-failures.service local-fs.target`
+     (using `Wants=` rather than `Requires=` so a failed boot check does not cancel the service).
+   - `ExecStartPre` checks that both `systemd-boot-check-no-failures.service` and `boot-complete.target` are
+     active before running `aurora-verified-root commit`; any failure puts `aurora-verified-root-commit.service`
+     into the `failed` state so `FailureAction=reboot-force` fires and reboots into the fallback slot via `spent`.
+   - `aurora-verified-root commit` reads its expected policy, candidate roothash, state UUID, and `spent`/`good`
+     templates exclusively from `/run/aurora-verified-root/`, re-verifies the dm-verity table, LUKS2 DM UUID,
+     `/var` mount, and `/home -> var/home` symlink, and promotes `spent` to `good`.
 
 ## Enrollment & Upgrade Flow
 
-### 1. Seal a slot image
+### Preparing updates on a read-only verity root
+
+When running on a read-only `dm-verity` root filesystem, `/etc` and `/boot` on the root image are immutable.
+Prepare the next update either off-image during OS image builds or inside a writable staging tree on `/var`
+(for example `/var/lib/aurora/verified-root/staging`) using `--root`:
 
 ```sh
-sudo aurora-verified-root seal /path/to/rootfs-A.img --slot A \
-    --tree /var/lib/aurora/verified-root/A.tree \
+STAGING=/var/lib/aurora/verified-root/staging
+```
+
+Pass `--root "$STAGING"` to `aurora-verified-root` and `AURORA_VERIFIED_ROOT_ETC="$STAGING/etc/aurora/verified-root"`
+when invoking `dracut` so the newly staged policy and trial templates are baked into the next signed UKI
+initramfs without mutating `/etc` on the active read-only root.
+
+### 1. Seal a slot image and deploy it to the inactive partition
+
+```sh
+sudo aurora-verified-root --root "$STAGING" seal /var/tmp/rootfs-B.img --slot B \
+    --tree "$STAGING/var/lib/aurora/verified-root/B.tree" \
     --state-uuid "$(cryptsetup luksUUID /dev/nvme0n1pX)"
 ```
 
 `seal` runs `veritysetup format` and `veritysetup verify`, derives `data_partuuid` / `hash_partuuid`, and
-records the slot manifest under `/var/lib/aurora/verified-root/slots/A.json`. Pass `--gpt PATH` to assemble a
-Discoverable Partitions GPT image, and `--require-authenticated-state` when `/var` uses `luks2` + `hmac-sha256`.
+records the slot manifest under `slots/B.json`. Pass `--gpt PATH` to assemble a self-contained Discoverable
+Partitions GPT image, and `--require-authenticated-state` when `/var` uses `luks2` + `hmac-sha256`.
+
+Deploy the sealed image and hash tree onto the inactive slot's root and verity partitions (for example
+`/dev/nvme0n1p3` and `/dev/nvme0n1p4`), then set their GPT partition UUIDs to the `data_partuuid` and
+`hash_partuuid` printed by `seal` so `systemd-veritysetup` and `aurora-verified-root-verity` discover them
+by `/dev/disk/by-partuuid/`:
+
+```sh
+sudo dd if=/var/tmp/rootfs-B.img of=/dev/nvme0n1p3 bs=4M conv=fsync status=progress
+sudo dd if="$STAGING/var/lib/aurora/verified-root/B.tree" of=/dev/nvme0n1p4 bs=4M conv=fsync status=progress
+sudo sfdisk --part-uuid /dev/nvme0n1 3 "$DATA_PARTUUID_B"
+sudo sfdisk --part-uuid /dev/nvme0n1 4 "$HASH_PARTUUID_B"
+```
 
 ### 2. Verify sealed images
 
 ```sh
-sudo aurora-verified-root verify --all --uki /boot/efi/EFI/BOOT/BOOTAA64.EFI
+sudo aurora-verified-root --root "$STAGING" verify --all --uki /boot/efi/EFI/BOOT/BOOTAA64.EFI
 ```
 
-### 3. Stage an A/B update and build the owner-signed UKI
+### 3. Stage an A/B update, build the initramfs and owner-signed UKI, and arm the trial
 
 ```sh
-sudo aurora-verified-root seal /path/to/rootfs-B.img --slot B \
-    --tree /var/lib/aurora/verified-root/B.tree \
-    --state-uuid "$(cryptsetup luksUUID /dev/nvme0n1pX)"
-
-sudo aurora-verified-root stage --candidate B --fallback A \
+sudo aurora-verified-root --root "$STAGING" stage --candidate B --fallback A \
     --kver "$(uname -r)" --no-uki --no-arm
 
-sudo dracut -f --add aurora-verified-root "/boot/initramfs-$(uname -r).img" "$(uname -r)"
+sudo AURORA_VERIFIED_ROOT_ETC="$STAGING/etc/aurora/verified-root" \
+    dracut -f --add aurora-verified-root "$STAGING/initramfs-$(uname -r).img" "$(uname -r)"
 
-sudo aurora-verified-root stage --candidate B --fallback A \
+sudo aurora-verified-root --root "$STAGING" stage --candidate B --fallback A \
     --kver "$(uname -r)" \
     --reuse-generation \
-    --initrd "/boot/initramfs-$(uname -r).img" \
+    --initrd "$STAGING/initramfs-$(uname -r).img" \
     --trial-dev /dev/disk/by-partlabel/aurora-trial
 ```
 
-`stage` writes the signed-policy bundle (`/etc/aurora/verified-root/`), builds and signs the UKI via
-`aurora-secboot uki build`, verifies the UKI, and writes the `armed` trial record to `--trial-dev`.
-Rebuild the initramfs after writing the policy bundle so the `95aurora-verified-root` dracut module
-embeds the latest `policy.json`, `expected-*`, `candidate-slot`, `fallback-slot`, and trial templates
-inside the signed UKI, then pass `--reuse-generation` on the final `stage` invocation so the `armed`
-record written to `--trial-dev` keeps the exact generation UUID baked into the initramfs.
+`stage` writes the signed-policy bundle (`etc/aurora/verified-root/`), builds and signs the UKI via
+`aurora-secboot uki build`, verifies the UKI, and writes the `armed` trial record to `--trial-dev` (after
+verifying the trial device is exactly 4096 bytes and flushing/verifying readback). Pass `--reuse-generation`
+on the final `stage` invocation so the `armed` record written to `--trial-dev` keeps the exact generation UUID
+embedded in the initramfs.
 
 ### 4. Boot, confirm, or roll back
 
-- On a healthy candidate boot, `aurora-verified-root-commit.service` promotes `spent` -> `good` after
-  `boot-complete.target`.
-- On an integrity failure or failed health check, the guest automatically boots the fallback slot on the same
-  or next start because `spent` was persisted before trying the candidate.
-- To manually retire a candidate and select the fallback on the next boot:
+- On a healthy candidate boot, `aurora-verified-root-commit.service` confirms `systemd-boot-check-no-failures.service`
+  and `boot-complete.target` are active, then promotes `spent` -> `good`.
+- On an integrity failure or failed health check, the system reboots into the fallback slot because `spent`
+  was persisted before trying the candidate.
+- To manually retire a candidate and select the fallback on the next boot (reading the verified `spent`
+  template from `/run/aurora-verified-root/`):
 
 ```sh
 sudo aurora-verified-root rollback --trial-dev /dev/disk/by-partlabel/aurora-trial
@@ -137,4 +199,5 @@ sudo make install-verified-root
 ```
 
 This installs `/usr/bin/aurora-verified-root`, `/usr/lib/systemd/system/aurora-verified-root-commit.service`,
+`/usr/lib/systemd/system-preset/90-aurora-verified-root.preset`,
 `/usr/lib/dracut/modules.d/95aurora-verified-root/`, and `/usr/share/doc/aurora-verified-root/README.md`.

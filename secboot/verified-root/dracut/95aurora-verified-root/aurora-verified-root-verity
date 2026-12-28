@@ -4,22 +4,98 @@
 # verify active dm-verity mapping parameters before sysroot.mount, and handle
 # A/B slot verification with deterministic fallback.
 set -euo pipefail
-export PATH="${PATH:-/usr/bin:/usr/sbin:/bin:/sbin}:/usr/bin:/usr/sbin:/bin:/sbin" LC_ALL=C
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL=C
 
-ETC_DIR=${AURORA_VR_ETC:-/etc/aurora/verified-root}
-PROC_DIR=${AURORA_VR_PROC:-/proc}
-SYS_DIR=${AURORA_VR_SYS:-/sys}
-RUN_DIR=${AURORA_VR_RUN:-/run/aurora-verified-root}
-DEV_DIR=${AURORA_VR_DEV:-/dev}
-SYSROOT=${AURORA_VR_SYSROOT:-/sysroot}
-VERITYSETUP=${AURORA_VR_VERITYSETUP:-veritysetup}
-SYSTEMD_VERITYSETUP=${AURORA_VR_SYSTEMD_VERITYSETUP:-/usr/lib/systemd/systemd-veritysetup}
-SYSTEMD_RUN_DIR=${AURORA_VR_SYSTEMD_RUN_DIR:-/run/systemd/system}
-SELECT_BIN=${AURORA_VR_SELECT_BIN:-/usr/libexec/aurora/aurora-verified-root-select}
+_aurora_vr_test_mode() {
+    [[ ! -e /etc/initrd-release && ! -e /usr/lib/initrd-release && ${EUID:-$(id -u)} -ne 0 && ${AURORA_VR_TEST_MODE:-0} == 1 ]]
+}
+
+_aurora_vr_resolve_sys_bin() {
+    local name=$1 p
+    for p in "/usr/sbin/$name" "/usr/bin/$name" "/sbin/$name" "/bin/$name"; do
+        if [[ -x $p ]]; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    printf '/usr/sbin/%s\n' "$name"
+}
+
+ETC_DIR=/etc/aurora/verified-root
+PROC_DIR=/proc
+SYS_DIR=/sys
+RUN_DIR=/run/aurora-verified-root
+DEV_DIR=/dev
+SYSROOT=/sysroot
+INITRD_RELEASE=/etc/initrd-release
+VERITYSETUP=$(_aurora_vr_resolve_sys_bin veritysetup)
+DMSETUP=$(_aurora_vr_resolve_sys_bin dmsetup)
+SYSTEMD_VERITYSETUP=/usr/lib/systemd/systemd-veritysetup
+SYSTEMD_RUN_DIR=/run/systemd/system
+SELECT_BIN=/usr/libexec/aurora/aurora-verified-root-select
+ALLOW_REGULAR=0
+DATA_DEV_OVERRIDE=""
+TREE_DEV_OVERRIDE=""
+
+if _aurora_vr_test_mode; then
+    ETC_DIR=${AURORA_VR_ETC:-$ETC_DIR}
+    PROC_DIR=${AURORA_VR_PROC:-$PROC_DIR}
+    SYS_DIR=${AURORA_VR_SYS:-$SYS_DIR}
+    RUN_DIR=${AURORA_VR_RUN:-$RUN_DIR}
+    DEV_DIR=${AURORA_VR_DEV:-$DEV_DIR}
+    SYSROOT=${AURORA_VR_SYSROOT:-$SYSROOT}
+    INITRD_RELEASE=${AURORA_VR_INITRD_RELEASE:-$INITRD_RELEASE}
+    VERITYSETUP=${AURORA_VR_VERITYSETUP:-$VERITYSETUP}
+    DMSETUP=${AURORA_VR_DMSETUP:-$DMSETUP}
+    SYSTEMD_VERITYSETUP=${AURORA_VR_SYSTEMD_VERITYSETUP:-$SYSTEMD_VERITYSETUP}
+    SYSTEMD_RUN_DIR=${AURORA_VR_SYSTEMD_RUN_DIR:-$SYSTEMD_RUN_DIR}
+    SELECT_BIN=${AURORA_VR_SELECT_BIN:-$SELECT_BIN}
+    ALLOW_REGULAR=${AURORA_VR_ALLOW_REGULAR:-0}
+    DATA_DEV_OVERRIDE=${AURORA_VR_DATA_DEV:-}
+    TREE_DEV_OVERRIDE=${AURORA_VR_TREE_DEV:-}
+fi
+
+persist_handoff_metadata() {
+    local old_umask
+    old_umask=$(umask)
+    umask 077
+    mkdir -p "$RUN_DIR"
+    chmod 0700 "$RUN_DIR"
+    local rel
+    for rel in policy.json candidate-slot fallback-slot expected-A expected-B expected-root \
+               expected-kernel state.uuid; do
+        if [[ -f $ETC_DIR/$rel && ! -L $ETC_DIR/$rel ]]; then
+            cp "$ETC_DIR/$rel" "$RUN_DIR/$rel"
+            chmod 0600 "$RUN_DIR/$rel"
+        fi
+    done
+    if [[ -f $ETC_DIR/require-authenticated-state && ! -L $ETC_DIR/require-authenticated-state ]]; then
+        cp "$ETC_DIR/require-authenticated-state" "$RUN_DIR/require-authenticated-state"
+        chmod 0600 "$RUN_DIR/require-authenticated-state"
+    else
+        rm -f "$RUN_DIR/require-authenticated-state"
+    fi
+    if [[ -f $ETC_DIR/trial/spent && ! -L $ETC_DIR/trial/spent ]]; then
+        mkdir -p "$RUN_DIR/trial"
+        chmod 0700 "$RUN_DIR/trial"
+        cp "$ETC_DIR/trial/spent" "$RUN_DIR/trial/spent"
+        chmod 0600 "$RUN_DIR/trial/spent"
+    fi
+    umask "$old_umask"
+}
+
+_verify_record_readback() {
+    local expected_file=$1 dev_path=$2
+    if [[ -b $dev_path ]]; then
+        dd if="$dev_path" bs=4096 count=1 iflag=direct status=none | cmp -s -n 4096 "$expected_file" -
+    else
+        cmp -s -n 4096 "$expected_file" "$dev_path"
+    fi
+}
 
 check_boot_preconditions() {
     [[ $(< "$PROC_DIR/1/comm") == systemd ]]
-    [[ -f ${AURORA_VR_INITRD_RELEASE:-/etc/initrd-release} ]]
+    [[ -f $INITRD_RELEASE ]]
     grep -Fq '[integrity]' "$SYS_DIR/kernel/security/lockdown" || \
         grep -Fq '[confidentiality]' "$SYS_DIR/kernel/security/lockdown"
     grep -qx Y "$SYS_DIR/module/module/parameters/sig_enforce"
@@ -32,14 +108,34 @@ check_boot_preconditions() {
     fi
 }
 
+verify_cmdline_roothash() {
+    local expected_hash=$1
+    local -a line_tokens=() digests=()
+    local token
+    while read -r -a line_tokens; do
+        for token in "${line_tokens[@]}"; do
+            if [[ $token == roothash=* ]]; then
+                digests+=("${token#roothash=}")
+            fi
+        done
+    done <"$PROC_DIR/cmdline"
+    [[ ${#digests[@]} -eq 1 && ${digests[0]} == "$expected_hash" ]]
+}
+
 verify_whole_root() {
     local slot=$1 data=$2 tree=$3 hash=$4 rc reason
+    local old_umask
+    old_umask=$(umask)
+    umask 077
     mkdir -p "$RUN_DIR"
+    chmod 0700 "$RUN_DIR"
     if "$VERITYSETUP" verify "$data" "$tree" "$hash" >"$RUN_DIR/verity-check" 2>&1; then
+        umask "$old_umask"
         return 0
     else
         rc=$?
     fi
+    umask "$old_umask"
     # Only explicit integrity or root-hash failures may trigger fallback.
     # Operational/tool/missing-disk errors must halt immediately.
     if [[ $rc == 2 ]] && grep -q '^Verification failed at position ' "$RUN_DIR/verity-check"; then
@@ -56,20 +152,21 @@ verify_whole_root() {
 
 read_slot_spec() {
     local spec_file=$1
+    local uuid_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
     read -r slot hash left right sectors <"$spec_file"
     [[ $slot =~ ^[AB]$ && $hash =~ ^[a-f0-9]{64}$ ]]
-    [[ $left =~ ^[0-9a-f-]{36}$ && $right =~ ^[0-9a-f-]{36}$ ]]
+    [[ $left =~ $uuid_re && $right =~ $uuid_re ]]
     if [[ -z ${sectors:-} ]]; then
         local data_real
         data_real=$(readlink -f "$DEV_DIR/disk/by-partuuid/$left")
         sectors=$(< "$SYS_DIR/class/block/${data_real##*/}/size")
     fi
-    [[ $sectors =~ ^[0-9]+$ && $sectors -gt 0 ]]
+    [[ $sectors =~ ^[0-9]+$ && $sectors -gt 0 && $((sectors % 8)) -eq 0 ]]
     blocks=$((sectors / 8))
-    data=${AURORA_VR_DATA_DEV:-$DEV_DIR/disk/by-partuuid/$left}
-    tree=${AURORA_VR_TREE_DEV:-$DEV_DIR/disk/by-partuuid/$right}
-    [[ -b $data || -n ${AURORA_VR_DATA_DEV:-} || ( ${AURORA_VR_ALLOW_REGULAR:-0} == 1 && -e $data ) ]]
-    [[ -b $tree || -n ${AURORA_VR_TREE_DEV:-} || ( ${AURORA_VR_ALLOW_REGULAR:-0} == 1 && -e $tree ) ]]
+    data=${DATA_DEV_OVERRIDE:-$DEV_DIR/disk/by-partuuid/$left}
+    tree=${TREE_DEV_OVERRIDE:-$DEV_DIR/disk/by-partuuid/$right}
+    [[ -b $data || -n $DATA_DEV_OVERRIDE || ( $ALLOW_REGULAR == 1 && -e $data ) ]]
+    [[ -b $tree || -n $TREE_DEV_OVERRIDE || ( $ALLOW_REGULAR == 1 && -e $tree ) ]]
 }
 
 activate_direct_slot() {
@@ -79,17 +176,25 @@ activate_direct_slot() {
     printf 'VERITY direct %s secure-boot=1\n' "$slot"
     if verify_whole_root "$slot" "$data" "$tree" "$hash"; then
         "$SYSTEMD_VERITYSETUP" attach root "$data" "$tree" "$hash"
-        mkdir -p "$RUN_DIR"
+        persist_handoff_metadata
+        local old_umask
+        old_umask=$(umask)
+        umask 077
         printf '%s\n' "$slot" >"$RUN_DIR/selected-slot"
+        umask "$old_umask"
         if [[ $is_trial == yes ]]; then
-            mkdir -p "$SYSTEMD_RUN_DIR/aurora-verified-root-commit.service.d"
+            mkdir -p "$SYSTEMD_RUN_DIR/aurora-verified-root-commit.service.d" \
+                     "$SYSTEMD_RUN_DIR/multi-user.target.wants"
             printf '[Unit]\nFailureAction=reboot-force\n' \
                 >"$SYSTEMD_RUN_DIR/aurora-verified-root-commit.service.d/trial.conf"
+            ln -sfn /usr/lib/systemd/system/aurora-verified-root-commit.service \
+                "$SYSTEMD_RUN_DIR/multi-user.target.wants/aurora-verified-root-commit.service"
         fi
         return 0
     fi
     local fallback
     fallback=$(< "$RUN_DIR/fallback-slot")
+    [[ $fallback =~ ^[AB]$ ]]
     [[ $slot != "$fallback" ]] || exit 1
     # Confirmed candidate failed integrity: retire it to spent before activating fallback
     # so restoring the bytes alone cannot retry a damaged candidate.
@@ -98,23 +203,70 @@ activate_direct_slot() {
         dev_path=$(< "$RUN_DIR/confirmed-device")
         cmp -s -n 4096 "$ETC_DIR/trial/good" "$dev_path"
         dd if="$ETC_DIR/trial/spent" of="$dev_path" bs=4096 count=1 conv=notrunc,fsync status=none
-        cmp -s -n 4096 "$ETC_DIR/trial/spent" "$dev_path"
+        _verify_record_readback "$ETC_DIR/trial/spent" "$dev_path"
         echo "TRIAL retired $slot"
     fi
     rm -f "$RUN_DIR/trial-device" "$RUN_DIR/spent" "$RUN_DIR/good" "$RUN_DIR/confirmed-device"
-    rm -f "$SYSTEMD_RUN_DIR/aurora-verified-root-commit.service.d/trial.conf"
+    rm -f "$SYSTEMD_RUN_DIR/aurora-verified-root-commit.service.d/trial.conf" \
+          "$SYSTEMD_RUN_DIR/multi-user.target.wants/aurora-verified-root-commit.service"
     activate_direct_slot "$fallback" no
+}
+
+verify_dm_verity_table() {
+    local expected_sectors=$1 expected_datadev=$2 expected_treedev=$3 expected_blocks=$4 expected_hash=$5
+    local table_out line line_count=0 table_line=""
+    table_out=$("$DMSETUP" table root)
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        line_count=$((line_count + 1))
+        table_line=$line
+    done <<<"$table_out"
+    [[ $line_count -eq 1 ]] || return 1
+
+    local -a t=()
+    read -r -a t <<<"$table_line"
+    [[ ${#t[@]} -ge 13 ]] || return 1
+    [[ ${t[0]} == 0 ]] || return 1
+    [[ ${t[1]} == "$expected_sectors" ]] || return 1
+    [[ ${t[2]} == verity ]] || return 1
+    [[ ${t[3]} == 1 ]] || return 1
+    [[ ${t[4]} == "$expected_datadev" ]] || return 1
+    [[ ${t[5]} == "$expected_treedev" ]] || return 1
+    [[ ${t[6]} == 4096 && ${t[7]} == 4096 ]] || return 1
+    [[ ${t[8]} == "$expected_blocks" ]] || return 1
+    [[ ${t[9]} == 1 ]] || return 1
+    [[ ${t[10]} == sha256 ]] || return 1
+    [[ ${t[11]} == "$expected_hash" ]] || return 1
+    [[ ${t[12]} == - || ${t[12]} =~ ^([0-9a-fA-F]{2})+$ ]] || return 1
+
+    if [[ ${#t[@]} -gt 13 ]]; then
+        [[ ${t[13]} =~ ^[0-9]+$ ]] || return 1
+        local opt_cnt=${t[13]}
+        [[ ${#t[@]} -eq $((14 + opt_cnt)) ]] || return 1
+        local opt
+        for opt in "${t[@]:14}"; do
+            case "$opt" in
+                restart_on_corruption|panic_on_corruption) ;;
+                *) return 1 ;;
+            esac
+        done
+    fi
+    return 0
 }
 
 verify_active_mapping() {
     local slot hash left right sectors blocks data tree spec_file
-    if [[ -f $RUN_DIR/selected-slot && -f $ETC_DIR/expected-$(< "$RUN_DIR/selected-slot") ]]; then
-        spec_file="$ETC_DIR/expected-$(< "$RUN_DIR/selected-slot")"
+    if [[ -f $RUN_DIR/selected-slot ]]; then
+        local sel
+        sel=$(< "$RUN_DIR/selected-slot")
+        [[ $sel =~ ^[AB]$ ]]
+        spec_file="$ETC_DIR/expected-$sel"
+        [[ -f $spec_file ]]
     else
         spec_file="$ETC_DIR/expected-root"
     fi
     read_slot_spec "$spec_file"
-    [[ -b $DEV_DIR/mapper/root || ( ${AURORA_VR_ALLOW_REGULAR:-0} == 1 && -e $DEV_DIR/mapper/root ) ]]
+    [[ -b $DEV_DIR/mapper/root || ( $ALLOW_REGULAR == 1 && -e $DEV_DIR/mapper/root ) ]]
     local dm_name
     dm_name=$(grep -l '^root$' "$SYS_DIR"/block/dm-*/dm/name | head -n 1)
     [[ -n $dm_name ]]
@@ -126,10 +278,23 @@ verify_active_mapping() {
     tree_real=$(readlink -f "$tree")
     datadev=$(< "$SYS_DIR/class/block/${data_real##*/}/dev")
     treedev=$(< "$SYS_DIR/class/block/${tree_real##*/}/dev")
-    dmsetup table root | grep -Eq "^0 $sectors verity 1 $datadev $treedev 4096 4096 $blocks 1 sha256 $hash "
-    dmsetup status root | grep -Eq 'verity V'
-    mkdir -p "$RUN_DIR"
+    verify_dm_verity_table "$sectors" "$datadev" "$treedev" "$blocks" "$hash"
+
+    local status_out line status_count=0 status_line=""
+    status_out=$("$DMSETUP" status root)
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        status_count=$((status_count + 1))
+        status_line=$line
+    done <<<"$status_out"
+    [[ $status_count -eq 1 && $status_line =~ ^0[[:space:]]+${sectors}[[:space:]]+verity[[:space:]]+V[[:space:]]*$ ]]
+
+    persist_handoff_metadata
+    local old_umask
+    old_umask=$(umask)
+    umask 077
     printf '%s\n' "$slot" >"$RUN_DIR/checked-root"
+    umask "$old_umask"
     printf 'VERITY verified %s\n' "$slot"
 }
 
@@ -138,7 +303,8 @@ case "${1:-verify}" in
         check_boot_preconditions
         [[ ! -e $DEV_DIR/mapper/root ]]
         read_slot_spec "$ETC_DIR/expected-root"
-        grep -qw "roothash=$hash" "$PROC_DIR/cmdline"
+        verify_cmdline_roothash "$hash"
+        persist_handoff_metadata
         verify_whole_root "$slot" "$data" "$tree" "$hash"
         ;;
     select)

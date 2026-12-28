@@ -225,6 +225,7 @@ install-secboot-mkinitcpio:
 install-verified-root:
 	install -Dm755 secboot/verified-root/aurora-verified-root $(DESTDIR)$(PREFIX)/bin/aurora-verified-root
 	install -Dm644 secboot/verified-root/aurora-verified-root-commit.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-verified-root-commit.service
+	install -Dm644 secboot/verified-root/90-aurora-verified-root.preset $(DESTDIR)$(LIBDIR)/systemd/system-preset/90-aurora-verified-root.preset
 	install -Dm644 secboot/verified-root/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-verified-root/README.md
 	install -Dm755 secboot/verified-root/dracut/95aurora-verified-root/module-setup.sh $(DESTDIR)$(LIBDIR)/dracut/modules.d/95aurora-verified-root/module-setup.sh
 	install -Dm755 secboot/verified-root/dracut/95aurora-verified-root/aurora-verified-root-select $(DESTDIR)$(LIBDIR)/dracut/modules.d/95aurora-verified-root/aurora-verified-root-select

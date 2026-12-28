@@ -4,14 +4,86 @@
 # The record device supplies availability state only (armed/spent/good); it never
 # supplies a root hash, partition UUID, kernel release, or state UUID.
 set -euo pipefail
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL=C
 
-ETC_DIR=${AURORA_VR_ETC:-/etc/aurora/verified-root}
-RUN_DIR=${AURORA_VR_RUN:-/run/aurora-verified-root}
-DEV_TRIAL=${AURORA_VR_TRIAL_DEV:-/dev/disk/by-partlabel/aurora-trial}
-SYS_BLOCK=${AURORA_VR_SYS:-/sys}/block
-SYS_CLASS_BLOCK=${AURORA_VR_SYS:-/sys}/class/block
+_aurora_vr_test_mode() {
+    [[ ! -e /etc/initrd-release && ! -e /usr/lib/initrd-release && ${EUID:-$(id -u)} -ne 0 && ${AURORA_VR_TEST_MODE:-0} == 1 ]]
+}
+
+_aurora_vr_resolve_sys_bin() {
+    local name=$1 p
+    for p in "/usr/sbin/$name" "/usr/bin/$name" "/sbin/$name" "/bin/$name"; do
+        if [[ -x $p ]]; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    printf '/usr/sbin/%s\n' "$name"
+}
+
+ETC_DIR=/etc/aurora/verified-root
+RUN_DIR=/run/aurora-verified-root
+DEV_DIR=/dev
+DEV_TRIAL=/dev/disk/by-partlabel/aurora-trial
+SYS_BLOCK=/sys/block
+SYS_CLASS_BLOCK=/sys/class/block
+TRIAL_DEV_OVERRIDE=""
+BLKID=$(_aurora_vr_resolve_sys_bin blkid)
+
+if _aurora_vr_test_mode; then
+    ETC_DIR=${AURORA_VR_ETC:-$ETC_DIR}
+    RUN_DIR=${AURORA_VR_RUN:-$RUN_DIR}
+    DEV_DIR=${AURORA_VR_DEV:-$DEV_DIR}
+    DEV_TRIAL=${AURORA_VR_DEV_TRIAL:-$DEV_DIR/disk/by-partlabel/aurora-trial}
+    SYS_BLOCK=${AURORA_VR_SYS:-/sys}/block
+    SYS_CLASS_BLOCK=${AURORA_VR_SYS:-/sys}/class/block
+    TRIAL_DEV_OVERRIDE=${AURORA_VR_TRIAL_DEV:-}
+    BLKID=${AURORA_VR_BLKID:-$BLKID}
+fi
+
+persist_handoff_metadata() {
+    local old_umask
+    old_umask=$(umask)
+    umask 077
+    mkdir -p "$RUN_DIR"
+    chmod 0700 "$RUN_DIR"
+    local rel
+    for rel in policy.json candidate-slot fallback-slot expected-A expected-B expected-root \
+               expected-kernel state.uuid; do
+        if [[ -f $ETC_DIR/$rel && ! -L $ETC_DIR/$rel ]]; then
+            cp "$ETC_DIR/$rel" "$RUN_DIR/$rel"
+            chmod 0600 "$RUN_DIR/$rel"
+        fi
+    done
+    if [[ -f $ETC_DIR/require-authenticated-state && ! -L $ETC_DIR/require-authenticated-state ]]; then
+        cp "$ETC_DIR/require-authenticated-state" "$RUN_DIR/require-authenticated-state"
+        chmod 0600 "$RUN_DIR/require-authenticated-state"
+    else
+        rm -f "$RUN_DIR/require-authenticated-state"
+    fi
+    if [[ -f $ETC_DIR/trial/spent && ! -L $ETC_DIR/trial/spent ]]; then
+        mkdir -p "$RUN_DIR/trial"
+        chmod 0700 "$RUN_DIR/trial"
+        cp "$ETC_DIR/trial/spent" "$RUN_DIR/trial/spent"
+        chmod 0600 "$RUN_DIR/trial/spent"
+    fi
+    umask "$old_umask"
+}
+
+_verify_record_readback() {
+    local expected_file=$1 dev_path=$2
+    if [[ -b $dev_path ]]; then
+        dd if="$dev_path" bs=4096 count=1 iflag=direct status=none | cmp -s -n 4096 "$expected_file" -
+    else
+        cmp -s -n 4096 "$expected_file" "$dev_path"
+    fi
+}
 
 select_slot() {
+    local old_umask
+    old_umask=$(umask)
+    umask 077
+
     local candidate=B fallback=A
     if [[ -f $ETC_DIR/candidate-slot ]]; then
         candidate=$(< "$ETC_DIR/candidate-slot")
@@ -20,41 +92,61 @@ select_slot() {
         fallback=$(< "$ETC_DIR/fallback-slot")
     fi
     [[ $candidate =~ ^[AB]$ && $fallback =~ ^[AB]$ && $candidate != "$fallback" ]] || {
+        umask "$old_umask"
         echo "TRIAL invalid-policy"
         return 1
     }
 
-    mkdir -p "$RUN_DIR"
+    persist_handoff_metadata
     rm -f "$RUN_DIR/trial-device" "$RUN_DIR/confirmed-device" "$RUN_DIR/spent" "$RUN_DIR/good"
     printf '%s\n' "$fallback" >"$RUN_DIR/fallback-slot"
     printf '%s\n' "$candidate" >"$RUN_DIR/candidate-slot"
 
-    local dev_path="" count=0
-    if [[ -n ${AURORA_VR_TRIAL_DEV:-} && -e $AURORA_VR_TRIAL_DEV ]]; then
-        dev_path=$AURORA_VR_TRIAL_DEV
-        count=1
-    elif [[ -e $DEV_TRIAL ]]; then
-        dev_path=$(readlink -f "$DEV_TRIAL")
-        count=1
+    local -a candidates=()
+    _add_trial_candidate() {
+        local p=$1 rp item
+        [[ -n $p && -e $p ]] || return 0
+        rp=$(readlink -f "$p") || return 0
+        [[ -n $rp && -e $rp ]] || return 0
+        for item in "${candidates[@]}"; do
+            [[ $item == "$rp" ]] && return 0
+        done
+        candidates+=("$rp")
+    }
+
+    if [[ -n $TRIAL_DEV_OVERRIDE ]]; then
+        _add_trial_candidate "$TRIAL_DEV_OVERRIDE"
     else
+        local blkid_line
+        while IFS= read -r blkid_line; do
+            [[ -n $blkid_line ]] || continue
+            _add_trial_candidate "$blkid_line"
+        done < <("$BLKID" -t PARTLABEL=aurora-trial -o device 2>/dev/null || true)
+
+        if [[ -e $DEV_TRIAL ]]; then
+            _add_trial_candidate "$DEV_TRIAL"
+        fi
+
         local node
         for node in "$SYS_BLOCK"/vd* "$SYS_BLOCK"/nvme*; do
             [[ -r $node/serial && $(< "$node/serial") == aurora-trial ]] || continue
-            dev_path=${AURORA_VR_DEV:-/dev}/${node##*/}
-            count=$((count + 1))
+            _add_trial_candidate "$DEV_DIR/${node##*/}"
         done
     fi
 
-    if [[ $count -ne 1 || -z $dev_path || ! -e $dev_path ]]; then
+    local count=${#candidates[@]}
+    if [[ $count -ne 1 ]]; then
         if [[ $count -gt 1 ]]; then
             echo "TRIAL fallback (duplicate trial device)"
         else
             echo "TRIAL fallback (no trial device)"
         fi
         printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"
+        umask "$old_umask"
         return 1
     fi
 
+    local dev_path=${candidates[0]}
     local base=${dev_path##*/}
     local size_path=""
     if [[ -r $SYS_CLASS_BLOCK/$base/size ]]; then
@@ -62,27 +154,31 @@ select_slot() {
     elif [[ -r $SYS_BLOCK/$base/size ]]; then
         size_path="$SYS_BLOCK/$base/size"
     fi
-    if [[ -n $size_path && $(< "$size_path") != 8 ]]; then
+    if [[ -z $size_path || $(< "$size_path") != 8 ]]; then
         echo "TRIAL fallback (trial device size != 4096 bytes)"
         printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"
+        umask "$old_umask"
         return 1
     fi
+
     local ro_path=""
     if [[ -r $SYS_CLASS_BLOCK/$base/ro ]]; then
         ro_path="$SYS_CLASS_BLOCK/$base/ro"
     elif [[ -r $SYS_BLOCK/$base/ro ]]; then
         ro_path="$SYS_BLOCK/$base/ro"
     fi
-    if [[ -n $ro_path && $(< "$ro_path") != 0 ]]; then
+    if [[ -z $ro_path || $(< "$ro_path") != 0 ]]; then
         echo "TRIAL fallback (trial device read-only)"
         printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"
+        umask "$old_umask"
         return 1
     fi
 
     local armed="$ETC_DIR/trial/armed" spent="$ETC_DIR/trial/spent" good="$ETC_DIR/trial/good"
-    [[ -f $armed && -f $spent && -f $good ]] || {
+    [[ -f $armed && ! -L $armed && -f $spent && ! -L $spent && -f $good && ! -L $good ]] || {
         echo "TRIAL fallback (missing trial templates)"
         printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"
+        umask "$old_umask"
         return 1
     }
 
@@ -90,27 +186,33 @@ select_slot() {
         printf '%s\n' "$candidate" >"$RUN_DIR/selected-slot"
         printf '%s\n' "$dev_path" >"$RUN_DIR/confirmed-device"
         echo "TRIAL confirmed"
+        umask "$old_umask"
         return 0
     fi
 
     if cmp -s -n 4096 "$armed" "$dev_path"; then
         # Consume the one-shot attempt BEFORE touching the candidate root.
         if ! dd if="$spent" of="$dev_path" bs=4096 count=1 conv=notrunc,fsync status=none || \
-           ! cmp -s -n 4096 "$spent" "$dev_path"; then
+           ! _verify_record_readback "$spent" "$dev_path"; then
             echo "TRIAL fallback (could not consume trial)"
             printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"
+            umask "$old_umask"
             return 1
         fi
         cp "$spent" "$RUN_DIR/spent"
+        chmod 0600 "$RUN_DIR/spent"
         cp "$good" "$RUN_DIR/good"
+        chmod 0600 "$RUN_DIR/good"
         printf '%s\n' "$dev_path" >"$RUN_DIR/trial-device"
         printf '%s\n' "$candidate" >"$RUN_DIR/selected-slot"
         echo "TRIAL consumed"
+        umask "$old_umask"
         return 0
     fi
 
     echo "TRIAL fallback"
     printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"
+    umask "$old_umask"
     return 1
 }
 
