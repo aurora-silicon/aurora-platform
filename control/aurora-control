@@ -113,7 +113,7 @@ def read(path):
 
 def later(name, active):
     """Say so when the next start shows less than this one."""
-    return ' until the next restart' if active and read(f'{NEXT_START}-{name}') == 'off' else ''
+    return ' Off after the next restart.' if active and read(f'{NEXT_START}-{name}') == 'off' else ''
 
 
 def privacy(value, choice=None):
@@ -143,9 +143,9 @@ def privacy(value, choice=None):
     strict = read(f'{PRIVACY}/panel_off') == 'revoke'
     if state == 'on':
         if camera:
-            print(f"Camera with a light: shown on the screen too{later('camera', camera)}.")
+            print(f"Camera with a light: shown on the screen too.{later('camera', camera)}")
         if strict:
-            print(f"Strict: recordings end when the screen goes dark{later('strict', strict)}.")
+            print(f"Strict: recordings end when the screen goes dark.{later('strict', strict)}")
     return OK
 
 

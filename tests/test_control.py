@@ -257,7 +257,7 @@ class PrivacyTest(FakeMac):
                 code, out, _ = self.privacy(name, back)
                 self.assertEqual(code, 0)
                 self.assertIn('Takes effect after a restart.', out)
-                self.assertIn('until the next restart', out)
+                self.assertIn('Off after the next restart.', out)
                 self.assertEqual((self.commands[-1][2], file.read_text(), choice.read_text()),
                                  (f'privacy-{name}-{back}', value + '\n', 'off\n'))
                 self.assertEqual(self.privacy(name)[0], 2)
