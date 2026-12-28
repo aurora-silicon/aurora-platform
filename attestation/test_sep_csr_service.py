@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
 import reference as ref
-from sep_csr_service import SepCsrVerifierService
+from sep_csr_service import SepCsrVerifierService, parse_args
 from sep_stage1 import test_verifier as tv
 from sep_stage1 import verifier as v
 
@@ -110,7 +110,16 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
     def _base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
-    def _make_submission(self, challenge_hex: str, items, *, flags=0x06, rko=0x2000000000000100, stage1_bin=None):
+    def _make_submission(
+        self,
+        challenge_hex: str,
+        items,
+        *,
+        flags=0x06,
+        rko=0x2000000000000100,
+        stage1_bin=None,
+        aon_security: int = 0x0800002F,
+    ):
         nonce = bytes.fromhex(challenge_hex)
         mbl_blob, final_digest = _build_mbl(items, flags=flags)
         slot = tv._csr_slot(digest=final_digest, flags=flags)
@@ -121,6 +130,7 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
                 tv._der_ctx(7, v.encode_der_int(rko)),
                 tv._csr_meta(tv._csr_slot(bytes(48), 0, bytes(16)), slot),
             ],
+            aon_security=aon_security,
         )
         return {
             "challenge": challenge_hex,
@@ -610,6 +620,144 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
             thread.join(timeout=2)
+
+    def test_chip_pinned_allowed_aon_security_values(self):
+        # Default policy (0x0800002f only) must reject an M2/M3-shaped 0x0000002f quote.
+        st, ch = _http_post(f"{self._base_url()}/challenge")
+        self.assertEqual(st, 200)
+        sub_2f = self._make_submission(ch["challenge"], self.golden_items, aon_security=0x0000002F)
+        st, resp = _http_post(f"{self._base_url()}/sep-csr-attest", sub_2f)
+        self.assertEqual(st, 403, resp)
+        self.assertIn("AONSecurity", resp["reason"])
+
+        # Non-default allowed_aon_security_values without expected_chip must fail closed at load.
+        bad_dir = self.root / "release_aon_bad"
+        bad_dir.mkdir()
+        for name in ("manifest.json", "publisher.pem", "release.cbor", "stage1.macho"):
+            (bad_dir / name).write_bytes((self.rel_dir / name).read_bytes())
+
+        for label, pins in (
+            ("missing_chip", {"allowed_aon_security_values": [0x0000002F]}),
+            ("empty_list", {"expected_chip": self.chip, "allowed_aon_security_values": []}),
+            ("not_list", {"expected_chip": self.chip, "allowed_aon_security_values": 0x0000002F}),
+            ("bool_entry", {"expected_chip": self.chip, "allowed_aon_security_values": [True]}),
+            ("negative_entry", {"expected_chip": self.chip, "allowed_aon_security_values": [-1]}),
+            ("overflow_entry", {"expected_chip": self.chip, "allowed_aon_security_values": [1 << 32]}),
+            ("duplicate_entry", {"expected_chip": self.chip, "allowed_aon_security_values": [0x2F, 0x2F]}),
+        ):
+            with self.subTest(case=label):
+                (bad_dir / "stage1_pins.json").write_text(json.dumps(pins))
+                with self.assertRaises(ValueError):
+                    SepCsrVerifierService(bad_dir, trust_anchors=self.trust_anchors, now=self.now)
+
+        # Chip-pinned 0x0000002f policy accepts 0x0000002f on the pinned chip and rejects 0x0800002f.
+        good_dir = self.root / "release_aon_pinned"
+        good_dir.mkdir()
+        for name in ("manifest.json", "publisher.pem", "release.cbor", "stage1.macho"):
+            (good_dir / name).write_bytes((self.rel_dir / name).read_bytes())
+        (good_dir / "stage1_pins.json").write_text(
+            json.dumps({
+                "expected_chip": self.chip,
+                "allowed_aon_security_values": [0x0000002F],
+            })
+        )
+        svc = SepCsrVerifierService(
+            good_dir,
+            trust_anchors=self.trust_anchors,
+            require_sealed_hashes_bound=True,
+            allow_expired_oic_leaf=True,
+            now=self.now,
+        )
+        ch1 = svc.issue_challenge()
+        st, resp = svc.appraise(self._make_submission(ch1["challenge"], self.golden_items, aon_security=0x0000002F))
+        self.assertEqual(st, 200, resp)
+        self.assertEqual(resp["decision"], "ACCEPT")
+
+        ch2 = svc.issue_challenge()
+        st, resp = svc.appraise(self._make_submission(ch2["challenge"], self.golden_items, aon_security=0x0800002F))
+        self.assertEqual(st, 403, resp)
+        self.assertIn("AONSecurity", resp["reason"])
+
+        # Same 0x0000002f quote rejected when stage1_pins.json pins a different chip.
+        (good_dir / "stage1_pins.json").write_text(
+            json.dumps({
+                "expected_chip": self.chip + 1,
+                "allowed_aon_security_values": [0x0000002F],
+            })
+        )
+        svc_wrong_chip = SepCsrVerifierService(
+            good_dir,
+            trust_anchors=self.trust_anchors,
+            require_sealed_hashes_bound=True,
+            allow_expired_oic_leaf=True,
+            now=self.now,
+        )
+        ch3 = svc_wrong_chip.issue_challenge()
+        st, resp = svc_wrong_chip.appraise(
+            self._make_submission(ch3["challenge"], self.golden_items, aon_security=0x0000002F)
+        )
+        self.assertEqual(st, 403, resp)
+
+    def test_cli_parse_args_and_oic_leaf_expiry_policy(self):
+        defaults = parse_args([str(self.rel_dir), "--trust-anchors", "/tmp/anchors.json"])
+        self.assertFalse(defaults.require_sealed_hashes_bound)
+        self.assertFalse(defaults.allow_expired_leaf)
+        self.assertFalse(defaults.allow_expired_oic_leaf)
+
+        explicit = parse_args([
+            str(self.rel_dir),
+            "--trust-anchors", "/tmp/anchors.json",
+            "--host", "127.0.0.1",
+            "--port", "9090",
+            "--require-sealed-hashes-bound",
+            "--allow-expired-leaf",
+            "--allow-expired-oic-leaf",
+        ])
+        self.assertTrue(explicit.require_sealed_hashes_bound)
+        self.assertTrue(explicit.allow_expired_leaf)
+        self.assertTrue(explicit.allow_expired_oic_leaf)
+        self.assertEqual(explicit.port, 9090)
+
+        # Fixture OIC leaf is expired at self.now; CLI defaults must reject fail-closed.
+        strict_svc = SepCsrVerifierService(
+            self.rel_dir,
+            trust_anchors=self.trust_anchors,
+            require_sealed_hashes_bound=defaults.require_sealed_hashes_bound,
+            allow_expired_leaf=defaults.allow_expired_leaf,
+            allow_expired_oic_leaf=defaults.allow_expired_oic_leaf,
+            now=self.now,
+        )
+        ch_strict = strict_svc.issue_challenge()
+        st, resp = strict_svc.appraise(self._make_submission(ch_strict["challenge"], self.golden_items))
+        self.assertEqual(st, 403, resp)
+
+        # Passing --allow-expired-oic-leaf accepts while keeping Sub CA validity enforced.
+        oic_svc = SepCsrVerifierService(
+            self.rel_dir,
+            trust_anchors=self.trust_anchors,
+            require_sealed_hashes_bound=explicit.require_sealed_hashes_bound,
+            allow_expired_leaf=defaults.allow_expired_leaf,
+            allow_expired_oic_leaf=explicit.allow_expired_oic_leaf,
+            now=self.now,
+        )
+        ch_ok = oic_svc.issue_challenge()
+        st, resp = oic_svc.appraise(self._make_submission(ch_ok["challenge"], self.golden_items))
+        self.assertEqual(st, 200, resp)
+        self.assertEqual(resp["decision"], "ACCEPT")
+
+        # Even with --allow-expired-oic-leaf and --allow-expired-leaf, an expired Sub CA must REJECT.
+        far_future = self.now + tv.datetime.timedelta(days=3650)
+        subca_expired_svc = SepCsrVerifierService(
+            self.rel_dir,
+            trust_anchors=self.trust_anchors,
+            require_sealed_hashes_bound=explicit.require_sealed_hashes_bound,
+            allow_expired_leaf=explicit.allow_expired_leaf,
+            allow_expired_oic_leaf=explicit.allow_expired_oic_leaf,
+            now=far_future,
+        )
+        ch_subca = subca_expired_svc.issue_challenge()
+        st, resp = subca_expired_svc.appraise(self._make_submission(ch_subca["challenge"], self.golden_items))
+        self.assertEqual(st, 403, resp)
 
 
 if __name__ == "__main__":

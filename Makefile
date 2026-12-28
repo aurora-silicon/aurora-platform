@@ -159,6 +159,12 @@ install-memory:
 	install -Dm644 memory/aurora-zram-8gb.conf $(DESTDIR)$(LIBDIR)/systemd/system/systemd-zram-setup@zram0.service.d/50-aurora-zram-8gb.conf
 	install -Dm644 memory/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-memory/README.md
 
+# Optional, not part of install or install-memory (arch-specific binary):
+# Dynamic swapfile manager and macOS-style memory pressure daemon
+# (memory/pager/README.md).
+install-memory-pager:
+	$(MAKE) -C memory/pager install DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" LIBDIR="$(LIBDIR)" SYSCONFDIR="$(SYSCONFDIR)"$(if $(BUILDDIR), BUILDDIR="$(BUILDDIR)")
+
 # Optional, not part of install: Thunderbolt/USB4 NVIDIA eGPU bring-up and
 # session environment selection (egpu/README.md). Packaged opt-in so default
 # images without the NVIDIA stack do not blacklist nouveau.

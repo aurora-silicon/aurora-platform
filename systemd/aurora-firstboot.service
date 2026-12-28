@@ -1,7 +1,7 @@
 [Unit]
 Description=Aurora first-boot setup
 # Retry an unfinished initrd rebuild independently of owner setup.
-# aurora.firstboot=text starts the recovery wizard while there is no owner.
+# aurora.firstboot=text starts the recovery wizard while nobody can sign in.
 ConditionPathExists=|/var/lib/aurora/firstboot/pending
 ConditionPathExists=|/var/lib/aurora/firstboot/ids-changed
 ConditionKernelCommandLine=|aurora.firstboot=text

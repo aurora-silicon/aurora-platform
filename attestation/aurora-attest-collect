@@ -51,13 +51,15 @@ def _iowr(magic: int, nr: int, size: int) -> int:
     )
 
 
-# ---- /dev/aurora-attest ABI (monitor binding v1, magic 0xB2) ----
+# ---- /dev/aurora-attest ABI (monitor binding v1, magic 0xB9) ----
 
 AURORA_ATTEST_ABI_VERSION = 1
 AURORA_ATTEST_NONCE_LEN = 32
 AURORA_ATTEST_TPMS_MAX = 512
 AURORA_ATTEST_SIG_MAX = 72
 AURORA_ATTEST_DEVICE_MAX = 65536
+AURORA_ATTEST_AK_SPKI_MAX = 256
+AURORA_ATTEST_INFO_F_AK_SPKI = 1 << 0
 AURORA_ATTEST_BUNDLE_HDR = 12
 AURORA_ATTEST_BUNDLE_MAX = (
     AURORA_ATTEST_BUNDLE_HDR + AURORA_ATTEST_TPMS_MAX + AURORA_ATTEST_SIG_MAX + AURORA_ATTEST_DEVICE_MAX
@@ -91,10 +93,13 @@ class AuroraAttestReq(ctypes.Structure):
         ("device_ptr", ctypes.c_uint64),
         ("device_cap", ctypes.c_uint32),
         ("device_len", ctypes.c_uint32),
+        ("ak_spki_ptr", ctypes.c_uint64),
+        ("ak_spki_cap", ctypes.c_uint32),
+        ("ak_spki_len", ctypes.c_uint32),
     ]
 
 
-AURORA_ATTEST_IOC_MAGIC = 0xB2
+AURORA_ATTEST_IOC_MAGIC = 0xB9
 AURORA_ATTEST_IOC_INFO = _ior(AURORA_ATTEST_IOC_MAGIC, 0x01, ctypes.sizeof(AuroraAttestInfo))
 AURORA_ATTEST_IOC_COLLECT = _iowr(AURORA_ATTEST_IOC_MAGIC, 0x02, ctypes.sizeof(AuroraAttestReq))
 
@@ -405,12 +410,13 @@ def collect_monitor_attest(
                 "errno": exc.errno,
                 "errno_name": errno.errorcode.get(exc.errno, str(exc.errno)),
             }
-        if info.version != AURORA_ATTEST_ABI_VERSION or info.flags != 0:
+        if info.version != AURORA_ATTEST_ABI_VERSION or (info.flags & ~AURORA_ATTEST_INFO_F_AK_SPKI) != 0:
             raise RuntimeError(f"unsupported monitor ABI v{info.version} flags={info.flags:#x}")
 
         tpms_buf = (ctypes.c_uint8 * AURORA_ATTEST_TPMS_MAX)()
         sig_buf = (ctypes.c_uint8 * AURORA_ATTEST_SIG_MAX)()
         dev_buf = (ctypes.c_uint8 * AURORA_ATTEST_DEVICE_MAX)()
+        ak_spki_buf = (ctypes.c_uint8 * AURORA_ATTEST_AK_SPKI_MAX)()
 
         req = AuroraAttestReq()
         for idx, b in enumerate(nonce):
@@ -421,6 +427,8 @@ def collect_monitor_attest(
         req.sig_cap = AURORA_ATTEST_SIG_MAX
         req.device_ptr = ctypes.addressof(dev_buf)
         req.device_cap = AURORA_ATTEST_DEVICE_MAX
+        req.ak_spki_ptr = ctypes.addressof(ak_spki_buf)
+        req.ak_spki_cap = AURORA_ATTEST_AK_SPKI_MAX
 
         try:
             ioctl_fn(fd, AURORA_ATTEST_IOC_COLLECT, req)
@@ -446,9 +454,14 @@ def collect_monitor_attest(
             raise ValueError(
                 f"returned device_len {req.device_len} exceeds cap {AURORA_ATTEST_DEVICE_MAX}"
             )
+        if req.ak_spki_len > AURORA_ATTEST_AK_SPKI_MAX:
+            raise ValueError(
+                f"returned ak_spki_len {req.ak_spki_len} exceeds cap {AURORA_ATTEST_AK_SPKI_MAX}"
+            )
         tpms = bytes(tpms_buf[: req.tpms_len])
         sig = bytes(sig_buf[: req.sig_len])
         dev_cert = bytes(dev_buf[: req.device_len])
+        ak_spki = bytes(ak_spki_buf[: req.ak_spki_len])
 
         parsed_quote = parse_tpms_quote(tpms, expected_nonce=nonce)
         parsed_sig = validate_tpmt_ecdsa_sig(sig)
@@ -459,6 +472,7 @@ def collect_monitor_attest(
                 "version": info.version,
                 "page_size": info.page_size,
                 "max_bundle": info.max_bundle,
+                "flags": info.flags,
             },
             "collected": True,
             "tpms_len": len(tpms),
@@ -469,12 +483,20 @@ def collect_monitor_attest(
             "pcr_digest": parsed_quote["pcr_digest_hex"],
             "sig_scheme": parsed_sig,
         }
-        if ak_spki_der is not None:
-            out["binding_d"] = compute_binding_d(nonce, ak_spki_der, parsed_quote["pcr_digest"]).hex()
+        effective_ak_spki = ak_spki_der if ak_spki_der is not None else (ak_spki if ak_spki else None)
+        if ak_spki:
+            out["ak_spki_len"] = len(ak_spki)
+            out["ak_spki_sha256"] = hashlib.sha256(ak_spki).hexdigest()
+        if effective_ak_spki is not None:
+            out["binding_d"] = compute_binding_d(
+                nonce, effective_ak_spki, parsed_quote["pcr_digest"]
+            ).hex()
         if include_blobs:
             out["tpms_b64"] = base64.b64encode(tpms).decode("ascii")
             out["sig_b64"] = base64.b64encode(sig).decode("ascii")
             out["device_cert_b64"] = base64.b64encode(dev_cert).decode("ascii")
+            if ak_spki:
+                out["ak_spki_b64"] = base64.b64encode(ak_spki).decode("ascii")
         return out
     finally:
         os.close(fd)

@@ -373,6 +373,26 @@ aurora_sep_open() {
   omarchy_mac_encrypt_point_sysroot
 }
 
+# Name a keyboard other than US in the prompt: the characters are not shown, and
+# the start files may have got another keyboard with the last update.
+aurora_unlock_prompt() {
+  # Plain bash: the start image has only the tools the hooks name.
+  local file key value layout=''
+  for file in "${AURORA_DEBIAN_KEYBOARD:-/etc/default/keyboard}" "${AURORA_VCONSOLE_CONF:-/etc/vconsole.conf}"; do
+    [[ -f $file && -z $layout ]] || continue
+    while IFS='=' read -r key value || [[ -n $key ]]; do
+      [[ $key != XKBLAYOUT ]] || layout=$value
+    done < "$file"
+    layout=${layout//[\"\']/}
+  done
+  layout=${layout%%,*}
+  if [[ $layout =~ ^[a-z]{2,8}$ && $layout != us ]]; then
+    printf 'Unlock Aurora root (%s keyboard):\n' "$layout"
+  else
+    printf 'Unlock Aurora root:\n'
+  fi
+}
+
 omarchy_mac_encrypt_open_continue() {
   if [[ $STATE_PHASE == encrypted ]]; then
     omarchy_mac_encrypt_require_key
@@ -396,7 +416,7 @@ omarchy_mac_encrypt_open_continue() {
   fi
   for attempt in 1 2 3; do
     # Do not cache answers until cryptsetup has verified them.
-    answer=$(systemd-ask-password --timeout=0 --id=aurora-root 'Unlock Aurora root:') || return 1
+    answer=$(systemd-ask-password --timeout=0 --id=aurora-root "$(aurora_unlock_prompt)") || return 1
     if printf '%s' "$answer" | cryptsetup open --allow-discards --key-file=- "$ROOT_DEV" root ||
        { aurora_recovery_form "$answer" && printf '%s' "$AURORA_RECOVERY_FORM" | cryptsetup open --allow-discards --key-file=- "$ROOT_DEV" root; }; then
       # A normalized recovery key is for disk recovery only.

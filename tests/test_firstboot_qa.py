@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import shutil
@@ -13,6 +14,7 @@ import unittest
 
 from qa.firstboot.assertions import evaluate_boot_report, is_ppm_nonblank
 from qa.firstboot.cli import format_matrix_markdown
+from qa.firstboot.new_images import last_check, pick_new
 from qa.firstboot.overlay import COLLECTOR_SH, INITRD_ATTACH_SH, STAGE_UNIT, build_newc_cpio, build_qa_overlay_cpio
 from qa.firstboot.payload import (
     catalog_path,
@@ -24,6 +26,47 @@ from qa.firstboot.payload import (
     render_install_ids,
     tag_from_catalog,
 )
+
+
+class NewImagesTests(unittest.TestCase):
+    """The scheduled VM check must not miss an image and not test old or odd ones."""
+
+    NOW = datetime(2026, 12, 23, 12, tzinfo=timezone.utc)
+
+    def test_newest_published_image_per_profile(self) -> None:
+        repo = "aurora-silicon/debian-aurora"
+        rel = lambda tag, at, draft=False: {"tagName": tag, "publishedAt": at, "isDraft": draft}
+        releases = {repo: [
+            rel("payload-debian-kde-9", "2026-12-23T08:00:00Z"),
+            rel("payload-debian-kde-10", "2026-12-23T09:00:00Z"),
+            rel("payload-debian-gnome-11", "2026-12-22T09:00:00Z"),  # before the last check
+            rel("payload-debian-minimal-12", None, draft=True),
+            rel("payload-debian-minimal-$(id)", "2026-12-23T09:00:00Z"),
+            rel("payload-debian-minimal-edge-13", "2026-12-23T09:00:00Z"),
+        ]}
+        self.assertEqual(
+            pick_new(releases, datetime(2026, 12, 23, tzinfo=timezone.utc)),
+            [{"profile": "debian-kde", "repo": repo, "tag": "payload-debian-kde-10"}],
+        )
+
+    def _last(self, runs: list[dict], jobs: dict[int, list[dict]]) -> datetime:
+        from unittest import mock
+
+        def answer(_api: str, path: str):
+            if "/jobs" in path:
+                return {"jobs": jobs[int(path.split("/runs/")[1].split("/")[0])]}
+            return {"workflow_runs": runs}
+
+        with mock.patch("qa.firstboot.new_images.gh_json", answer):
+            return last_check("o/r", "w.yml", self.NOW)
+
+    def test_a_run_that_read_no_list_leaves_no_gap(self) -> None:
+        runs = [{"id": 2, "created_at": "2026-12-23T10:00:00Z"}, {"id": 1, "created_at": "2026-12-23T08:00:00Z"}]
+        jobs = {2: [{"name": "find", "conclusion": "failure"}], 1: [{"name": "find", "conclusion": "success"}]}
+        self.assertEqual(self._last(runs, jobs), datetime(2026, 12, 23, 8, tzinfo=timezone.utc))
+
+    def test_first_run_looks_back_three_days(self) -> None:
+        self.assertEqual(self._last([], {}), self.NOW - timedelta(days=3))
 
 
 class BootSafetyTests(unittest.TestCase):
@@ -291,10 +334,99 @@ class TopbarTests(unittest.TestCase):
         self.assertFalse(self._boot(None).passed)
         self.assertTrue(self._boot(None, required=False).passed)
 
+    def test_collector_saves_cpuinfo_and_sound_cards(self) -> None:
+        # Neo rows report hidden SME and the sound cards from the QA boot itself.
+        self.assertIn('cp /proc/cpuinfo "$OUT_DIR/cpuinfo.txt"', COLLECTOR_SH)
+        self.assertIn('cp /proc/asound/cards "$OUT_DIR/asound-cards.txt"', COLLECTOR_SH)
+
     def test_collector_checks_every_shell_and_a_new_user(self) -> None:
         for needle in ("org.gnome.Shell.Extensions.GetExtensionInfo", "--mode=", "GNOME_SHELL_SESSION_MODE",
-                       "enabled-extensions", "disable-user-extensions", '"topbar": {'):
+                       "enabled-extensions", "disable-user-extensions", '"topbar": {',
+                       # NixOS names its GSettings defaults here; without it they read as empty.
+                       "(NIX_)?GSETTINGS_"):
             self.assertIn(needle, COLLECTOR_SH)
+
+
+class RestartSpacingTests(unittest.TestCase):
+    """B13: at most 3 restarts in 10 min on M4 Pro/Max and M5 Pro."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = {k: os.environ.get(k) for k in ("AURORA_QA_STATE_DIR", "AURORA_QA_RESTART_SPACING")}
+        os.environ["AURORA_QA_STATE_DIR"] = self.tmp.name
+        os.environ.pop("AURORA_QA_RESTART_SPACING", None)
+
+    def tearDown(self) -> None:
+        for k, v in self.env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def test_spaced_socs_only_unless_overridden(self) -> None:
+        from qa.firstboot.hw_runner import RESTART_SPACING_SECONDS, restart_spacing_for
+
+        self.assertGreater(RESTART_SPACING_SECONDS, 600)
+        for soc in ("t6040", "t6041", "t6050", "t6051"):
+            self.assertEqual(restart_spacing_for(soc), RESTART_SPACING_SECONDS)
+        self.assertEqual(restart_spacing_for("t8112"), 0)
+        os.environ["AURORA_QA_RESTART_SPACING"] = "120"
+        self.assertEqual(restart_spacing_for("t8112"), 120)
+
+    def test_wait_counts_from_the_last_restart_across_rows(self) -> None:
+        from qa.firstboot.hw_runner import record_restart, restart_wait_seconds
+
+        self.assertEqual(restart_wait_seconds("mac", 630, now=1000.0), 0.0)
+        record_restart("mac", now=1000.0)
+        self.assertEqual(restart_wait_seconds("mac", 630, now=1100.0), 530.0)
+        self.assertEqual(restart_wait_seconds("mac", 630, now=1700.0), 0.0)
+        self.assertEqual(restart_wait_seconds("mac", 0, now=1100.0), 0.0)
+        self.assertEqual(restart_wait_seconds("other", 630, now=1100.0), 0.0)
+        # A clock step backwards never means more than one spacing of waiting.
+        self.assertEqual(restart_wait_seconds("mac", 630, now=0.0), 630.0)
+
+    def test_two_runner_restarts_plus_guest_restarts_stay_three_in_ten_minutes(self) -> None:
+        from qa.firstboot.hw_runner import RESTART_SPACING_SECONDS as gap
+
+        # Runner restarts at 0, gap, 2*gap...; each guest restart follows ~90 s later.
+        restarts = sorted([i * gap for i in range(4)] + [i * gap + 90 for i in range(4)])
+        worst = max(sum(1 for t in restarts if s <= t < s + 600) for s in restarts)
+        self.assertLessEqual(worst, 3)
+
+    def _boot_after_wait(self, after_wait: str) -> tuple[list[str], str]:
+        from unittest import mock
+        from qa.firstboot import hw_runner as hw
+
+        hw.record_restart("mac", now=1000.0)
+        steps: list[str] = []
+
+        def ssh(_host, cmd, **_kw):
+            check = "boot_id=$(cat" in cmd
+            steps.append("check" if check else "arm" if "aura-try" in cmd else "reboot" if "reboot" in cmd else "other")
+            return mock.Mock(stdout=after_wait if check else "", returncode=0)
+
+        with (mock.patch.object(hw, "_ssh", ssh), mock.patch.object(hw, "_scp_to"),
+              mock.patch.object(hw, "_disarm_trial", return_value={}),
+              mock.patch.object(hw, "_wait_return_to_production", return_value={}),
+              mock.patch.object(hw.time, "time", return_value=1100.0),
+              mock.patch.object(hw.time, "sleep", side_effect=lambda s: steps.append(f"sleep {s:.0f}"))):
+            try:
+                hw._stage_and_oneshot_boot(
+                    host="mac", run_id="r", boot_num=1, kernel_local=Path("k"), initrd_local=Path("i"), cmdline="c",
+                    prev_boot_id="old", expect_uname="u", budget=100, stage2_slot="s", stage2_sha="0",
+                    restart_spacing=630)
+            except hw.BootSafetyRefusal as err:
+                return steps, str(err)
+        return steps, ""
+
+    def test_waits_and_checks_the_mac_again_before_arming(self) -> None:
+        self.assertEqual(self._boot_after_wait("boot_id=old\n"),
+                         (["other", "sleep 530", "check", "arm", "reboot"], ""))
+        for state, why in (("boot_id=new\n", "restarted during"), ("boot_id=old\nbusy=dnf\n", "dnf started")):
+            steps, err = self._boot_after_wait(state)
+            self.assertEqual(steps, ["other", "sleep 530", "check"])
+            self.assertIn(why, err)
 
 
 class DefaultBootEntryTests(unittest.TestCase):
@@ -1233,6 +1365,71 @@ class WorkflowProfilesTests(unittest.TestCase):
         block = text.split("workflow_dispatch:", 1)[1].split("options:", 1)[1].split("default:", 1)[0]
         options = [line.strip()[2:] for line in block.splitlines() if line.strip().startswith("- ")]
         self.assertEqual(sorted(options), sorted(KNOWN_PROFILES))
+
+
+class Stage2DeviceTreeTests(unittest.TestCase):
+    """M2 Pro/Max/Ultra stop in Stage 2 without the SEP DART's window (aura#956)."""
+
+    GOOD = "apple,dma-range = /bits/ 64 <0x4000 0xffff0000>; apple,dma-offset = /bits/ 64 <0x10000000000>;"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not shutil.which("dtc"):
+            raise unittest.SkipTest("dtc not installed")
+
+    def _tree(self, board: str, soc: str, dart: str, window: str = "", handoff: bool = True) -> bytes:
+        marker = "aurora,sep-handoff-version = <1>;" if handoff else ""
+        dts = f"""/dts-v1/;
+        / {{ compatible = "apple,{board}", "apple,{soc}", "apple,arm-platform"; #address-cells = <1>; #size-cells = <1>;
+            sep_dart: iommu@1000 {{ compatible = {dart}; reg = <0x1000 0x1000>; #iommu-cells = <1>; {window} }};
+            sep@2000 {{ compatible = "apple,sep"; reg = <0x2000 0x1000>; iommus = <&sep_dart 0>; {marker} }};
+        }};"""
+        return subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb"], input=dts.encode(),
+                              capture_output=True, check=True).stdout
+
+    def _t602x(self, window: str) -> list[bytes]:
+        from qa.firstboot.stage2_dt import T602X_BOARDS
+
+        return [self._tree(b.removeprefix("apple,"), "t6021", '"apple,t6020-dart", "apple,t8110-dart"', window)
+                for b in T602X_BOARDS]
+
+    def _check(self, trees: list[bytes]) -> dict:
+        from qa.firstboot.stage2_dt import check_payload
+
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "m1n1").mkdir()
+            (Path(td) / "m1n1/boot.bin").write_bytes(b"aura" * 99 + b"\xd0\x0d\xfe\xedjunk" + b"\0\0".join(trees) + b"tail")
+            return check_payload(Path(td))
+
+    def test_t602x_needs_the_sep_window(self) -> None:
+        self.assertEqual(self._check(self._t602x(self.GOOD)), {"passed": True, "failures": []})
+        for window in ("", self.GOOD.replace("0x4000 ", "0x10000004000 "), self.GOOD.split(";")[0] + ";"):
+            res = self._check(self._t602x(window))
+            self.assertFalse(res["passed"], window)
+            self.assertIn("j414c", res["failures"][0])
+            self.assertIn("j180d", res["failures"][0])
+
+    def test_other_chips(self) -> None:
+        base = self._t602x(self.GOOD)
+        second = '"apple,t9999-dart", "apple,t8110-dart"'
+        self.assertTrue(self._check([*base, self._tree("j313", "t8103", '"apple,t8103-dart"')])["passed"])
+        self.assertTrue(self._check([*base, self._tree("j575d", "t6032", second)])["passed"])
+        self.assertTrue(self._check([*base, self._tree("j999", "t9999", second, handoff=False)])["passed"])
+        res = self._check([*base, self._tree("j999", "t9999", second)])
+        self.assertEqual(res["failures"], ["no DMA window for the SEP: j999"])
+
+    def test_missing_boards_and_image_fail(self) -> None:
+        from qa.firstboot.stage2_dt import check_payload
+
+        self.assertEqual(self._check(self._t602x(self.GOOD)[1:])["failures"], ["no device tree in Stage 2: j180d"])
+        with tempfile.TemporaryDirectory() as td:
+            self.assertFalse(check_payload(Path(td))["passed"])
+
+    def test_receipt_names_the_stage2_failure(self) -> None:
+        from qa.firstboot.receipt import _failure_note
+
+        phases = {"stage2_device_trees": {"failures": ["no DMA window"]}, "boot1": {"failures": ["later"]}}
+        self.assertEqual(_failure_note({"phases": phases}), "no DMA window")
 
 
 class HardwareSshResilienceTests(unittest.TestCase):

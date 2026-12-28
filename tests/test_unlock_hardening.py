@@ -164,8 +164,10 @@ class KeyboardTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('dracut --regenerate-all --force', (temporary / 'log').read_text())
 
-    def rebuild_case(self, before, now, *, debian=False, carried=True, dracut='copy', action='prompt_follows_keyboard certain'):
-        """What happens to an initrd built with the settings `before` when the system has `now`."""
+    def rebuild_case(self, before, now, *, debian=False, carried=True, dracut='copy', reading=':',
+                     action='prompt_follows_keyboard certain'):
+        """What happens to an initrd built with the settings `before` when the system has `now`.
+        `reading` runs each time after the settings in the initrd were read."""
         with tempfile.TemporaryDirectory() as temporary:
             temporary = Path(temporary)
             (temporary / 'boot').mkdir()
@@ -180,7 +182,7 @@ class KeyboardTests(unittest.TestCase):
             copy = f'cp {temporary}/{source} {temporary}/carried' if dracut == 'copy' else dracut
             listing = f'echo "-rw-r--r-- 1 root root 9 Dec 24 {name}"' if carried else 'echo "usr/bin/plymouth"'
             stubs = f'''flock() {{ :; }}
-                lsinitrd() {{ if [[ ${{2:-}} == -f ]]; then [[ $3 == {name} ]] && cat {temporary}/carried; else {listing}; fi; }}
+                lsinitrd() {{ if [[ ${{2:-}} == -f ]]; then [[ $3 == {name} ]] && cat {temporary}/carried; {reading}; else {listing}; fi; }}
                 dracut() {{ echo "dracut $*" >> {temporary}/log; {copy}; }}'''
             result = self.run_keyboard(temporary, action, vconsole='KEYMAP=us\n' if debian else now, extra=stubs)
             log = (temporary / 'log').read_text() if (temporary / 'log').exists() else ''
@@ -209,6 +211,47 @@ class KeyboardTests(unittest.TestCase):
                 status, did, log = self.rebuild_case('KEYMAP=us\n', 'KEYMAP=de\n', dracut=dracut)
                 self.assertEqual((status, did), (1, True), log)
                 self.assertIn('still uses the previous one', log)
+                self.assertEqual(log.count('dracut '), 1 if dracut == 'return 1' else 3, log)
+
+    # The file and the initrd, as a dracut() or lsinitrd() below sees them.
+    COPY = 'cp "$AURORA_DEBIAN_KEYBOARD" "$AURORA_RUN_DIR/carried"'
+    GERMAN = """echo 'XKBLAYOUT="de"' > "$AURORA_DEBIAN_KEYBOARD\""""
+    US, BOTH = 'XKBLAYOUT="us"\n', 'XKBLAYOUT="us,de"\nXKBVARIANT=","\n'
+
+    def test_a_change_during_the_rebuild_is_followed(self):
+        # GNOME Settings: German is added, and US is removed when dracut has already copied the file.
+        status, _, log = self.rebuild_case(self.US, self.BOTH, debian=True, dracut=f'{self.COPY}; {self.GERMAN}')
+        self.assertEqual((status, log.count('dracut ')), (0, 2), log)
+        self.assertNotIn('warn:', log)
+
+    def test_a_change_while_the_initrds_are_read_is_followed(self):
+        once = f'[[ -e $AURORA_RUN_DIR/once ]] || {{ : > "$AURORA_RUN_DIR/once"; {self.GERMAN}; }}'
+        status, _, log = self.rebuild_case(self.BOTH, self.BOTH, debian=True, reading=once)
+        self.assertEqual((status, log.count('dracut ')), (0, 1), log)
+
+    def test_a_change_there_and_back_is_followed(self):
+        # The initrd gets the keyboard in between, and then the file is as it was when the rebuild started.
+        between = f"""[[ -e $AURORA_RUN_DIR/once ]] || {{ : > "$AURORA_RUN_DIR/once"; cp "$AURORA_DEBIAN_KEYBOARD" "$AURORA_RUN_DIR/first"
+            {self.GERMAN}; {self.COPY}; cp "$AURORA_RUN_DIR/first" "$AURORA_DEBIAN_KEYBOARD"; return 0; }}; {self.COPY}"""
+        status, _, log = self.rebuild_case(self.US, self.BOTH, debian=True, dracut=between)
+        self.assertEqual((status, log.count('dracut ')), (0, 2), log)
+
+    def test_debians_second_write_for_one_change_is_no_failure(self):
+        # keyboard-configuration adds the key that switches between two layouts.
+        options = """echo 'XKBOPTIONS="grp:lalt_lshift_toggle"' >> "$AURORA_DEBIAN_KEYBOARD\""""
+        status, _, log = self.rebuild_case(self.US, self.BOTH, debian=True, dracut=f'{options}; {self.COPY}')
+        self.assertEqual((status, log.count('dracut ')), (0, 1), log)
+        self.assertNotIn('warn:', log)
+
+    def test_a_file_that_never_settles_ends_after_three_rebuilds(self):
+        # Then the prompt still has another keyboard, and the rekey keeps the temporary key.
+        restless = """echo >> "$AURORA_RUN_DIR/n"; echo "XKBLAYOUT=x$(grep -c '' "$AURORA_RUN_DIR/n")" > "$AURORA_DEBIAN_KEYBOARD\""""
+        for name, dracut, reading, rebuilds in (('changed by each rebuild', f'{self.COPY}; {restless}', ':', 3),
+                                                ('changed by each look', self.COPY, restless, 2)):
+            with self.subTest(name):
+                status, _, log = self.rebuild_case(self.US, self.BOTH, debian=True, dracut=dracut, reading=reading)
+                self.assertEqual((status, log.count('dracut ')), (1, rebuilds), log)
+                self.assertIn('still uses the previous one', log)
 
     def test_an_initrd_without_keyboard_settings_does_not_block(self):
         status, did, log = self.rebuild_case('', 'XKBLAYOUT="de"\n', debian=True, carried=False)
@@ -224,6 +267,27 @@ class KeyboardTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 log = Path(temporary) / 'log'
                 self.assertEqual('dracut' in (log.read_text() if log.exists() else ''), rebuilt)
+
+    def test_the_prompt_names_a_keyboard_other_than_us(self):
+        script = (ROOT / 'libexec/aurora-initrd-root').read_text()
+        prompt = script[script.index('aurora_unlock_prompt() {'):script.index('omarchy_mac_encrypt_open_continue() {')]
+        self.assertIn('--id=aurora-root "$(aurora_unlock_prompt)"', script)
+        plain = 'Unlock Aurora root:\n'
+        for keyboard, vconsole, expected in (
+                ('XKBLAYOUT="de"\n', 'KEYMAP=us\n', 'Unlock Aurora root (de keyboard):\n'),
+                ('XKBLAYOUT="us"\n', None, plain), (None, 'KEYMAP=de\nXKBLAYOUT=de,us\n', 'Unlock Aurora root (de keyboard):\n'),
+                (None, 'KEYMAP=us\n', plain), (None, None, plain), ('XKBLAYOUT="$(reboot)"\n', None, plain)):
+            with self.subTest(keyboard=keyboard, vconsole=vconsole), tempfile.TemporaryDirectory() as temporary:
+                for name, text in (('keyboard', keyboard), ('vconsole.conf', vconsole)):
+                    if text is not None:
+                        (Path(temporary) / name).write_text(text)
+                result = subprocess.run(['bash', '-c', f"""
+                    set -euo pipefail
+                    AURORA_DEBIAN_KEYBOARD={temporary}/keyboard; AURORA_VCONSOLE_CONF={temporary}/vconsole.conf
+                    PATH=/nonexistent  # Debian's start image has no tail, for one
+                    {prompt}
+                    aurora_unlock_prompt"""], capture_output=True, text=True)
+                self.assertEqual((result.stdout, result.returncode), (expected, 0), result.stderr)
 
     def test_debian_does_not_ask_localed(self):
         with tempfile.TemporaryDirectory() as temporary:

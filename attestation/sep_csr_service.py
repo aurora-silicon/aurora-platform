@@ -88,6 +88,7 @@ class SepCsrVerifierService:
             "expected_chip",
             "expected_bord",
             "expected_event_log_digest",
+            "allowed_aon_security_values",
             "extra_components",
         }
         unknown_keys = set(raw_pins) - allowed_pin_keys
@@ -106,6 +107,24 @@ class SepCsrVerifierService:
                 if int_key == "expected_ecid":
                     require(val > 0, "expected_ecid must be positive")
                 self.verify_pins[int_key] = val
+        if "allowed_aon_security_values" in raw_pins:
+            raw_aon = raw_pins["allowed_aon_security_values"]
+            require(
+                isinstance(raw_aon, list) and len(raw_aon) > 0,
+                "allowed_aon_security_values must be a non-empty list",
+            )
+            require(
+                all(type(val) is int and 0 <= val <= 0xFFFFFFFF for val in raw_aon),
+                "bad allowed_aon_security_values entry",
+            )
+            aon_set = frozenset(raw_aon)
+            require(len(aon_set) == len(raw_aon), "duplicate allowed_aon_security_values entry")
+            if aon_set - sep_verifier.DEFAULT_ALLOWED_AON_SECURITY_VALUES:
+                require(
+                    "expected_chip" in self.verify_pins,
+                    "non-default allowed_aon_security_values requires expected_chip",
+                )
+            self.verify_pins["allowed_aon_security_values"] = aon_set
 
         extra_pins = raw_pins.get("extra_components", {})
         require(isinstance(extra_pins, dict), "extra_components must be an object")
@@ -304,18 +323,34 @@ class SepCsrVerifierService:
         return [data]
 
 
-def main():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("release_dir", type=Path)
     p.add_argument("--trust-anchors", type=Path, required=True)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8089)
     p.add_argument("--require-sealed-hashes-bound", action="store_true")
-    args = p.parse_args()
+    p.add_argument(
+        "--allow-expired-leaf",
+        action="store_true",
+        help="Allow expired device leaf certificate (Sub CA validity still enforced)",
+    )
+    p.add_argument(
+        "--allow-expired-oic-leaf",
+        action="store_true",
+        help="Allow expired LocalPolicy OIC leaf certificate (Sub CA validity still enforced)",
+    )
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
     svc = SepCsrVerifierService(
         args.release_dir,
         trust_anchors_path=args.trust_anchors,
         require_sealed_hashes_bound=args.require_sealed_hashes_bound,
+        allow_expired_leaf=args.allow_expired_leaf,
+        allow_expired_oic_leaf=args.allow_expired_oic_leaf,
     )
     with make_server(args.host, args.port, svc.app) as httpd:
         httpd.serve_forever()

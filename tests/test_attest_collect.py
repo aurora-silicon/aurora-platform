@@ -59,7 +59,10 @@ def _make_sig(r_len: int = 32, s_len: int = 32) -> bytes:
 class AttestCollectTests(unittest.TestCase):
     def test_abi_struct_sizes_and_ioctls(self):
         self.assertEqual(ctypes.sizeof(COL.AuroraAttestInfo), 16)
-        self.assertEqual(ctypes.sizeof(COL.AuroraAttestReq), 88)
+        self.assertEqual(ctypes.sizeof(COL.AuroraAttestReq), 104)
+        self.assertEqual(COL.AURORA_ATTEST_IOC_MAGIC, 0xB9)
+        self.assertEqual(COL.AURORA_ATTEST_IOC_INFO, COL._ior(0xB9, 0x01, 16))
+        self.assertEqual(COL.AURORA_ATTEST_IOC_COLLECT, COL._iowr(0xB9, 0x02, 104))
         self.assertEqual(ctypes.sizeof(COL.SepKeyInfo), 16)
         self.assertEqual(ctypes.sizeof(COL.SepSyskeyPub), 152)
         self.assertEqual(ctypes.sizeof(COL.SepSyskeyCert), 16352)
@@ -154,6 +157,33 @@ class AttestCollectTests(unittest.TestCase):
                 return 0
             raise AssertionError(f"unexpected ioctl {req_code:#x}")
 
+        def fake_ioctl_ak_spki(fd, req_code, arg):
+            if req_code == COL.AURORA_ATTEST_IOC_INFO:
+                arg.version = 1
+                arg.page_size = 16384
+                arg.max_bundle = COL.AURORA_ATTEST_BUNDLE_MAX
+                arg.flags = COL.AURORA_ATTEST_INFO_F_AK_SPKI
+                return 0
+            if req_code == COL.AURORA_ATTEST_IOC_COLLECT:
+                ctypes.memmove(arg.tpms_ptr, tpms, len(tpms))
+                arg.tpms_len = len(tpms)
+                ctypes.memmove(arg.sig_ptr, sig, len(sig))
+                arg.sig_len = len(sig)
+                ctypes.memmove(arg.device_ptr, dev, len(dev))
+                arg.device_len = len(dev)
+                self.assertEqual(arg.ak_spki_cap, COL.AURORA_ATTEST_AK_SPKI_MAX)
+                ctypes.memmove(arg.ak_spki_ptr, spki, len(spki))
+                arg.ak_spki_len = len(spki)
+                return 0
+            raise AssertionError(f"unexpected ioctl {req_code:#x}")
+
+        def fake_ioctl_bad_flags(fd, req_code, arg):
+            arg.version = 1
+            arg.page_size = 16384
+            arg.max_bundle = COL.AURORA_ATTEST_BUNDLE_MAX
+            arg.flags = 0x2
+            return 0
+
         def fake_ioctl_prereq(fd, req_code, arg):
             if req_code == COL.AURORA_ATTEST_IOC_INFO:
                 arg.version = 1
@@ -186,6 +216,21 @@ class AttestCollectTests(unittest.TestCase):
                 "4a3b83272c965a453d6ead56aac7297ba6b2b124c188be326dafa76a0168b0ef",
             )
             self.assertEqual(base64.b64decode(res["tpms_b64"]), tpms)
+
+            res_spki = COL.collect_monitor_attest(
+                nonce, dev_path=dev_node, include_blobs=True, ioctl_fn=fake_ioctl_ak_spki
+            )
+            self.assertTrue(res_spki["collected"])
+            self.assertEqual(res_spki["info"]["flags"], COL.AURORA_ATTEST_INFO_F_AK_SPKI)
+            self.assertEqual(res_spki["ak_spki_len"], len(spki))
+            self.assertEqual(base64.b64decode(res_spki["ak_spki_b64"]), spki)
+            self.assertEqual(
+                res_spki["binding_d"],
+                "4a3b83272c965a453d6ead56aac7297ba6b2b124c188be326dafa76a0168b0ef",
+            )
+
+            with self.assertRaises(RuntimeError):
+                COL.collect_monitor_attest(nonce, dev_path=dev_node, ioctl_fn=fake_ioctl_bad_flags)
 
             refused = COL.collect_monitor_attest(nonce, dev_path=dev_node, ioctl_fn=fake_ioctl_prereq)
             self.assertTrue(refused["available"])

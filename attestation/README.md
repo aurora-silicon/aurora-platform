@@ -241,8 +241,11 @@ signed `https://aurorasilicon.org/attestation/sep-csr/1` SHA-384 CoRIM
 
 A release directory holds `manifest.json`, `publisher.pem`, `release.cbor`,
 optional `stage1.macho`, and optional `stage1_pins.json` (`expected_coih`,
-`expected_ecid`, `expected_chip`, `expected_bord`,
-`expected_event_log_digest`, and `extra_components`). Signed `sep-csr/1`
+`expected_ecid`, `expected_chip`, `expected_bord`, `expected_event_log_digest`,
+`allowed_aon_security_values`, and `extra_components`). Any non-default entry
+in `allowed_aon_security_values` (such as `0x0000002f` on M2/M3 chips where
+hardware slot `[8]` omits bit 27) requires `expected_chip` in the same
+`stage1_pins.json` so policy never relaxes across chip generations. Signed `sep-csr/1`
 CoRIMs pin either the payload boot pair (`dtb`, `kernel`, optional
 `initramfs`), the direct-ESP Stage 2 boot pair (`esp-dtb`, `esp-kernel`,
 optional `esp-initramfs`), or a U-Boot chain (`u-boot`, optional `uki` /
@@ -257,8 +260,14 @@ that omits it refuses a log that adds it.
 ```sh
 python3 attestation/sep_csr_service.py /path/to/release_dir \
   --trust-anchors /path/to/apple-basic-attestation-anchors.pem \
-  --host 127.0.0.1 --port 8089 --require-sealed-hashes-bound
+  --host 127.0.0.1 --port 8089 --require-sealed-hashes-bound \
+  --allow-expired-oic-leaf
 ```
+
+Pass `--allow-expired-oic-leaf` when verifying installed Macs whose
+`LocalPolicy` `OIC` leaf certificate has passed its 72-hour issuance window
+(Sub CA validity is still enforced), and `--allow-expired-leaf` only when
+explicitly permitting expired persisted device leaf certificates.
 
 `sep_csr_vector.json` provides a shared `sep-csr/1` test vector covering the
 five core components and all eight `enum secboot_verdict` codes (`0..7`).

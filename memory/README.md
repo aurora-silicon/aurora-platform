@@ -19,3 +19,8 @@ These keep the last word:
 `systemctl mask aurora-zram-8gb.service` goes back to the distribution's size at the next start.
 
 NixOS writes `/etc/systemd/zram-generator.conf` itself, so it sets the size in its module instead.
+
+## Dynamic swapfile manager and memory pressure daemon
+
+See [`pager/README.md`](pager/README.md) for `aurora-pagerd` (`make install-memory-pager`),
+the event-driven dynamic swapfile manager and PSI memory pressure controller.

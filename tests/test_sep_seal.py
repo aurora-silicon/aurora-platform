@@ -1413,7 +1413,7 @@ class HeaderAndUnlockTests(unittest.TestCase):
         self.assertNotIn('--pbkdf pbkdf2', FIRSTBOOT)
 
     def test_a_sealed_root_opens_through_systemd_cryptsetup_after_the_enclave_driver(self):
-        self.assertLess(INITRD.index('if aurora_sep_sealed; then'), INITRD.index("'Unlock Aurora root:'"))
+        self.assertLess(INITRD.index('if aurora_sep_sealed; then'), INITRD.index('systemd-ask-password --timeout=0'))
         self.assertIn('attach root "$ROOT_DEV" - luks,tries=0', INITRD)
         self.assertIn('After=aurora-sep-initrd.service', (ROOT / 'systemd/aurora-initrd-root.service').read_text())
 

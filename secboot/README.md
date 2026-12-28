@@ -163,6 +163,22 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   older than 1.0.0b11 and cannot skip a trailer, unless `STAGE2_SIGN=yes`). Signing is deterministic, so the
   same input gives the same output. Exit 1 fails the update and the updater keeps the last Stage 2.
 
+For a secure ESP Stage 2 with an enforcing owner descriptor (aura#990), the
+updater must request `stage2 hook IN OUT --require-payloads` and then
+`stage2 verify --path OUT --require-payloads`. The input must be a fresh
+composition of the provisioned executable, device trees, U-Boot and options.
+The hook requires a measured Stage 1 audit or enforcing boot with the same
+verified key, a compatible security version and a seed that verifies the
+installed UKI. It fills the U-Boot seed first. Aura's `secboot_sign.py`
+then signs those final payloads and the complete image at the same version.
+The hook checks both signatures before publishing the output.
+
+A marked executable always requires both signatures when verified. Plain
+`stage2 sign` and a hook without the option refuse to sign it. An explicit
+payload request also fails with a legacy executable, missing keys or older
+Aura tools. Existing unmarked images use the ordinary commands. This
+interface does not provision a template, enroll a key or change boot policy.
+
 When the running Stage 1 records an enforcing policy, both `stage2 sign` and `stage2 hook` require
 the signing key ID verified at boot and a U-Boot seed that verifies the installed
 `EFI/BOOT/BOOTAA64.EFI` UKI. The hook refuses unsigned fallback even if the configuration disappears.

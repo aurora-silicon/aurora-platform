@@ -13,6 +13,7 @@ would take on Linux, in order, and how each step is measured.
 | Thermal | Firmware and kernel limits on die temperature | PMP fast-die limit and thermal zones per board (step-wise / power allocator) |
 | Fabric and memory | Demand-driven fabric and memory floors | Apple CLPC driver sets fabric and memory floors from demand |
 | Low Power Mode | Short-window package budget split across CPU, GPU, ANE | `aurora-power-budget`: CPU budget split across clusters every 100 ms (this package) |
+| Balanced and Performance, GPU saturated | Package power shared between CPU and GPU | `aurora-power-budget`: on laptops the most power-hungry CPU clusters give way, to 0.83 x their maximum, while the GPU is short of power or cooling |
 | High Power Mode | More fan headroom, same silicon ceilings | Nothing; the SMC keeps its own fan policy |
 | Performance profile | Same clocks as Automatic | `aurora-performance` tuned profile keeps `schedutil` (no pinned clocks) |
 
@@ -43,6 +44,27 @@ loop is closed below Linux already, at least on fanless Macs.
    gives the budget a second actuator. The daemon would then split the budget
    CPU vs GPU by demand, as macOS does (CPU+GPU under 13.5 W on the M4 Pro).
    Gate: the request's achieved power must be qualified on hardware first.
+
+   The opposite direction is done: outside Power Saver the CPU yields to a
+   saturated GPU (README, "GPU headroom in Balanced and Performance"). It is
+   feedback, not a budget, so it needs no wattage and no energy model:
+   - The pressure signal is the die temperature, plus the GPU's own performance
+     state while the die is warm (84 °C). On a cool die a lower state has some
+     other cause, and counting it would hold the caps for as long as it lasts.
+     A state below the highest one *seen* counts, not one below
+     the last entry of the GPU's OPP table: the M4 Max reports states 1 to 10
+     over 16 operating points, and the M3 driver caps the states by default,
+     so a count from the table would read as pressure forever. The cost is
+     that a GPU throttled since the profile was selected has only the die
+     temperature as a signal.
+   - One operating point per sample down and one per 5 s up, with a 6 °C gap.
+     Without a die sensor the caps may still move by a point every few
+     seconds, as the GPU state itself is then the only thing that says they
+     are needed. They stay for as long as the busy GPU is below its peak state.
+   - Still to measure: the control itself, on against off, with the game's
+     default thread topology and more than one run each. The fixed 3.83 GHz cap
+     has one run per setting (README), and a higher frame rate only with the
+     game held to the six Super cores. Then any Mac other than the M5 Max.
 
 4. **Kernel owner.** Move the split into the kernel so it runs without a
    daemon and composes with thermal limits in one place:
