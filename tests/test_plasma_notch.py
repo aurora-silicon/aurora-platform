@@ -11,14 +11,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PlasmaNotch(unittest.TestCase):
-    def run_hook(self, sysfs, saved='/nonexistent'):
+    def run_hook(self, sysfs, saved='/nonexistent', square='0', saved_bottom='/nonexistent'):
         text = (ROOT / 'systemd/aurora-plasmalogin-notch.conf').read_text()
         command = re.search(r'^ExecStartPre=-\+(.*)$', text, re.M).group(1)
         self.assertNotIn('$$', command)
         command = command.replace('/sys/class/drm', str(sysfs))
         self.assertIn('/var/lib/aurora/control/notch', command)
         command = command.replace('/var/lib/aurora/control/notch', str(saved))
-        return subprocess.run(shlex.split(command), capture_output=True, text=True)
+        command = command.replace('/var/lib/aurora/control/bottom', str(saved_bottom))
+        return subprocess.run(shlex.split(command), capture_output=True, text=True,
+                              env={**os.environ, 'AURORA_PLASMA_SQUARE_BOTTOM': square})
 
     def test_hides_only_the_built_in_notch(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -54,6 +56,22 @@ class PlasmaNotch(unittest.TestCase):
             result = self.run_hook(sysfs)
             self.assertEqual((result.returncode, result.stderr), (0, ''))
             self.assertEqual(notch.stat().st_mtime, 0)
+
+    def test_the_bottom_corners_stay_unless_asked_for(self):
+        text = (ROOT / 'systemd/aurora-plasmalogin-notch.conf').read_text()
+        self.assertIn('\nEnvironment=AURORA_PLASMA_SQUARE_BOTTOM=0\n', text)
+        with tempfile.TemporaryDirectory() as directory:
+            sysfs, saved = Path(directory) / 'drm', Path(directory) / 'saved'
+            (sysfs / 'card1-eDP-1').mkdir(parents=True)
+            notch, bottom = (sysfs / 'card1-eDP-1' / name for name in ('notch', 'bottom_corners'))
+            for square, choice, expected in (('0', '', 'shown'), ('', '', 'shown'), ('1', '', 'hidden'),
+                                             ('1', 'shown', 'shown'), ('1', 'hidden', 'hidden')):
+                notch.write_text('shown\n')
+                bottom.write_text('shown\n')
+                saved.write_text(choice + '\n')
+                result = self.run_hook(sysfs, square=square, saved_bottom=saved)
+                self.assertEqual((result.returncode, result.stderr), (0, ''))
+                self.assertEqual((notch.read_text(), bottom.read_text()), ('hidden\n', expected + '\n'))
 
     def test_nothing_happens_without_a_notch(self):
         with tempfile.TemporaryDirectory() as directory:

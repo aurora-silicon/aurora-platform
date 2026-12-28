@@ -3,6 +3,8 @@
 """The part of aurora-control that runs as root (control/README.md).
 
   aurora-control-helper notch on|off            apply and save
+  aurora-control-helper bottom on|off           apply and save
+  aurora-control-helper rectangle on|off        both of them; on hides both
   aurora-control-helper privacy-on              apply and save
   aurora-control-helper privacy-style NAME      apply and save
   aurora-control-helper privacy-off             set for the next start
@@ -22,6 +24,7 @@ import sys
 import time
 
 NOTCH = '/sys/class/drm/card*-eDP-*/notch'
+BOTTOM = '/sys/class/drm/card*-eDP-*/bottom_corners'
 PRIVACY = '/sys/module/capture_privacy/parameters'
 STATE = '/var/lib/aurora/control'
 LOCK = '/run/aurora-control.lock'
@@ -72,10 +75,25 @@ def lock():
             time.sleep(0.05)
 
 
-def apply_notch(state):
-    files = glob.glob(NOTCH)
-    if not files:
-        return fail('This Mac has no notch.', NO_HARDWARE)
+def edges():
+    """The edges of the built-in screen that can be hidden: saved name, files."""
+    return {name: files for name, files in (('notch', glob.glob(NOTCH)), ('bottom', glob.glob(BOTTOM))) if files}
+
+
+def set_edges(names, state):
+    """Apply and save. An edge that this Mac does not have is only an error if it was asked for alone."""
+    there = edges()
+    names = [name for name in names if name in there]
+    if not names:
+        return fail('This Mac has nothing to hide there.', NO_HARDWARE)
+    for name in names:
+        code = apply_edge(there[name], state) or save(name, state)
+        if code != OK:
+            return code
+    return OK
+
+
+def apply_edge(files, state):
     try:
         for path in files:
             with open(path, 'w', encoding='ascii') as file:
@@ -236,24 +254,30 @@ def restore():
         style = saved('privacy-style')
         if style in STYLES:
             code = set_privacy('style', style) or code
-    return restore_notch() or code
+    return restore_edges() or code
 
 
-def restore_notch():
-    state = saved('notch')
-    if state is None:
-        return OK  # no choice was made
-    if state not in VALUES.values():
-        return fail('The saved notch setting is not valid; ignored.', FAILED)
+def restore_edges():
+    code = OK
+    choices = {}
+    for name in ('notch', 'bottom'):
+        state = saved(name)
+        if state in VALUES.values():
+            choices[name] = state
+        elif state is not None:  # None: no choice was made
+            code = fail(f'The saved {name} setting is not valid; ignored.', FAILED)
+    if not choices:
+        return code
+    # The driver makes the files of both edges at the same time.
     deadline = time.monotonic() + RESTORE_WAIT
-    while not glob.glob(NOTCH) and time.monotonic() < deadline:
+    while not edges() and time.monotonic() < deadline:
         time.sleep(0.05)
-    if not glob.glob(NOTCH):
-        return OK  # this disk is in a Mac without a notch now
-    # Every write is a display commit, so leave a panel that is right alone.
-    if all(current(path) == state for path in glob.glob(NOTCH)):
-        return OK
-    return apply_notch(state)
+    # An edge without files: this disk is in another Mac now.
+    for name, files in edges().items():
+        # Every write is a display commit, so leave a panel that is right alone.
+        if name in choices and any(current(path) != choices[name] for path in files):
+            code = apply_edge(files, choices[name]) or code
+    return code
 
 
 def current(path):
@@ -295,9 +319,10 @@ def change_alone(args):
 
 
 def change(args):
-    if len(args) == 2 and args[0] == 'notch' and args[1] in VALUES:
-        state = VALUES[args[1]]
-        return apply_notch(state) or save('notch', state)
+    if len(args) == 2 and args[0] in ('notch', 'bottom') and args[1] in VALUES:
+        return set_edges([args[0]], VALUES[args[1]])
+    if len(args) == 2 and args[0] == 'rectangle' and args[1] in VALUES:
+        return set_edges(['notch', 'bottom'], 'hidden' if args[1] == 'on' else 'shown')
     if args == ['privacy-on']:
         return privacy_on()
     if args == ['privacy-off']:
