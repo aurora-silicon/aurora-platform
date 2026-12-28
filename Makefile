@@ -151,12 +151,23 @@ install-control:
 		$(DESTDIR)$(LIBDIR)/systemd/system/aurora-control-restore.service \
 		$(DESTDIR)$(LIBDIR)/systemd/system/plasmalogin.service.d/zz-aurora-control.conf
 
-# Compressed swap on Macs with 8 GB of memory (memory/README.md). Nothing to
-# enable: setting up zram0 starts the unit, and its conditions decide.
+# Memory defaults on Macs with 8 GB of memory (memory/README.md). Nothing to
+# enable: zram0, tmpfiles-setup, and journald pull the units in, and their
+# ConditionMemory=<=9G checks decide.
 install-memory:
 	install -Dm644 memory/zram-8gb.conf $(DESTDIR)$(LIBDIR)/aurora/zram-8gb.conf
 	install -Dm644 memory/aurora-zram-8gb.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-zram-8gb.service
 	install -Dm644 memory/aurora-zram-8gb.conf $(DESTDIR)$(LIBDIR)/systemd/system/systemd-zram-setup@zram0.service.d/50-aurora-zram-8gb.conf
+	install -Dm644 memory/mthp-8gb.conf $(DESTDIR)$(LIBDIR)/aurora/mthp-8gb.conf
+	install -Dm644 memory/journald-8gb.conf $(DESTDIR)$(LIBDIR)/aurora/journald-8gb.conf
+	install -Dm644 memory/aurora-mem-8gb.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-mem-8gb.service
+	install -Dm644 memory/aurora-mem-8gb.conf $(DESTDIR)$(LIBDIR)/systemd/system/systemd-tmpfiles-setup.service.d/50-aurora-mem-8gb.conf
+	install -Dm644 memory/aurora-mem-8gb.conf $(DESTDIR)$(LIBDIR)/systemd/system/systemd-journald.service.d/50-aurora-mem-8gb.conf
+	install -Dm755 memory/50-aurora-mem-8gb $(DESTDIR)$(LIBDIR)/systemd/system-environment-generators/50-aurora-mem-8gb
+	install -Dm755 memory/50-aurora-mem-8gb $(DESTDIR)$(LIBDIR)/systemd/user-environment-generators/50-aurora-mem-8gb
+	install -Dm644 memory/aurora-indexer-8gb.conf $(DESTDIR)$(LIBDIR)/systemd/user/kde-baloo.service.d/50-aurora-mem-8gb.conf
+	install -Dm644 memory/aurora-indexer-8gb.conf $(DESTDIR)$(LIBDIR)/systemd/user/localsearch-3.service.d/50-aurora-mem-8gb.conf
+	install -Dm644 memory/aurora-indexer-8gb.conf $(DESTDIR)$(LIBDIR)/systemd/user/tracker-miner-fs-3.service.d/50-aurora-mem-8gb.conf
 	install -Dm644 memory/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-memory/README.md
 
 # Optional, not part of install or install-memory (arch-specific binary):

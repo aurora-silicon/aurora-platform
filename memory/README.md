@@ -20,6 +20,29 @@ These keep the last word:
 
 NixOS writes `/etc/systemd/zram-generator.conf` itself, so it sets the size in its module instead.
 
+## Low-RAM defaults on Macs with 8 GB of memory
+
+On Macs with at most 9 GiB of RAM (`ConditionMemory=<=9G`), four additional defaults cut idle and
+desktop memory waste while leaving 16+ GB Macs untouched:
+
+- **2 MiB `contpte` mTHP in `madvise` mode + `khugepaged/max_ptes_none=0`**: `aurora-mem-8gb.service`
+  copies `/usr/lib/aurora/mthp-8gb.conf` to `/run/tmpfiles.d/99-aurora-mthp-2m.conf` before
+  `systemd-tmpfiles-setup.service`. Explicit `MADV_HUGEPAGE` callers (FEX, games, JVMs) still get
+  2 MiB hugepages without inflating small desktop heaps and glibc thread arenas.
+- **glibc malloc arena and THP diet**: `/usr/lib/systemd/{system,user}-environment-generators/50-aurora-mem-8gb`
+  sets `GLIBC_TUNABLES=glibc.malloc.hugetlb=0:glibc.malloc.arena_max=2` and
+  `MALLOC_ARENA_MAX=2` when `MemTotal <= 9 GiB`, yielding to any
+  variable already set in `/etc/environment`, `/etc/environment.d/`, or `~/.config/environment.d/`.
+- **Volatile journald cap**: `aurora-mem-8gb.service` installs `/run/systemd/journald.conf.d/50-aurora-mem-8gb.conf`
+  before `systemd-journald.service` (`RuntimeMaxUse=32M`, `RuntimeMaxFileSize=8M`).
+- **Background content indexers gated to `> 9 GiB`**: user unit drop-ins for `kde-baloo.service`,
+  `localsearch-3.service`, and `tracker-miner-fs-3.service` skip heavy background content indexing
+  on `<= 9 GiB` Macs while keeping file-manager filename search working.
+
+Creating `/etc/aurora/no-mem-8gb` opts out of all four low-RAM overrides from the next start, and
+individual `/etc/tmpfiles.d/`, `/etc/systemd/journald.conf.d/`, `environment.d/`, or user unit
+drop-in overrides always take precedence.
+
 ## Dynamic swapfile manager and memory pressure daemon
 
 See [`pager/README.md`](pager/README.md) for `aurora-pagerd` (`make install-memory-pager`),
