@@ -211,6 +211,11 @@ if args and args[0] == 'brd':
         open(sysd + '/class/block/ram0/size', 'w').write(str(rd_size * 2) + '\\n')
 sys.exit(0)
 """)
+        self.write_fake('udevadm', """#!/usr/bin/env python3
+import os, sys
+open(os.environ['VR_FAKE_LOG'], 'a').write('udevadm ' + ' '.join(sys.argv[1:]) + '\\n')
+sys.exit(0)
+""")
         self.write_fake('blkid', """#!/usr/bin/env python3
 import os, sys
 args = sys.argv[1:]
@@ -462,6 +467,8 @@ class VerifiedRootCliTests(unittest.TestCase):
             f'0 24 verity 1 253:1 253:2 4096 4096 3 1 sha256 {HASH_B} -',
             # Invalid odd-length hex salt
             f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} abc',
+            # Non-ASCII digit in optional parameter count must be rejected
+            f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} - \u00b2 restart_on_corruption',
         ]
         for tbl in bad_tables:
             r = fx.run('commit', '--dry-run', extra_env={'VR_DM_TABLE_ROOT': tbl})
@@ -483,6 +490,58 @@ class VerifiedRootCliTests(unittest.TestCase):
         })
         self.assertEqual(r_home.returncode, 1)
         self.assertIn('/home must be a symlink', r_home.stderr)
+
+        # Malformed /run/aurora-verified-root/policy.json without fallback expected-<cand> MUST fail closed
+        self.setup_runtime_health(fx, home_symlink=True)
+        (run / 'candidate-slot').unlink()
+        (run / 'expected-B').unlink()
+        (run / 'policy.json').write_text('{corrupt-json\n')
+        r_corrupt = fx.run('commit', '--dry-run', extra_env={
+            'VR_DM_TABLE_ROOT': f'0 16 verity 1 253:1 253:2 4096 4096 2 1 sha256 {HASH_B} -',
+        })
+        self.assertEqual(r_corrupt.returncode, 1)
+        self.assertIn('/run/aurora-verified-root', r_corrupt.stderr)
+
+    def test_etc_dir_staging_workflow_and_commit_rollback_rejection(self):
+        fx = VerifiedRootFixture(self.tmp)
+        img_a = self.make_slot_image(fx, 'slot-a.img', b'SLOT_A')
+        img_b = self.make_slot_image(fx, 'slot-b.img', b'SLOT_B')
+        trial_dev = fx.base / 'trial.img'
+        trial_dev.write_bytes(b'\0' * 4096)
+
+        etc_default = fx.root / 'etc/aurora/verified-root'
+        etc_stage_arg = '/var/lib/aurora/verified-root/etc'
+        etc_stage = fx.root / 'var/lib/aurora/verified-root/etc'
+
+        r_a = fx.run('seal', str(img_a), '--slot', 'A', '--etc-dir', etc_stage_arg,
+                     '--state-uuid', STATE_UUID, '--require-authenticated-state')
+        self.assertEqual(r_a.returncode, 0, r_a.stderr)
+        r_b = fx.run('seal', str(img_b), '--slot', 'B', '--etc-dir', etc_stage_arg)
+        self.assertEqual(r_b.returncode, 0, r_b.stderr)
+        r_st = fx.run('stage', '--candidate', 'B', '--fallback', 'A', '--etc-dir', etc_stage_arg,
+                      '--kver', KVER, '--no-uki', '--trial-dev', str(trial_dev))
+        self.assertEqual(r_st.returncode, 0, r_st.stderr)
+
+        # Default /etc/aurora/verified-root MUST remain completely untouched
+        self.assertEqual(list(etc_default.iterdir()), [])
+        # Staged directory under /var receives policy, expectations, and trial templates
+        for rel in ('policy.json', 'expected-A', 'expected-B', 'candidate-slot',
+                    'fallback-slot', 'state.uuid', 'require-authenticated-state',
+                    'trial/armed', 'trial/spent', 'trial/good'):
+            self.assertTrue((etc_stage / rel).is_file(), f'missing staged file {rel}')
+
+        # status --etc-dir inspects the staged directory accurately
+        r_status = fx.run('status', '--json', '--etc-dir', etc_stage_arg, '--trial-dev', str(trial_dev))
+        self.assertEqual(r_status.returncode, 0, r_status.stderr)
+        st = json.loads(r_status.stdout)
+        self.assertEqual(st['etc_dir'], str(etc_stage))
+        self.assertEqual(st['trial_state'], 'armed')
+        self.assertEqual(st['policy']['candidate_slot'], 'B')
+        self.assertTrue(st['require_authenticated_state'])
+
+        # commit and rollback MUST NOT accept --etc-dir (usage error exit 2)
+        self.assertEqual(fx.run('commit', '--etc-dir', etc_stage_arg).returncode, 2)
+        self.assertEqual(fx.run('rollback', '--etc-dir', etc_stage_arg).returncode, 2)
 
     def test_refusals_on_invalid_inputs_trial_size_bare_paths_and_env_gating(self):
         fx = VerifiedRootFixture(self.tmp)
@@ -820,6 +879,7 @@ class DracutModuleAndHooksTests(unittest.TestCase):
             'AURORA_VR_CRYPTSETUP': str(fx.bin / 'cryptsetup'),
             'AURORA_VR_BLKID': str(fx.bin / 'blkid'),
             'AURORA_VR_MODPROBE': str(fx.bin / 'modprobe'),
+            'AURORA_VR_UDEVADM': str(fx.bin / 'udevadm'),
             'AURORA_VR_SYSTEMD_VERITYSETUP': str(fx.bin / 'systemd-veritysetup'),
             'AURORA_VR_SYSTEMD_CRYPTSETUP': str(fx.bin / 'systemd-cryptsetup'),
             'AURORA_VR_SYSTEMD_RUN_DIR': str(sd_run),
@@ -836,11 +896,12 @@ class DracutModuleAndHooksTests(unittest.TestCase):
             initdir = Path(tmp) / 'initdir'
             etc = root / 'etc/aurora/verified-root'
             (etc / 'trial').mkdir(parents=True)
-            (root / 'usr/lib/systemd').mkdir(parents=True)
+            (root / 'usr/lib/systemd/system').mkdir(parents=True)
             for tool in ('systemd-veritysetup', 'systemd-cryptsetup'):
                 p = root / 'usr/lib/systemd' / tool
                 p.write_text('#!/bin/sh\n')
                 p.chmod(0o755)
+            (root / 'usr/lib/systemd/system/systemd-udev-settle.service').write_text('[Unit]\n')
             initdir.mkdir()
 
             # check() fails when unconfigured
@@ -883,9 +944,11 @@ class DracutModuleAndHooksTests(unittest.TestCase):
             self.assertIn('bin|/usr/bin/veritysetup', lines)
             self.assertIn('bin|/usr/bin/cryptsetup', lines)
             self.assertIn('bin|/usr/bin/modprobe', lines)
+            self.assertIn('bin|/usr/bin/udevadm', lines)
             self.assertIn('bin|/usr/bin/chmod', lines)
             self.assertIn('bin|/usr/lib/systemd/systemd-veritysetup', lines)
             self.assertIn('bin|/usr/lib/systemd/systemd-cryptsetup', lines)
+            self.assertIn(f'simple|{root}/usr/lib/systemd/system/systemd-udev-settle.service|/usr/lib/systemd/system/systemd-udev-settle.service', lines)
             self.assertIn(f'script|{DRACUT_MOD / "aurora-verified-root-select"}|/usr/libexec/aurora/aurora-verified-root-select', lines)
             self.assertIn(f'script|{DRACUT_MOD / "aurora-verified-root-verity"}|/usr/libexec/aurora/aurora-verified-root-verity', lines)
             self.assertIn(f'script|{DRACUT_MOD / "aurora-verified-root-state"}|/usr/libexec/aurora/aurora-verified-root-state', lines)
@@ -912,10 +975,11 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         etc, run, dev, trial_dev, sd_run, env = self.setup_dracut_env()
         verity_script = str(DRACUT_MOD / 'aurora-verified-root-verity')
 
-        # 1. Armed trial -> consumes to spent, persists verified handoff (0700/0600), attaches root, installs drop-in
+        # 1. Armed trial -> settles udev, consumes to spent, persists verified handoff (0700/0600), attaches root, installs drop-in
         trial_dev.write_bytes((etc / 'trial/armed').read_bytes())
         r = subprocess.run(['bash', verity_script, 'select'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('udevadm settle --timeout=30', self.fx.log.read_text())
         self.assertIn('TRIAL consumed', r.stdout)
         self.assertIn('VERITY direct B secure-boot=1', r.stdout)
         self.assertEqual(trial_dev.read_bytes(), (etc / 'trial/spent').read_bytes())
@@ -954,13 +1018,26 @@ class DracutModuleAndHooksTests(unittest.TestCase):
             )
             self.assertNotEqual(r_bt.returncode, 0, f'should reject table: {bad_tbl!r}')
 
-        # Valid safe fail-closed opt param passes
-        r_opt = subprocess.run(
+        # Valid safe fail-closed opt param passes (including base-10 leading-zero opt count without octal error)
+        for ok_tbl in (
+            f'0 16 verity 1 254:1 254:2 4096 4096 2 1 sha256 {HASH_B} abcd 1 restart_on_corruption',
+            f'0 16 verity 1 254:1 254:2 4096 4096 2 1 sha256 {HASH_B} abcd 01 restart_on_corruption',
+        ):
+            r_opt = subprocess.run(
+                ['bash', verity_script, 'verify'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env={**env, 'VR_DM_TABLE_ROOT': ok_tbl},
+            )
+            self.assertEqual(r_opt.returncode, 0, r_opt.stderr)
+
+        # Leading-zero '08' opt count must fail cleanly on count mismatch (no bash octal syntax error)
+        r_oct = subprocess.run(
             ['bash', verity_script, 'verify'],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env={**env, 'VR_DM_TABLE_ROOT': f'0 16 verity 1 254:1 254:2 4096 4096 2 1 sha256 {HASH_B} abcd 1 restart_on_corruption'},
+            env={**env, 'VR_DM_TABLE_ROOT': f'0 16 verity 1 254:1 254:2 4096 4096 2 1 sha256 {HASH_B} abcd 08 restart_on_corruption'},
         )
-        self.assertEqual(r_opt.returncode, 0, r_opt.stderr)
+        self.assertNotEqual(r_oct.returncode, 0)
+        self.assertNotIn('value too great for base', r_oct.stderr)
 
         # Invalid selected-slot traversal rejected
         (run / 'selected-slot').write_text('../root\n')
@@ -1075,9 +1152,12 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         proc = self.fx.root / 'proc'
         verity_script = str(DRACUT_MOD / 'aurora-verified-root-verity')
 
-        # Valid single exact roothash passes
+        # Valid single exact roothash passes (with and without trailing newline)
         r_ok = subprocess.run(['bash', verity_script, 'precheck'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        (proc / 'cmdline').write_text(f'root=/dev/mapper/root roothash={HASH_A}')
+        r_no_nl = subprocess.run(['bash', verity_script, 'precheck'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        self.assertEqual(r_no_nl.returncode, 0, r_no_nl.stderr)
 
         # Duplicate roothash= arguments MUST fail even when one or both match
         for bad_cmd in (
@@ -1220,11 +1300,24 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         self.assertEqual(rm2.returncode, 0, rm2.stderr)
         self.assertIn('STATE mounted B luks2', rm2.stdout)
 
+        # Symlinked state.uuid under sysroot MUST be rejected when initrd state.uuid is absent
+        (etc / 'state.uuid').unlink()
+        sysroot_etc = self.fx.root / 'sysroot/etc/aurora/verified-root'
+        sysroot_etc.mkdir(parents=True, exist_ok=True)
+        real_uuid = self.fx.base / 'real-state.uuid'
+        real_uuid.write_text(STATE_UUID + '\n')
+        (sysroot_etc / 'state.uuid').symlink_to(real_uuid)
+        r_sym_uuid = subprocess.run(['bash', state_script, 'mounted'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        self.assertNotEqual(r_sym_uuid.returncode, 0)
+
     def test_units_preset_and_make_install_verified_root(self):
         unit = (VR_DIR / 'aurora-verified-root-commit.service').read_text()
         self.assertNotIn('Requires=boot-complete.target', unit)
         self.assertIn('Wants=boot-complete.target systemd-boot-check-no-failures.service', unit)
-        self.assertIn('After=boot-complete.target systemd-boot-check-no-failures.service local-fs.target', unit)
+        self.assertIn(
+            'After=default.target multi-user.target boot-complete.target systemd-boot-check-no-failures.service local-fs.target',
+            unit,
+        )
         self.assertIn('ExecStartPre=/usr/bin/systemctl is-active --quiet systemd-boot-check-no-failures.service', unit)
         self.assertIn('ExecStartPre=/usr/bin/systemctl is-active --quiet boot-complete.target', unit)
         self.assertIn('ConditionPathExists=/run/aurora-verified-root/trial-device', unit)

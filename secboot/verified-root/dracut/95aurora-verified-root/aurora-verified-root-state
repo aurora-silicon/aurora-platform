@@ -175,10 +175,13 @@ verify_authenticated_snapshot() {
 slot=$(< "$RUN_DIR/checked-root")
 [[ $slot =~ ^[AB]$ ]]
 
-uuid_file="$ETC_DIR/state.uuid"
-if [[ ! -f $uuid_file && -f $SYSROOT/etc/aurora/verified-root/state.uuid ]]; then
+uuid_file=""
+if [[ -f $ETC_DIR/state.uuid && ! -L $ETC_DIR/state.uuid ]]; then
+    uuid_file="$ETC_DIR/state.uuid"
+elif [[ -f $SYSROOT/etc/aurora/verified-root/state.uuid && ! -L $SYSROOT/etc/aurora/verified-root/state.uuid ]]; then
     uuid_file="$SYSROOT/etc/aurora/verified-root/state.uuid"
 fi
+[[ -n $uuid_file ]]
 expected_uuid=$(< "$uuid_file")
 [[ $expected_uuid =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
 expected_uuid=${expected_uuid,,}

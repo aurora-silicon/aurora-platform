@@ -17,7 +17,7 @@ install() {
     local etc=${AURORA_VERIFIED_ROOT_ETC:-/etc/aurora/verified-root}
     local binary path
 
-    for binary in bash awk veritysetup dmsetup cryptsetup blkid modprobe chmod cmp cp dd head od grep readlink cat mkdir rm sync systemctl mountpoint; do
+    for binary in bash awk veritysetup dmsetup cryptsetup blkid modprobe udevadm chmod cmp cp dd head od grep readlink cat mkdir rm sync systemctl mountpoint; do
         if path=$(command -v "$binary"); then
             inst_binary "$path" || return 1
         else
@@ -85,6 +85,11 @@ install() {
         "$systemdsystemunitdir/initrd-parse-etc.service.d/aurora-verified-root-unlock.conf" || return 1
     inst_simple "$moddir/aurora-mounted.conf" \
         "$systemdsystemunitdir/initrd-switch-root.service.d/aurora-verified-root-check.conf" || return 1
+
+    if [[ -f $dracutsysrootdir$systemdsystemunitdir/systemd-udev-settle.service ]]; then
+        inst_simple "$dracutsysrootdir$systemdsystemunitdir/systemd-udev-settle.service" \
+            "$systemdsystemunitdir/systemd-udev-settle.service" || return 1
+    fi
 
     # When A/B dual-slot trial policy is staged, install the A/B selector service.
     if [[ -f $dracutsysrootdir$etc/expected-A && -f $dracutsysrootdir$etc/expected-B ]]; then

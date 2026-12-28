@@ -30,10 +30,12 @@ SYSROOT=/sysroot
 INITRD_RELEASE=/etc/initrd-release
 VERITYSETUP=$(_aurora_vr_resolve_sys_bin veritysetup)
 DMSETUP=$(_aurora_vr_resolve_sys_bin dmsetup)
+UDEVADM=$(_aurora_vr_resolve_sys_bin udevadm)
 SYSTEMD_VERITYSETUP=/usr/lib/systemd/systemd-veritysetup
 SYSTEMD_RUN_DIR=/run/systemd/system
 SELECT_BIN=/usr/libexec/aurora/aurora-verified-root-select
 ALLOW_REGULAR=0
+SKIP_UDEV_SETTLE=0
 DATA_DEV_OVERRIDE=""
 TREE_DEV_OVERRIDE=""
 
@@ -47,10 +49,12 @@ if _aurora_vr_test_mode; then
     INITRD_RELEASE=${AURORA_VR_INITRD_RELEASE:-$INITRD_RELEASE}
     VERITYSETUP=${AURORA_VR_VERITYSETUP:-$VERITYSETUP}
     DMSETUP=${AURORA_VR_DMSETUP:-$DMSETUP}
+    UDEVADM=${AURORA_VR_UDEVADM:-$UDEVADM}
     SYSTEMD_VERITYSETUP=${AURORA_VR_SYSTEMD_VERITYSETUP:-$SYSTEMD_VERITYSETUP}
     SYSTEMD_RUN_DIR=${AURORA_VR_SYSTEMD_RUN_DIR:-$SYSTEMD_RUN_DIR}
     SELECT_BIN=${AURORA_VR_SELECT_BIN:-$SELECT_BIN}
     ALLOW_REGULAR=${AURORA_VR_ALLOW_REGULAR:-0}
+    SKIP_UDEV_SETTLE=${AURORA_VR_SKIP_UDEV_SETTLE:-0}
     DATA_DEV_OVERRIDE=${AURORA_VR_DATA_DEV:-}
     TREE_DEV_OVERRIDE=${AURORA_VR_TREE_DEV:-}
 fi
@@ -112,7 +116,7 @@ verify_cmdline_roothash() {
     local expected_hash=$1
     local -a line_tokens=() digests=()
     local token
-    while read -r -a line_tokens; do
+    while read -r -a line_tokens || [[ ${#line_tokens[@]} -gt 0 ]]; do
         for token in "${line_tokens[@]}"; do
             if [[ $token == roothash=* ]]; then
                 digests+=("${token#roothash=}")
@@ -242,7 +246,7 @@ verify_dm_verity_table() {
     if [[ ${#t[@]} -gt 13 ]]; then
         [[ ${t[13]} =~ ^[0-9]+$ ]] || return 1
         local opt_cnt=${t[13]}
-        [[ ${#t[@]} -eq $((14 + opt_cnt)) ]] || return 1
+        [[ ${#t[@]} -eq $((14 + 10#$opt_cnt)) ]] || return 1
         local opt
         for opt in "${t[@]:14}"; do
             case "$opt" in
@@ -310,6 +314,9 @@ case "${1:-verify}" in
     select)
         check_boot_preconditions
         [[ ! -e $DEV_DIR/mapper/root ]]
+        if [[ $SKIP_UDEV_SETTLE != 1 && -x $UDEVADM ]]; then
+            "$UDEVADM" settle --timeout=30 || true
+        fi
         local_trial=no
         # shellcheck source=aurora-verified-root-select
         source "$SELECT_BIN"

@@ -37,6 +37,7 @@ KVER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9+._-]*$')
 HASH_RE = re.compile(r'^[0-9a-f]{64}$')
 SALT_RE = re.compile(r'^(?:-|([0-9a-fA-F]{2})+)$')
 DEVNUM_RE = re.compile(r'^\d+:\d+$')
+ASCII_DIGITS_RE = re.compile(r'^[0-9]+$')
 GPT_ROOT_ARM64 = 'B921B045-1DF0-41C3-AF44-4C6F280D3FAE'
 GPT_VERITY_ARM64 = 'DF3300CE-D69F-4C92-978C-9BFB0F38D820'
 
@@ -294,8 +295,17 @@ def load_slot(sysobj, slot):
         raise Refusal(f'cannot read slot {slot} manifest {p}: {e}.')
 
 
-def load_policy(sysobj, base_dir=ETC_DIR):
-    p = sysobj.path(f'{base_dir}/policy.json')
+def _resolve_etc_dir(sysobj, args):
+    etc_override = getattr(args, 'etc_dir', None)
+    if not etc_override:
+        return sysobj.path(ETC_DIR)
+    if sysobj.root and etc_override.startswith(('/etc/', '/var/', '/boot/', '/dev/', '/run/', '/usr/')):
+        return sysobj.arg_path(etc_override)
+    return etc_override
+
+
+def load_policy(sysobj, base_dir=ETC_DIR, *, resolved_dir=None):
+    p = os.path.join(resolved_dir, 'policy.json') if resolved_dir else sysobj.path(f'{base_dir}/policy.json')
     if not os.path.isfile(p):
         return None
     try:
@@ -376,7 +386,7 @@ def cmd_seal(sysobj, args):
     if args.gpt:
         build_gpt_image(sysobj, image, tree, args.gpt, left, right)
 
-    etc = sysobj.path(ETC_DIR)
+    etc = _resolve_etc_dir(sysobj, args)
     os.makedirs(etc, exist_ok=True)
     state_uuid = None
     if args.state_uuid:
@@ -469,7 +479,7 @@ def cmd_stage(sysobj, args):
         run_tool([verity, 'verify', m['image'], m['tree'], m['roothash']],
                  f'veritysetup verify (slot {slot})', sysobj=sysobj)
 
-    etc = sysobj.path(ETC_DIR)
+    etc = _resolve_etc_dir(sysobj, args)
     os.makedirs(etc, exist_ok=True)
     state_uuid = args.state_uuid or cand_m.get('state_uuid') or fall_m.get('state_uuid')
     if not state_uuid and os.path.isfile(os.path.join(etc, 'state.uuid')):
@@ -634,7 +644,7 @@ def _expected_candidate_spec(sysobj, policy, base_dir=RUN_DIR):
                 if len(parts) >= 2 and parts[0] == cand:
                     if not roothash:
                         roothash = parts[1]
-                    if sectors is None and len(parts) >= 5 and parts[4].isdigit():
+                    if sectors is None and len(parts) >= 5 and ASCII_DIGITS_RE.fullmatch(parts[4]):
                         sec_val = int(parts[4])
                         if sec_val > 0 and sec_val % 8 == 0:
                             sectors = sec_val
@@ -666,7 +676,7 @@ def _verify_dm_verity_table(tbl, expected_roothash, expected_sectors=None):
     t = lines[0].split()
     if len(t) < 13:
         raise Refusal(f'dm-verity root table is malformed ({len(t)} fields).')
-    if t[0] != '0' or not t[1].isdigit():
+    if t[0] != '0' or not ASCII_DIGITS_RE.fullmatch(t[1]):
         raise Refusal('dm-verity root table has invalid start or sector length.')
     sectors = int(t[1])
     if sectors <= 0 or sectors % 8 != 0:
@@ -693,7 +703,7 @@ def _verify_dm_verity_table(tbl, expected_roothash, expected_sectors=None):
     if not SALT_RE.fullmatch(t[12]):
         raise Refusal(f'dm-verity root table has invalid salt {t[12]!r}.')
     if len(t) > 13:
-        if not t[13].isdigit():
+        if not ASCII_DIGITS_RE.fullmatch(t[13]):
             raise Refusal(f'dm-verity root table has invalid optional parameter count {t[13]!r}.')
         opt_cnt = int(t[13])
         if len(t) != 14 + opt_cnt:
@@ -870,8 +880,8 @@ def cmd_rollback(sysobj, args):
     return 0
 
 
-def inspect_trial_state(sysobj, dev_path):
-    etc = sysobj.path(ETC_DIR)
+def inspect_trial_state(sysobj, dev_path, *, etc_dir=None):
+    etc = etc_dir or sysobj.path(ETC_DIR)
     if not dev_path or not os.path.exists(dev_path):
         return 'absent'
     try:
@@ -886,8 +896,8 @@ def inspect_trial_state(sysobj, dev_path):
 
 
 def cmd_status(sysobj, args):
-    etc = sysobj.path(ETC_DIR)
-    policy = load_policy(sysobj)
+    etc = _resolve_etc_dir(sysobj, args)
+    policy = load_policy(sysobj, resolved_dir=etc)
     slots = {}
     for s in ('A', 'B'):
         p = sysobj.path(f'{STATE_DIR}/slots/{s}.json')
@@ -908,7 +918,7 @@ def cmd_status(sysobj, args):
         'state_uuid': state_uuid,
         'require_authenticated_state': os.path.isfile(os.path.join(etc, 'require-authenticated-state')),
         'trial_device': trial_dev,
-        'trial_state': inspect_trial_state(sysobj, trial_dev),
+        'trial_state': inspect_trial_state(sysobj, trial_dev, etc_dir=etc),
     }
     if args.json:
         print(json.dumps(st, indent=2, sort_keys=True))
@@ -936,6 +946,7 @@ def build_parser():
     s = sub.add_parser('status', help='show sealed slots, A/B policy and trial state')
     s.add_argument('--json', action='store_true')
     s.add_argument('--trial-dev')
+    s.add_argument('--etc-dir', help='policy/expectation directory (default: /etc/aurora/verified-root)')
     s.set_defaults(func=cmd_status)
 
     s = sub.add_parser('seal', help='format and verify a dm-verity root image for slot A or B')
@@ -945,6 +956,7 @@ def build_parser():
     s.add_argument('--gpt', help='also write a Discoverable Partitions GPT image')
     s.add_argument('--state-uuid', help='expected LUKS2 UUID for /var')
     s.add_argument('--require-authenticated-state', action='store_true')
+    s.add_argument('--etc-dir', help='policy/expectation directory (default: /etc/aurora/verified-root)')
     s.add_argument('--veritysetup')
     s.set_defaults(func=cmd_seal)
 
@@ -971,6 +983,7 @@ def build_parser():
                    help='reuse existing policy.json generation when rebuilding/arming after dracut')
     s.add_argument('--enable', action='store_true')
     s.add_argument('--require-authenticated-state', action='store_true')
+    s.add_argument('--etc-dir', help='policy/expectation directory (default: /etc/aurora/verified-root)')
     s.add_argument('--veritysetup')
     s.add_argument('--aurora-secboot')
     s.add_argument('--image')

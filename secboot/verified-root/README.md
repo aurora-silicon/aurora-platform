@@ -102,8 +102,9 @@ root=/dev/mapper/root ro lockdown=integrity module.sig_enforce=1 sysctl.kernel.k
      matches `CRYPT-LUKS2-<expected_uuid_hex>-*`, and verifies `/sysroot/var` mount options (`rw,nosuid,nodev`)
      and `/sysroot/home -> var/home` before `initrd-switch-root.service`.
 5. **Health-gated confirmation (`aurora-verified-root-commit.service`)**:
-   - Enabled via `90-aurora-verified-root.preset`, ordered `After=boot-complete.target systemd-boot-check-no-failures.service local-fs.target`
-     (using `Wants=` rather than `Requires=` so a failed boot check does not cancel the service).
+   - Enabled via `90-aurora-verified-root.preset`, ordered `After=default.target multi-user.target boot-complete.target systemd-boot-check-no-failures.service local-fs.target`
+     (using `Wants=` rather than `Requires=` so a failed boot check does not cancel the service, and ordering
+     explicitly after `multi-user.target` to avoid an ordering cycle with `systemd-boot-check-no-failures.service`).
    - `ExecStartPre` checks that both `systemd-boot-check-no-failures.service` and `boot-complete.target` are
      active before running `aurora-verified-root commit`; any failure puts `aurora-verified-root-commit.service`
      into the `failed` state so `FailureAction=reboot-force` fires and reboots into the fallback slot via `spent`.
@@ -115,29 +116,34 @@ root=/dev/mapper/root ro lockdown=integrity module.sig_enforce=1 sysctl.kernel.k
 
 ### Preparing updates on a read-only verity root
 
-When running on a read-only `dm-verity` root filesystem, `/etc` and `/boot` on the root image are immutable.
-Prepare the next update either off-image during OS image builds or inside a writable staging tree on `/var`
-(for example `/var/lib/aurora/verified-root/staging`) using `--root`:
+When running on a read-only `dm-verity` root filesystem, `/etc` and `/boot` on the root image are immutable,
+while `/var` and the EFI system partition (`/boot/efi`) remain writable. Prepare the next update by passing
+`--etc-dir /var/lib/aurora/verified-root/etc` to `aurora-verified-root seal`, `stage`, and `status`, and
+`AURORA_VERIFIED_ROOT_ETC=/var/lib/aurora/verified-root/etc` to `dracut` (writing the temporary initramfs to
+`/var/tmp/`). This keeps `/var/lib/aurora/verified-root/slots`, `/var/lib/aurora/secboot/keys`,
+`/usr/lib/modules`, `/boot/efi`, and `/dev/disk/by-partlabel/aurora-trial` on the live host while staging the
+policy and trial templates on writable `/var`:
 
 ```sh
-STAGING=/var/lib/aurora/verified-root/staging
+ETC_STAGE=/var/lib/aurora/verified-root/etc
 ```
 
-Pass `--root "$STAGING"` to `aurora-verified-root` and `AURORA_VERIFIED_ROOT_ETC="$STAGING/etc/aurora/verified-root"`
-when invoking `dracut` so the newly staged policy and trial templates are baked into the next signed UKI
-initramfs without mutating `/etc` on the active read-only root.
+(`--root DIR` is reserved for complete offline/chroot sysroots and tests where `/var`, `/usr`, `/boot/efi`,
+and `/etc` all reside inside `DIR`.)
 
 ### 1. Seal a slot image and deploy it to the inactive partition
 
 ```sh
-sudo aurora-verified-root --root "$STAGING" seal /var/tmp/rootfs-B.img --slot B \
-    --tree "$STAGING/var/lib/aurora/verified-root/B.tree" \
+sudo aurora-verified-root seal /var/tmp/rootfs-B.img --slot B \
+    --etc-dir "$ETC_STAGE" \
+    --tree /var/lib/aurora/verified-root/B.tree \
     --state-uuid "$(cryptsetup luksUUID /dev/nvme0n1pX)"
 ```
 
 `seal` runs `veritysetup format` and `veritysetup verify`, derives `data_partuuid` / `hash_partuuid`, and
-records the slot manifest under `slots/B.json`. Pass `--gpt PATH` to assemble a self-contained Discoverable
-Partitions GPT image, and `--require-authenticated-state` when `/var` uses `luks2` + `hmac-sha256`.
+records the slot manifest under `/var/lib/aurora/verified-root/slots/B.json`. Pass `--gpt PATH` to assemble a
+self-contained Discoverable Partitions GPT image, and `--require-authenticated-state` when `/var` uses
+`luks2` + `hmac-sha256`.
 
 Deploy the sealed image and hash tree onto the inactive slot's root and verity partitions (for example
 `/dev/nvme0n1p3` and `/dev/nvme0n1p4`), then set their GPT partition UUIDs to the `data_partuuid` and
@@ -146,7 +152,7 @@ by `/dev/disk/by-partuuid/`:
 
 ```sh
 sudo dd if=/var/tmp/rootfs-B.img of=/dev/nvme0n1p3 bs=4M conv=fsync status=progress
-sudo dd if="$STAGING/var/lib/aurora/verified-root/B.tree" of=/dev/nvme0n1p4 bs=4M conv=fsync status=progress
+sudo dd if=/var/lib/aurora/verified-root/B.tree of=/dev/nvme0n1p4 bs=4M conv=fsync status=progress
 sudo sfdisk --part-uuid /dev/nvme0n1 3 "$DATA_PARTUUID_B"
 sudo sfdisk --part-uuid /dev/nvme0n1 4 "$HASH_PARTUUID_B"
 ```
@@ -154,30 +160,32 @@ sudo sfdisk --part-uuid /dev/nvme0n1 4 "$HASH_PARTUUID_B"
 ### 2. Verify sealed images
 
 ```sh
-sudo aurora-verified-root --root "$STAGING" verify --all --uki /boot/efi/EFI/BOOT/BOOTAA64.EFI
+sudo aurora-verified-root verify --all --uki /boot/efi/EFI/BOOT/BOOTAA64.EFI
 ```
 
 ### 3. Stage an A/B update, build the initramfs and owner-signed UKI, and arm the trial
 
 ```sh
-sudo aurora-verified-root --root "$STAGING" stage --candidate B --fallback A \
+sudo aurora-verified-root stage --candidate B --fallback A \
+    --etc-dir "$ETC_STAGE" \
     --kver "$(uname -r)" --no-uki --no-arm
 
-sudo AURORA_VERIFIED_ROOT_ETC="$STAGING/etc/aurora/verified-root" \
-    dracut -f --add aurora-verified-root "$STAGING/initramfs-$(uname -r).img" "$(uname -r)"
+sudo AURORA_VERIFIED_ROOT_ETC="$ETC_STAGE" \
+    dracut -f --add aurora-verified-root "/var/tmp/initramfs-$(uname -r).img" "$(uname -r)"
 
-sudo aurora-verified-root --root "$STAGING" stage --candidate B --fallback A \
+sudo aurora-verified-root stage --candidate B --fallback A \
+    --etc-dir "$ETC_STAGE" \
     --kver "$(uname -r)" \
     --reuse-generation \
-    --initrd "$STAGING/initramfs-$(uname -r).img" \
+    --initrd "/var/tmp/initramfs-$(uname -r).img" \
     --trial-dev /dev/disk/by-partlabel/aurora-trial
 ```
 
-`stage` writes the signed-policy bundle (`etc/aurora/verified-root/`), builds and signs the UKI via
+`stage` writes the signed-policy bundle into `--etc-dir`, builds and signs the UKI via
 `aurora-secboot uki build`, verifies the UKI, and writes the `armed` trial record to `--trial-dev` (after
 verifying the trial device is exactly 4096 bytes and flushing/verifying readback). Pass `--reuse-generation`
 on the final `stage` invocation so the `armed` record written to `--trial-dev` keeps the exact generation UUID
-embedded in the initramfs.
+embedded in the initramfs. Inspect staged state at any time with `aurora-verified-root status --etc-dir "$ETC_STAGE"`.
 
 ### 4. Boot, confirm, or roll back
 
