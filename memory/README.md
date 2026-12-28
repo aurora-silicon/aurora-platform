@@ -30,8 +30,8 @@ desktop memory waste while leaving 16+ GB Macs untouched:
   `systemd-tmpfiles-setup.service`. Explicit `MADV_HUGEPAGE` callers (FEX, games, JVMs) still get
   2 MiB hugepages without inflating small desktop heaps and glibc thread arenas.
 - **glibc malloc arena and THP diet**: `/usr/lib/systemd/{system,user}-environment-generators/50-aurora-mem-8gb`
-  sets `GLIBC_TUNABLES=glibc.malloc.hugetlb=0:glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=65536`,
-  `MALLOC_ARENA_MAX=2`, and `MALLOC_TRIM_THRESHOLD_=65536` when `MemTotal <= 9 GiB`, yielding to any
+  sets `GLIBC_TUNABLES=glibc.malloc.hugetlb=0:glibc.malloc.arena_max=2` and
+  `MALLOC_ARENA_MAX=2` when `MemTotal <= 9 GiB`, yielding to any
   variable already set in `/etc/environment`, `/etc/environment.d/`, or `~/.config/environment.d/`.
 - **Volatile journald cap**: `aurora-mem-8gb.service` installs `/run/systemd/journald.conf.d/50-aurora-mem-8gb.conf`
   before `systemd-journald.service` (`RuntimeMaxUse=32M`, `RuntimeMaxFileSize=8M`).

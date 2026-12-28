@@ -98,9 +98,8 @@ class Memory8GBDietTests(unittest.TestCase):
 
     def test_generator_memory_thresholds(self):
         expected = [
-            'GLIBC_TUNABLES=glibc.malloc.hugetlb=0:glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=65536',
+            'GLIBC_TUNABLES=glibc.malloc.hugetlb=0:glibc.malloc.arena_max=2',
             'MALLOC_ARENA_MAX=2',
-            'MALLOC_TRIM_THRESHOLD_=65536',
         ]
         # 7.3 GiB (MacBook Neo), 8 GiB, and exact 9 GiB boundary apply the diet.
         for kib in (7651440, 8388608, 9437184):
@@ -116,20 +115,17 @@ class Memory8GBDietTests(unittest.TestCase):
         # User set MALLOC_ARENA_MAX -> omit arena_max from both GLIBC_TUNABLES and MALLOC_ARENA_MAX.
         out = self._run_generator(self.usr_gen, 7651440, extra_env={'MALLOC_ARENA_MAX': '8'})
         self.assertEqual(out, [
-            'GLIBC_TUNABLES=glibc.malloc.hugetlb=0:glibc.malloc.trim_threshold=65536',
-            'MALLOC_TRIM_THRESHOLD_=65536',
+            'GLIBC_TUNABLES=glibc.malloc.hugetlb=0',
         ])
         # User set GLIBC_TUNABLES -> leave GLIBC_TUNABLES untouched.
         out = self._run_generator(self.usr_gen, 7651440, extra_env={'GLIBC_TUNABLES': 'glibc.malloc.hugetlb=1'})
         self.assertEqual(out, [
             'MALLOC_ARENA_MAX=2',
-            'MALLOC_TRIM_THRESHOLD_=65536',
         ])
-        # User set all three -> emit nothing.
+        # User set both -> emit nothing.
         out = self._run_generator(self.usr_gen, 7651440, extra_env={
             'GLIBC_TUNABLES': 'glibc.malloc.hugetlb=1',
             'MALLOC_ARENA_MAX': '8',
-            'MALLOC_TRIM_THRESHOLD_': '131072',
         })
         self.assertEqual(out, [])
 
