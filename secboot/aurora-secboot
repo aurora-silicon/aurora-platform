@@ -11,6 +11,7 @@ import argparse
 import base64
 import errno
 import fcntl
+import glob
 import gzip
 import hashlib
 import json
@@ -639,6 +640,192 @@ def vendorfw_commit_and_publish(sysobj, cfg, binding, needs_pin, publish):
         os.close(lock)
 
 
+def fstab_root(sysobj):
+    """Return (uuid, subvol, ro_rw) for the '/' row of /etc/fstab, or None if absent/unmatched."""
+    text = sysobj.read('/etc/fstab')
+    if not text:
+        return None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        fields = line.split()
+        if len(fields) < 4 or fields[1] != '/':
+            continue
+        spec, opts = fields[0], fields[3]
+        if not spec.upper().startswith('UUID='):
+            return None
+        root_uuid = spec.split('=', 1)[1].strip()
+        if not re.fullmatch(r'[0-9a-fA-F-]{8,36}', root_uuid):
+            return None
+        opt_list = [o for o in opts.split(',') if o]
+        subvol = None
+        for o in opt_list:
+            if o.startswith('subvol='):
+                v = o.split('=', 1)[1].lstrip('/')
+                if v:
+                    subvol = v
+        ro_rw = 'ro' if 'ro' in opt_list else 'rw'
+        return root_uuid, subvol, ro_rw
+    return None
+
+
+def read_install_ids(sysobj, cfg):
+    """Read Aurora/install-ids (or aurora/install-ids) from the ESP when present."""
+    if not hasattr(sysobj, 'esp'):
+        return {}
+    try:
+        esp = sysobj.esp(cfg)
+    except (OSError, Refusal, KeyError):
+        return {}
+    for rel in ('Aurora/install-ids', 'aurora/install-ids'):
+        p = os.path.join(esp, rel)
+        try:
+            with open(p, 'r') as f:
+                text = f.read()
+        except OSError:
+            continue
+        out = {}
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            k, v = line.split('=', 1)
+            out[k.strip()] = v.strip().strip('"').strip("'")
+        if out:
+            return out
+    return {}
+
+
+def grub_default_cmdline(sysobj, fstab_info):
+    """Derive the installed command line from /etc/fstab and /etc/default/grub{,.d/*.cfg}."""
+    if fstab_info is None or not hasattr(sysobj, 'path'):
+        return None
+    grub_default = sysobj.path('/etc/default/grub')
+    grub_dropins = sysobj.path('/etc/default/grub.d')
+    has_default = os.path.isfile(grub_default)
+    dropins = sorted(glob.glob(os.path.join(grub_dropins, '*.cfg'))) if os.path.isdir(grub_dropins) else []
+    if not has_default and not dropins:
+        return None
+    script = (
+        'set -ea\n'
+        'if [ -r "$1" ]; then . "$1"; fi\n'
+        'shift\n'
+        'for d in "$@"; do if [ -r "$d" ]; then . "$d"; fi; done\n'
+        'printf "%s %s\\n" "${GRUB_CMDLINE_LINUX-}" "${GRUB_CMDLINE_LINUX_DEFAULT-}"\n'
+    )
+    r = subprocess.run(
+        ['bash', '-c', script, 'grub-defaults', grub_default, *dropins],
+        env={'PATH': '/usr/bin:/bin'},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    if r.returncode != 0:
+        err = (r.stderr or '').strip() or f'exit {r.returncode}'
+        raise Refusal(f'cannot read GRUB command-line defaults from {grub_default}: {err}.')
+    root_uuid, subvol, ro_rw = fstab_info
+    rootflags = [f'subvol={subvol}'] if subvol else []
+    words = []
+    for word in split_cmdline(r.stdout.replace('\n', ' ')):
+        bare = word.strip('"')
+        if bare.startswith('root=') or bare in ('ro', 'rw'):
+            continue
+        if bare.startswith('rootflags='):
+            for flag in bare.split('=', 1)[1].split(','):
+                if not flag:
+                    continue
+                if flag.startswith(('subvol=', 'subvolid=')) and subvol:
+                    continue
+                if flag not in rootflags:
+                    rootflags.append(flag)
+            continue
+        if word not in words:
+            words.append(word)
+    parts = [f'root=UUID={root_uuid}', ro_rw]
+    if rootflags:
+        parts.append('rootflags=' + ','.join(rootflags))
+    parts.extend(words)
+    return ' '.join(parts)
+
+
+def _dev_identity(sysobj, spec):
+    """Resolve a root=/fstab device spec under sysobj to a comparable identity, or None."""
+    if not hasattr(sysobj, 'path') or not spec:
+        return None
+    upper = spec.upper()
+    candidates = []
+    for prefix, by_dir in (
+        ('UUID=', '/dev/disk/by-uuid/'),
+        ('PARTUUID=', '/dev/disk/by-partuuid/'),
+        ('LABEL=', '/dev/disk/by-label/'),
+        ('PARTLABEL=', '/dev/disk/by-partlabel/'),
+    ):
+        if upper.startswith(prefix):
+            val = spec.split('=', 1)[1].strip()
+            if not val or '/' in val or val in ('.', '..'):
+                return None
+            candidates.append(by_dir + val)
+            if prefix in ('UUID=', 'PARTUUID=') and val.lower() != val:
+                candidates.append(by_dir + val.lower())
+            break
+    else:
+        if spec.startswith('/'):
+            candidates.append(spec)
+        else:
+            return None
+    for rel in candidates:
+        p = sysobj.path(rel)
+        seen = 0
+        while os.path.islink(p) and seen < 16:
+            target = os.readlink(p)
+            if os.path.isabs(target):
+                p = sysobj.path(target)
+            else:
+                p = os.path.normpath(os.path.join(os.path.dirname(p), target))
+            seen += 1
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if stat.S_ISBLK(st.st_mode):
+            return ('blk', st.st_rdev)
+        return ('file', st.st_dev, st.st_ino)
+    return None
+
+
+def check_installed_root(sysobj, cfg, tokens, origin, warnings):
+    """Refuse a command line whose root= disagrees with the installed /etc/fstab or install-ids."""
+    root_vals = [t.strip('"').split('=', 1)[1] for t in tokens if t.strip('"').startswith('root=')]
+    last_root = root_vals[-1] if root_vals else None
+    fstab_info = fstab_root(sysobj)
+    if fstab_info is not None:
+        inst_uuid = fstab_info[0]
+        if last_root is None:
+            raise Refusal(f'secure-path command line from {origin} has no root= argument '
+                          f'(installed /etc/fstab root is UUID={inst_uuid}; pass --cmdline-file to override).')
+        if last_root.upper().startswith('UUID='):
+            if last_root.split('=', 1)[1].lower() != inst_uuid.lower():
+                raise Refusal(f'secure-path command line from {origin} names root={last_root}, not the installed '
+                              f'/etc/fstab root UUID={inst_uuid} (pass --cmdline-file to override).')
+        else:
+            got_dev = _dev_identity(sysobj, last_root)
+            want_dev = _dev_identity(sysobj, f'UUID={inst_uuid}')
+            if got_dev is not None and want_dev is not None:
+                if got_dev != want_dev:
+                    raise Refusal(f'secure-path command line from {origin} names root={last_root}, which resolves to '
+                                  f'a different device than the installed /etc/fstab root UUID={inst_uuid} '
+                                  '(pass --cmdline-file to override).')
+            else:
+                warnings.append(f'could not verify whether root={last_root} from {origin} matches '
+                                f'installed /etc/fstab root UUID={inst_uuid}')
+    ids = read_install_ids(sysobj, cfg)
+    img_uuid = ids.get('image_root_uuid')
+    inst_id_uuid = ids.get('root_uuid')
+    if img_uuid and inst_id_uuid and img_uuid.lower() != inst_id_uuid.lower() and last_root is not None:
+        if last_root.upper().startswith('UUID=') and last_root.split('=', 1)[1].lower() == img_uuid.lower():
+            raise Refusal(f'secure-path command line from {origin} names image_root_uuid ({img_uuid}) from '
+                          f'install-ids instead of installed root_uuid ({inst_id_uuid}).')
+
+
 def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None, vendorfw=None):
     if source is not None:
         try:
@@ -650,9 +837,14 @@ def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None, vendorfw=None
     else:
         text = sysobj.read('/etc/kernel/cmdline')
         origin = '/etc/kernel/cmdline'
-        if text is None:
-            text = sysobj.read('/proc/cmdline') or ''
-            origin = '/proc/cmdline'
+        if text is None or not text.strip():
+            derived = grub_default_cmdline(sysobj, fstab_root(sysobj))
+            if derived is not None:
+                text = derived
+                origin = '/etc/default/grub'
+            else:
+                text = sysobj.read('/proc/cmdline') or ''
+                origin = '/proc/cmdline'
     if '\0' in text or text.count('"') % 2:
         raise Refusal('secure-path command line contains a NUL or an unclosed quote.')
     tokens, warnings = [], []
@@ -673,6 +865,8 @@ def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None, vendorfw=None
             warnings.append(f"removed '{t}' from the secure-path command line: it {why}")
             continue
         tokens.append(t)
+    if source is None:
+        check_installed_root(sysobj, cfg, tokens, origin, warnings)
     # The shared kernel has SELinux and AppArmor and starts SELinux when nothing
     # selects one. Without an SELinux setup that means no policy at all, so select
     # AppArmor. Looking for the kernel package's GRUB drop-in would be too late:
@@ -1182,14 +1376,24 @@ def cmd_enable(sysobj, cfg, args):
 def cmd_disable(sysobj, cfg, args):
     esp = sysobj.esp(cfg)
     loader, saved = os.path.join(esp, BOOT_LOADER), os.path.join(esp, SAVED_LOADER)
+    enforcing = enforcing_stage2_seeds(sysobj, cfg)
     changes = []
     if os.path.exists(loader) and not is_uki(loader):
+        for p, ders in enforcing:
+            if seed_verdict(loader, ders) != 'verified':
+                raise Refusal(f'Stage 2 ({p}) enforces UEFI Secure Boot: {loader} is unsigned or unverified '
+                              'and will fail to boot. Install a signed UKI ("aurora-secboot enable") or '
+                              'restore an unseeded Stage 2 before disabling.')
         # A boot loader is already in place (put back, or newer than the saved copy).
         if os.path.exists(saved):
             os.unlink(saved)
             fsync_dir(os.path.dirname(saved))
             changes.append(f'{loader} is already a boot loader; removed the stale {saved}')
     elif os.path.exists(saved):
+        for p, ders in enforcing:
+            if seed_verdict(saved, ders) != 'verified':
+                raise Refusal(f'Stage 2 ({p}) enforces UEFI Secure Boot: refusing to put unsigned or unverified '
+                              f'{saved} back as {loader} (rebooting would loop). Restore an unseeded Stage 2 first.')
         replace_loader(saved, loader)
         changes.append(f'put the previous loader back as {loader}')
     elif os.path.exists(loader):
@@ -1689,10 +1893,20 @@ def seeded_stage2s(sysobj, cfg):
     """(path, db certificates) of each ESP Stage 2 (and staged .next) whose U-Boot holds Secure Boot keys."""
     try:
         target = stage2_target(sysobj, cfg, argparse.Namespace(path=None))
+        candidates = (target, target + '.next')
     except Refusal:
-        return []
+        try:
+            esp = sysobj.esp(cfg)
+        except (OSError, Refusal, KeyError):
+            return []
+        candidates = (
+            os.path.join(esp, STAGE2_STANDARD),
+            os.path.join(esp, STAGE2_STANDARD + '.next'),
+            os.path.join(esp, STAGE2_CONFINED),
+            os.path.join(esp, STAGE2_CONFINED + '.next'),
+        )
     out = []
-    for p in (target, target + '.next'):
+    for p in candidates:
         try:
             with open(p, 'rb') as f:
                 data = f.read()
@@ -1847,12 +2061,54 @@ def trailer_strands(sysobj, data):
             'the trailer (aura#710) or update Stage 1 first.')
 
 
+def stage2_enforcing(sysobj, cfg, data=None):
+    """True when Stage 2 or U-Boot enforces UEFI Secure Boot on EFI/BOOT/BOOTAA64.EFI.
+
+    An installer preference of ENFORCE=on alone is not a live enforcement policy; check
+    the on-disk Stage 2 descriptor, UEFI SecureBoot=1, or the measured boot record.
+    """
+    if data is not None and enforced_stage2(data):
+        return True
+    if efivar(sysobj, 'SecureBoot') == 1:
+        return True
+    _, entries = boot_record(sysobj)
+    if any(e.get('policy') == 'enforce' for e in entries):
+        return True
+    if (sysobj.read(f'{BOOT_SECURITY}/advisory') or '').strip() == '0':
+        return True
+    return False
+
+
+def enforcing_stage2_seeds(sysobj, cfg):
+    """(path, db certs) for each ESP Stage 2 whose U-Boot enforces UEFI Secure Boot."""
+    out = []
+    live_enforcing = stage2_enforcing(sysobj, cfg)
+    for p, ders in seeded_stage2s(sysobj, cfg):
+        if live_enforcing:
+            out.append((p, ders))
+            continue
+        try:
+            with open(p, 'rb') as f:
+                data = f.read()
+        except OSError:
+            continue
+        if enforced_stage2(data):
+            out.append((p, ders))
+    return out
+
+
 def check_stage2_update(sysobj, cfg, signed, why=None, *, require_payloads=False):
     """Keep an enforcing install bootable. The installer preference alone is not a live policy."""
     _, entries = boot_record(sysobj)
     checks = [e for e in entries if e['stage'] == 'stage1' and e['component'] == 'next-stage']
     enforce = any(e['policy'] == 'enforce' for e in checks)
     if not enforce and not require_payloads:
+        if signed is not None and seed_db_certs(signed) and stage2_enforcing(sysobj, cfg, signed):
+            loader = os.path.join(sysobj.esp(cfg), BOOT_LOADER)
+            if not os.path.exists(loader) or not is_uki(loader) or seed_verdict(loader, seed_db_certs(signed)) != 'verified':
+                raise Refusal(f'Stage 2 enforces UEFI Secure Boot: {loader} must be a UKI that its U-Boot '
+                              'verifies (an unsigned loader causes a boot loop). Run "aurora-secboot enable" '
+                              'with a signed UKI first.')
         return
     if len(checks) > 1:
         raise Refusal('ambiguous Stage 1 next-stage measurements.')
@@ -2310,11 +2566,19 @@ def collect_status(sysobj, cfg):
         'path': pol['path'],
         'enforce': pol['values'].get('ENFORCE', 'off'),
     }
+    enforcing = enforcing_stage2_seeds(sysobj, cfg)
+    loader_path = os.path.join(esp, BOOT_LOADER)
+    st['enforcing_loader_unverified'] = bool(enforcing) and (
+        not os.path.exists(loader_path) or any(seed_verdict(loader_path, ders) != 'verified' for _, ders in enforcing)
+    )
     st['first_gap'] = first_gap(st)
     return st
 
 
 def first_gap(st):
+    if st.get('enforcing_loader_unverified'):
+        return ('Stage 2 enforces UEFI Secure Boot but EFI/BOOT/BOOTAA64.EFI is absent, unsigned or unverified '
+                '(rebooting will loop; run "aurora-secboot enable" or restore an unseeded Stage 2)')
     rec = st['boot_security']
     if rec is None:
         return 'no boot security record (/sys/firmware/aurora/boot_security): the Stage 2 predates it'
@@ -2375,6 +2639,9 @@ def cmd_status(sysobj, cfg, args):
     bl = st['boot_loader']
     print('BOOTAA64.EFI: ' + ('absent' if not bl else f'{bl["kind"]}, {bl["verdict"]}' +
                                (', previous loader saved' if bl['saved_loader'] else '')))
+    if st.get('enforcing_loader_unverified'):
+        print('warning: committed enforcing Stage 2 requires a signed EFI/BOOT/BOOTAA64.EFI; rebooting now will '
+              'loop (run "aurora-secboot enable" or restore an unseeded Stage 2)')
     for u in st['ukis']:
         print(f'UKI {u["path"]}: {u["verdict"]}')
     if not st['ukis']:
