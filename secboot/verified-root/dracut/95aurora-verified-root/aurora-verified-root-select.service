@@ -1,0 +1,11 @@
+[Unit]
+Description=Select and verify A/B dm-verity root slot
+DefaultDependencies=no
+After=systemd-udevd.service systemd-udev-settle.service dracut-initqueue.service local-fs-pre.target
+Before=aurora-verified-root-verify.service sysroot.mount
+FailureAction=poweroff-force
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/aurora/aurora-verified-root-verity select

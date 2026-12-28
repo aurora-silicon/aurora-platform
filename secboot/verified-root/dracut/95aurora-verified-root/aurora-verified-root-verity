@@ -1,0 +1,165 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Precheck whole-device dm-verity integrity before exposing /dev/mapper/root,
+# verify active dm-verity mapping parameters before sysroot.mount, and handle
+# A/B slot verification with deterministic fallback.
+set -euo pipefail
+export PATH="${PATH:-/usr/bin:/usr/sbin:/bin:/sbin}:/usr/bin:/usr/sbin:/bin:/sbin" LC_ALL=C
+
+ETC_DIR=${AURORA_VR_ETC:-/etc/aurora/verified-root}
+PROC_DIR=${AURORA_VR_PROC:-/proc}
+SYS_DIR=${AURORA_VR_SYS:-/sys}
+RUN_DIR=${AURORA_VR_RUN:-/run/aurora-verified-root}
+DEV_DIR=${AURORA_VR_DEV:-/dev}
+SYSROOT=${AURORA_VR_SYSROOT:-/sysroot}
+VERITYSETUP=${AURORA_VR_VERITYSETUP:-veritysetup}
+SYSTEMD_VERITYSETUP=${AURORA_VR_SYSTEMD_VERITYSETUP:-/usr/lib/systemd/systemd-veritysetup}
+SYSTEMD_RUN_DIR=${AURORA_VR_SYSTEMD_RUN_DIR:-/run/systemd/system}
+SELECT_BIN=${AURORA_VR_SELECT_BIN:-/usr/libexec/aurora/aurora-verified-root-select}
+
+check_boot_preconditions() {
+    [[ $(< "$PROC_DIR/1/comm") == systemd ]]
+    [[ -f ${AURORA_VR_INITRD_RELEASE:-/etc/initrd-release} ]]
+    grep -Fq '[integrity]' "$SYS_DIR/kernel/security/lockdown" || \
+        grep -Fq '[confidentiality]' "$SYS_DIR/kernel/security/lockdown"
+    grep -qx Y "$SYS_DIR/module/module/parameters/sig_enforce"
+    grep -qx 1 "$PROC_DIR/sys/kernel/kexec_load_disabled"
+    local sb
+    sb=$(od -An -tu1 -j4 -N1 "$SYS_DIR/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
+    [[ $((sb)) == 1 ]]
+    if [[ -f $ETC_DIR/expected-kernel ]]; then
+        [[ $(< "$PROC_DIR/sys/kernel/osrelease") == "$(< "$ETC_DIR/expected-kernel")" ]]
+    fi
+}
+
+verify_whole_root() {
+    local slot=$1 data=$2 tree=$3 hash=$4 rc reason
+    mkdir -p "$RUN_DIR"
+    if "$VERITYSETUP" verify "$data" "$tree" "$hash" >"$RUN_DIR/verity-check" 2>&1; then
+        return 0
+    else
+        rc=$?
+    fi
+    # Only explicit integrity or root-hash failures may trigger fallback.
+    # Operational/tool/missing-disk errors must halt immediately.
+    if [[ $rc == 2 ]] && grep -q '^Verification failed at position ' "$RUN_DIR/verity-check"; then
+        reason=integrity
+    elif [[ $rc == 1 ]] && grep -Fxq 'Verification of root hash failed.' "$RUN_DIR/verity-check"; then
+        reason=root-hash
+    else
+        cat "$RUN_DIR/verity-check" >&2
+        exit "$rc"
+    fi
+    printf 'VERITY refused %s %s\n' "$slot" "$reason"
+    return 1
+}
+
+read_slot_spec() {
+    local spec_file=$1
+    read -r slot hash left right sectors <"$spec_file"
+    [[ $slot =~ ^[AB]$ && $hash =~ ^[a-f0-9]{64}$ ]]
+    [[ $left =~ ^[0-9a-f-]{36}$ && $right =~ ^[0-9a-f-]{36}$ ]]
+    if [[ -z ${sectors:-} ]]; then
+        local data_real
+        data_real=$(readlink -f "$DEV_DIR/disk/by-partuuid/$left")
+        sectors=$(< "$SYS_DIR/class/block/${data_real##*/}/size")
+    fi
+    [[ $sectors =~ ^[0-9]+$ && $sectors -gt 0 ]]
+    blocks=$((sectors / 8))
+    data=${AURORA_VR_DATA_DEV:-$DEV_DIR/disk/by-partuuid/$left}
+    tree=${AURORA_VR_TREE_DEV:-$DEV_DIR/disk/by-partuuid/$right}
+    [[ -b $data || -n ${AURORA_VR_DATA_DEV:-} || ( ${AURORA_VR_ALLOW_REGULAR:-0} == 1 && -e $data ) ]]
+    [[ -b $tree || -n ${AURORA_VR_TREE_DEV:-} || ( ${AURORA_VR_ALLOW_REGULAR:-0} == 1 && -e $tree ) ]]
+}
+
+activate_direct_slot() {
+    local target_slot=$1 is_trial=$2
+    local slot hash left right sectors blocks data tree
+    read_slot_spec "$ETC_DIR/expected-$target_slot"
+    printf 'VERITY direct %s secure-boot=1\n' "$slot"
+    if verify_whole_root "$slot" "$data" "$tree" "$hash"; then
+        "$SYSTEMD_VERITYSETUP" attach root "$data" "$tree" "$hash"
+        mkdir -p "$RUN_DIR"
+        printf '%s\n' "$slot" >"$RUN_DIR/selected-slot"
+        if [[ $is_trial == yes ]]; then
+            mkdir -p "$SYSTEMD_RUN_DIR/aurora-verified-root-commit.service.d"
+            printf '[Unit]\nFailureAction=reboot-force\n' \
+                >"$SYSTEMD_RUN_DIR/aurora-verified-root-commit.service.d/trial.conf"
+        fi
+        return 0
+    fi
+    local fallback
+    fallback=$(< "$RUN_DIR/fallback-slot")
+    [[ $slot != "$fallback" ]] || exit 1
+    # Confirmed candidate failed integrity: retire it to spent before activating fallback
+    # so restoring the bytes alone cannot retry a damaged candidate.
+    if [[ $is_trial == no && -f $RUN_DIR/confirmed-device ]]; then
+        local dev_path
+        dev_path=$(< "$RUN_DIR/confirmed-device")
+        cmp -s -n 4096 "$ETC_DIR/trial/good" "$dev_path"
+        dd if="$ETC_DIR/trial/spent" of="$dev_path" bs=4096 count=1 conv=notrunc,fsync status=none
+        cmp -s -n 4096 "$ETC_DIR/trial/spent" "$dev_path"
+        echo "TRIAL retired $slot"
+    fi
+    rm -f "$RUN_DIR/trial-device" "$RUN_DIR/spent" "$RUN_DIR/good" "$RUN_DIR/confirmed-device"
+    rm -f "$SYSTEMD_RUN_DIR/aurora-verified-root-commit.service.d/trial.conf"
+    activate_direct_slot "$fallback" no
+}
+
+verify_active_mapping() {
+    local slot hash left right sectors blocks data tree spec_file
+    if [[ -f $RUN_DIR/selected-slot && -f $ETC_DIR/expected-$(< "$RUN_DIR/selected-slot") ]]; then
+        spec_file="$ETC_DIR/expected-$(< "$RUN_DIR/selected-slot")"
+    else
+        spec_file="$ETC_DIR/expected-root"
+    fi
+    read_slot_spec "$spec_file"
+    [[ -b $DEV_DIR/mapper/root || ( ${AURORA_VR_ALLOW_REGULAR:-0} == 1 && -e $DEV_DIR/mapper/root ) ]]
+    local dm_name
+    dm_name=$(grep -l '^root$' "$SYS_DIR"/block/dm-*/dm/name | head -n 1)
+    [[ -n $dm_name ]]
+    local dm_dir=${dm_name%/dm/name}
+    grep -qx 1 "$dm_dir/ro"
+    grep -qx "$sectors" "$dm_dir/size"
+    local data_real tree_real datadev treedev
+    data_real=$(readlink -f "$data")
+    tree_real=$(readlink -f "$tree")
+    datadev=$(< "$SYS_DIR/class/block/${data_real##*/}/dev")
+    treedev=$(< "$SYS_DIR/class/block/${tree_real##*/}/dev")
+    dmsetup table root | grep -Eq "^0 $sectors verity 1 $datadev $treedev 4096 4096 $blocks 1 sha256 $hash "
+    dmsetup status root | grep -Eq 'verity V'
+    mkdir -p "$RUN_DIR"
+    printf '%s\n' "$slot" >"$RUN_DIR/checked-root"
+    printf 'VERITY verified %s\n' "$slot"
+}
+
+case "${1:-verify}" in
+    precheck)
+        check_boot_preconditions
+        [[ ! -e $DEV_DIR/mapper/root ]]
+        read_slot_spec "$ETC_DIR/expected-root"
+        grep -qw "roothash=$hash" "$PROC_DIR/cmdline"
+        verify_whole_root "$slot" "$data" "$tree" "$hash"
+        ;;
+    select)
+        check_boot_preconditions
+        [[ ! -e $DEV_DIR/mapper/root ]]
+        local_trial=no
+        # shellcheck source=aurora-verified-root-select
+        source "$SELECT_BIN"
+        if select_slot; then
+            if [[ -f $RUN_DIR/trial-device ]]; then local_trial=yes; fi
+            activate_direct_slot "$(< "$RUN_DIR/candidate-slot")" "$local_trial"
+        else
+            activate_direct_slot "$(< "$RUN_DIR/fallback-slot")" no
+        fi
+        ;;
+    verify)
+        check_boot_preconditions
+        verify_active_mapping
+        ;;
+    *)
+        echo "usage: $0 {precheck|select|verify}" >&2
+        exit 2
+        ;;
+esac

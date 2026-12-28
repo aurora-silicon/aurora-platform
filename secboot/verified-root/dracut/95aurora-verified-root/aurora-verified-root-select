@@ -1,0 +1,119 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Select between signed A/B dm-verity root slots using a 4096-byte trial record.
+# The record device supplies availability state only (armed/spent/good); it never
+# supplies a root hash, partition UUID, kernel release, or state UUID.
+set -euo pipefail
+
+ETC_DIR=${AURORA_VR_ETC:-/etc/aurora/verified-root}
+RUN_DIR=${AURORA_VR_RUN:-/run/aurora-verified-root}
+DEV_TRIAL=${AURORA_VR_TRIAL_DEV:-/dev/disk/by-partlabel/aurora-trial}
+SYS_BLOCK=${AURORA_VR_SYS:-/sys}/block
+SYS_CLASS_BLOCK=${AURORA_VR_SYS:-/sys}/class/block
+
+select_slot() {
+    local candidate=B fallback=A
+    if [[ -f $ETC_DIR/candidate-slot ]]; then
+        candidate=$(< "$ETC_DIR/candidate-slot")
+    fi
+    if [[ -f $ETC_DIR/fallback-slot ]]; then
+        fallback=$(< "$ETC_DIR/fallback-slot")
+    fi
+    [[ $candidate =~ ^[AB]$ && $fallback =~ ^[AB]$ && $candidate != "$fallback" ]] || {
+        echo "TRIAL invalid-policy"
+        return 1
+    }
+
+    mkdir -p "$RUN_DIR"
+    rm -f "$RUN_DIR/trial-device" "$RUN_DIR/confirmed-device" "$RUN_DIR/spent" "$RUN_DIR/good"
+    printf '%s\n' "$fallback" >"$RUN_DIR/fallback-slot"
+    printf '%s\n' "$candidate" >"$RUN_DIR/candidate-slot"
+
+    local dev_path="" count=0
+    if [[ -n ${AURORA_VR_TRIAL_DEV:-} && -e $AURORA_VR_TRIAL_DEV ]]; then
+        dev_path=$AURORA_VR_TRIAL_DEV
+        count=1
+    elif [[ -e $DEV_TRIAL ]]; then
+        dev_path=$(readlink -f "$DEV_TRIAL")
+        count=1
+    else
+        local node
+        for node in "$SYS_BLOCK"/vd* "$SYS_BLOCK"/nvme*; do
+            [[ -r $node/serial && $(< "$node/serial") == aurora-trial ]] || continue
+            dev_path=${AURORA_VR_DEV:-/dev}/${node##*/}
+            count=$((count + 1))
+        done
+    fi
+
+    if [[ $count -ne 1 || -z $dev_path || ! -e $dev_path ]]; then
+        if [[ $count -gt 1 ]]; then
+            echo "TRIAL fallback (duplicate trial device)"
+        else
+            echo "TRIAL fallback (no trial device)"
+        fi
+        printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"
+        return 1
+    fi
+
+    local base=${dev_path##*/}
+    local size_path=""
+    if [[ -r $SYS_CLASS_BLOCK/$base/size ]]; then
+        size_path="$SYS_CLASS_BLOCK/$base/size"
+    elif [[ -r $SYS_BLOCK/$base/size ]]; then
+        size_path="$SYS_BLOCK/$base/size"
+    fi
+    if [[ -n $size_path && $(< "$size_path") != 8 ]]; then
+        echo "TRIAL fallback (trial device size != 4096 bytes)"
+        printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"
+        return 1
+    fi
+    local ro_path=""
+    if [[ -r $SYS_CLASS_BLOCK/$base/ro ]]; then
+        ro_path="$SYS_CLASS_BLOCK/$base/ro"
+    elif [[ -r $SYS_BLOCK/$base/ro ]]; then
+        ro_path="$SYS_BLOCK/$base/ro"
+    fi
+    if [[ -n $ro_path && $(< "$ro_path") != 0 ]]; then
+        echo "TRIAL fallback (trial device read-only)"
+        printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"
+        return 1
+    fi
+
+    local armed="$ETC_DIR/trial/armed" spent="$ETC_DIR/trial/spent" good="$ETC_DIR/trial/good"
+    [[ -f $armed && -f $spent && -f $good ]] || {
+        echo "TRIAL fallback (missing trial templates)"
+        printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"
+        return 1
+    }
+
+    if cmp -s -n 4096 "$good" "$dev_path"; then
+        printf '%s\n' "$candidate" >"$RUN_DIR/selected-slot"
+        printf '%s\n' "$dev_path" >"$RUN_DIR/confirmed-device"
+        echo "TRIAL confirmed"
+        return 0
+    fi
+
+    if cmp -s -n 4096 "$armed" "$dev_path"; then
+        # Consume the one-shot attempt BEFORE touching the candidate root.
+        if ! dd if="$spent" of="$dev_path" bs=4096 count=1 conv=notrunc,fsync status=none || \
+           ! cmp -s -n 4096 "$spent" "$dev_path"; then
+            echo "TRIAL fallback (could not consume trial)"
+            printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"
+            return 1
+        fi
+        cp "$spent" "$RUN_DIR/spent"
+        cp "$good" "$RUN_DIR/good"
+        printf '%s\n' "$dev_path" >"$RUN_DIR/trial-device"
+        printf '%s\n' "$candidate" >"$RUN_DIR/selected-slot"
+        echo "TRIAL consumed"
+        return 0
+    fi
+
+    echo "TRIAL fallback"
+    printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"
+    return 1
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    select_slot
+fi

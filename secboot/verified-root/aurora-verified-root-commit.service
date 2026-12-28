@@ -1,0 +1,17 @@
+[Unit]
+Description=Confirm healthy Aurora verified root boot and commit A/B trial
+Documentation=file:/usr/share/doc/aurora-verified-root/README.md
+Requires=boot-complete.target
+After=boot-complete.target local-fs.target
+ConditionPathExists=/run/aurora-verified-root/trial-device
+FailureAction=reboot
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/aurora-verified-root commit
+UMask=0077
+PrivateNetwork=yes
+
+[Install]
+WantedBy=multi-user.target
