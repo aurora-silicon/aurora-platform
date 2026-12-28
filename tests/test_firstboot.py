@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -34,16 +35,43 @@ class GrubTests(unittest.TestCase):
     def test_fedora_stub_locates_boot_before_any_search(self):
         stub = self.grub.fedora_stub(BOOT, '/grub2')
         self.assert_no_unhinted_search(stub)
-        locate = stub.index('test -f "($aurora_disk,gpt$aurora_number)/grub2/aurora-boot-' + BOOT)
-        search = stub.index('search --no-floppy --fs-uuid --set=root --hint="$aurora_boot" ' + BOOT)
-        self.assertLess(locate, search)
+        self.assertIn('set aurora_marker=/grub2/aurora-boot-' + BOOT, stub)
+        locate = stub.index('test -f "($aurora_disk,gpt$aurora_number)$aurora_marker"')
+        self.assertLess(locate, stub.index('set root="$aurora_boot"'))
+        self.assertIn('export aurora_boot', stub)
+        self.assertNotIn('--fs-uuid', stub)
         # A missing boot filesystem stops with a message; nothing else is probed.
         self.assertIn('Other disks are not searched', stub)
         self.assertNotIn('root-dev-only', stub)
         self.assertIn('"$fw_path"', stub)
 
+    def test_duplicate_image_markers_never_select_the_first_copy(self):
+        for generate, directory in ((self.grub.arch_stub, '/grub'), (self.grub.fedora_stub, '/grub2')):
+            stub = generate(BOOT, directory)
+            # Run the generated discovery loop with two GPT slots on one disk.
+            loop = stub[stub.index('set aurora_boot='):stub.index('  set root=')]
+            for slots, expected in (
+                ('4 8', ''), ('8', 'hd0,gpt8'), ('4', 'hd0,gpt4'), ('', ''),
+                ('4 33', ''), ('32 33', ''), ('4 128', ''), ('32 128', ''),
+                ('33', 'hd0,gpt33'), ('128', 'hd0,gpt128'),
+            ):
+                script = """
+                    aurora_disk=hd0 aurora_esp=hd0,gpt1
+                    set() { export "$1"; }
+                    test() {
+                        for slot in $SLOTS; do
+                            [[ $2 == "(hd0,gpt$slot)$MARKER" ]] && return 0
+                        done
+                        return 1
+                    }
+                """ + loop + '  :\nfi\nprintf "selected=%s" "$aurora_boot"'
+                result = subprocess.run(['bash', '-ec', script], text=True, capture_output=True,
+                                        env=dict(os.environ, SLOTS=slots, MARKER=f'{directory}/aurora-boot-{BOOT}'))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines()[-1], 'selected=' + expected)
+
     def test_arch_stub_compares_uuid_with_probe(self):
-        stub = self.grub.arch_stub(BOOT.upper(), '/grub')
+        stub = self.grub.arch_stub(BOOT.upper(), '/boot/grub')
         self.assert_no_unhinted_search(stub)
         self.assertIn('probe --set=aurora_uuid --fs-uuid', stub)
         self.assertIn(f'= "{BOOT}" ]', stub)
@@ -61,6 +89,10 @@ class GrubTests(unittest.TestCase):
         self.assertIn('set boot="$aurora_esp"\nif [ -z "$boot" ]; then', hardened)
         self.assertTrue(hardened.startswith(self.grub.MARKER))
         self.assertEqual(self.grub.harden_main(hardened, EFI), hardened)
+        upgraded = self.grub.harden_main(hardened, EFI, BOOT)
+        self.assertEqual(upgraded.count('set root="$aurora_boot"'), 2)
+        self.assertNotIn(BOOT, upgraded)
+        self.assertEqual(upgraded.count(self.grub.MARKER), 1)
 
     def test_installed_fedora_tree_is_hardened_in_place(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -95,6 +127,10 @@ class GrubTests(unittest.TestCase):
             mkimage.chmod(0o755)
             changed = self.grub.harden(root, 'arch', BOOT, EFI, mkimage=str(mkimage), modules_dir=str(root))
             self.assertIn(core, changed)
+            self.assertIn(root / f'boot/grub/aurora-boot-{BOOT}', changed)
+            self.assertIn('set root="$aurora_boot"', main.read_text())
+            self.assertNotIn('--fs-uuid', main.read_text())
+            self.assertNotIn('--fs-uuid', core.with_name('grub.cfg').read_text())
             self.assertEqual(core.read_bytes(), b'aurora-core')
             # Run again, as after every update-grub: nothing is rewritten.
             self.assertEqual(self.grub.harden(root, 'arch', BOOT, EFI, mkimage=str(mkimage),
@@ -130,15 +166,16 @@ printf '%s\\n' '{{"device_bytes":"370","device_size":"1000"}}' 'cryptsetup notic
             result = subprocess.run(['bash', '-c', script], env=environment, capture_output=True, text=True, check=True)
             self.assertEqual(result.stdout, 'cryptsetup notice\n')
             calls = [line for line in log.read_text().splitlines() if line != '--ping']
+            KEEP_ON = "This takes a few minutes and happens only once. Don't turn off your Mac."
             self.assertEqual(calls, [
                 'system-update --progress=0',
-                'display-message --text=Encrypting your drive... 0%',
+                'display-message --text=Encrypting your drive... 0%. ' + KEEP_ON,
                 'system-update --progress=37',
-                'hide-message --text=Encrypting your drive... 0%',
-                'display-message --text=Encrypting your drive... 37%',
+                'hide-message --text=Encrypting your drive... 0%. ' + KEEP_ON,
+                'display-message --text=Encrypting your drive... 37%. ' + KEEP_ON,
                 'system-update --progress=100',
-                'hide-message --text=Encrypting your drive... 37%',
-                'display-message --text=Encrypting your drive... 100%',
+                'hide-message --text=Encrypting your drive... 37%. ' + KEEP_ON,
+                'display-message --text=Encrypting your drive... 100%. ' + KEEP_ON,
             ])
             self.assertEqual((temporary / 'progress').read_text(), '100\n')
 
@@ -253,10 +290,193 @@ class UnitTests(unittest.TestCase):
                     quiet_console; restore_console"""], check=True)
                 self.assertEqual(log.read_text().split(), ['mode=no', 'mode='])
 
+    def test_unfinished_id_rebuild_starts_firstboot(self):
+        service = (ROOT / 'systemd/aurora-firstboot.service').read_text()
+        self.assertIn('ConditionPathExists=|/var/lib/aurora/firstboot/ids-changed', service)
+
+    def test_id_rebuild_retries_without_reopening_owner_setup(self):
+        # Owner setup removed pending even though the image builder failed.
+        script = (ROOT / 'libexec/aurora-firstboot').read_text().replace('/proc/cmdline', '/dev/null')
+        for builder, args in [('dracut', '--regenerate-all --force'), ('mkinitcpio', '-P')]:
+            with self.subTest(builder=builder), tempfile.TemporaryDirectory() as temporary:
+                state = Path(temporary)
+                marker = state / 'ids-changed'
+                marker.touch()
+                for tool in ('rm', 'sync', 'flock'):
+                    (state / tool).symlink_to(shutil.which(tool))
+                stub = state / builder
+                stub.write_text('#!/bin/bash\necho "$*" >> "$AURORA_FIRSTBOOT_STATE/calls"\nexit "$STATUS"\n')
+                stub.chmod(0o755)
+                env = dict(PATH=temporary, AURORA_FIRSTBOOT_STATE=temporary, AURORA_RUN_DIR=temporary,
+                           AURORA_SYSTEMD_DIR=str(state / 'no-systemd'), AURORA_BOOT_DIR=str(state / 'no-boot'),
+                           AURORA_NIXOS_MARKER=str(state / 'no-nixos'))
+                for status, remaining, count in [('1', True, 1), ('0', False, 2), ('0', False, 2)]:
+                    subprocess.run(['/bin/bash', '-c', script], env=dict(env, STATUS=status),
+                                   check=True, timeout=10, capture_output=True)
+                    self.assertEqual(marker.exists(), remaining)
+                    self.assertFalse((state / 'pending').exists())
+                    self.assertEqual((state / 'calls').read_text().splitlines(), [args] * count)
+
+    def id_rebuild_env(self, temporary, systemd_run_status=None, loaded=False):
+        state = Path(temporary)
+        (state / 'ids-changed').touch()
+        for tool in ('rm', 'sync', 'flock'):
+            (state / tool).symlink_to(shutil.which(tool))
+        calls = state / 'calls'
+        for name, body in [('dracut', 'echo "dracut $*" >> CALLS'),
+                           ('systemctl', f'echo {"loaded" if loaded else "not-found"}'),
+                           ('systemd-run', f'echo "systemd-run $*" >> CALLS; exit {systemd_run_status or 0}')]:
+            if name == 'systemd-run' and systemd_run_status is None:
+                continue
+            tool = state / name
+            tool.write_text('#!/bin/bash\n' + body.replace('CALLS', str(calls)) + '\n')
+            tool.chmod(0o755)
+        own = state / 'aurora-firstboot'
+        own.write_text('#!/bin/bash\n')
+        own.chmod(0o755)
+        (state / 'systemd').mkdir()
+        env = dict(PATH=temporary, AURORA_FIRSTBOOT_STATE=temporary, AURORA_RUN_DIR=temporary,
+                   AURORA_SYSTEMD_DIR=str(state / 'systemd'), AURORA_FIRSTBOOT_SELF=str(own),
+                   AURORA_BOOT_DIR=str(state / 'no-boot'),
+                   AURORA_NIXOS_MARKER=str(state / 'no-nixos'))
+        return state, calls, env
+
+    def run_firstboot(self, env, *args):
+        script = (ROOT / 'libexec/aurora-firstboot').read_text().replace('/proc/cmdline', '/dev/null')
+        return subprocess.run(['/bin/bash', '-c', script, 'aurora-firstboot', *args], env=env,
+                              timeout=10, capture_output=True, text=True)
+
+    def test_id_rebuild_waits_for_the_greeter(self):
+        # The rebuild of a generic initrd took tens of seconds before the
+        # greeter on the first boot. It is queued after graphical.target.
+        with tempfile.TemporaryDirectory() as temporary:
+            state, calls, env = self.id_rebuild_env(temporary, systemd_run_status=0)
+            result = self.run_firstboot(env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = calls.read_text().splitlines()
+            self.assertEqual(len(lines), 1, lines)
+            self.assertTrue(lines[0].startswith('systemd-run --no-block'), lines)
+            for option in ('--unit=aurora-initrd-ids.service', '--property=After=graphical.target',
+                           '--property=RequiresMountsFor=/boot', '--nice=10',
+                           '--property=IOSchedulingClass=idle'):
+                self.assertIn(option, lines[0])
+            self.assertTrue(lines[0].endswith(str(state / 'aurora-firstboot') + ' --refresh-install-ids'))
+            self.assertTrue((state / 'ids-changed').exists())
+
+    def test_queued_id_rebuild_rebuilds_and_clears_the_marker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state, calls, env = self.id_rebuild_env(temporary)
+            for _ in range(2):
+                result = self.run_firstboot(env, '--refresh-install-ids')
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls.read_text().splitlines(), ['dracut --regenerate-all --force'])
+            self.assertFalse((state / 'ids-changed').exists())
+
+    def test_id_rebuild_runs_now_when_it_cannot_be_queued(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state, calls, env = self.id_rebuild_env(temporary, systemd_run_status=1)
+            result = self.run_firstboot(env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls.read_text().splitlines()[1:], ['dracut --regenerate-all --force'])
+            self.assertFalse((state / 'ids-changed').exists())
+
+    def test_id_rebuild_is_queued_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state, calls, env = self.id_rebuild_env(temporary, systemd_run_status=0, loaded=True)
+            result = self.run_firstboot(env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(calls.exists())
+            self.assertTrue((state / 'ids-changed').exists())
+
+    def test_id_rebuild_skips_initrds_rebuilt_since(self):
+        # A keymap or Secure Enclave rebuild that ran while the queued one
+        # waited for the lock already wrote every initrd with these IDs.
+        with tempfile.TemporaryDirectory() as temporary:
+            state, calls, env = self.id_rebuild_env(temporary)
+            boot = state / 'boot'
+            boot.mkdir()
+            old, new = boot / 'initrd.img-7.3.0-1-aurora', boot / 'initrd.img-7.3.0-2-aurora'
+            for image in (old, new):
+                image.write_bytes(b'')
+            marker = state / 'ids-changed'
+            os.utime(marker, (1000, 1000))
+            os.utime(old, (500, 500))
+            os.utime(new, (2000, 2000))
+            env = dict(env, AURORA_BOOT_DIR=str(boot))
+            result = self.run_firstboot(env, '--refresh-install-ids')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(calls.read_text().splitlines(), ['dracut --regenerate-all --force'])
+            self.assertFalse(marker.exists())
+            marker.touch()
+            os.utime(marker, (1000, 1000))
+            os.utime(old, (2000, 2000))
+            calls.unlink()
+            result = self.run_firstboot(env, '--refresh-install-ids')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(calls.exists())
+            self.assertFalse(marker.exists())
+
     def test_text_wizard_can_be_asked_for_recovery(self):
         service = (ROOT / 'systemd/aurora-firstboot.service').read_text()
         self.assertIn('ConditionPathExists=|/var/lib/aurora/firstboot/pending', service)
         self.assertIn('ConditionKernelCommandLine=|aurora.firstboot=text', service)
+
+    def test_text_wizard_finishes_an_account_that_the_desktop_setup_left(self):
+        script = (ROOT / 'libexec/aurora-firstboot').read_text()
+        functions = '\n'.join(
+            re.search(r'(?ms)^' + name + r'\(\) \{.*?^\}$', script).group(0)
+            for name in ('owner_exists', 'is_owner', 'never_had_password', 'desktop_setup_failed', 'wheel_owner',
+                         'choose_mode'))
+        ask_name = re.search(r"(?ms)^    while :; do\n      read -r -p 'Linux username: '.*?^    done$", script).group(0)
+        gate = re.search(r'(?m)^  \[\[ \$\{1:-\} != --attempt \]\] && text_requested .*$', script).group(0)
+
+        def run_case(hashes, files=('desktop',), wheel=''):
+            with tempfile.TemporaryDirectory() as temporary:
+                for name in files:
+                    (Path(temporary) / name).touch()
+                users = {f'user{number}': value for number, value in enumerate(hashes)}
+                passwd = '\n'.join(['root:x:0:0::/root:/bin/bash'] + [
+                    f'{name}:x:{1000 + number}:1000::/home/{name}:/bin/bash' for number, name in enumerate(users)])
+                shadow = '\n'.join(f'{name}:{value}:20812:0:99999:7:::' for name, value in users.items())
+                result = subprocess.run(['bash', '-c', f"""
+                    set -euo pipefail
+                    state=$1 passwd=$2 shadow=$3 wheel=$4
+                    text_requested() {{ return 0; }}
+                    systemctl() {{ return 1; }}
+                    getent() {{
+                      case $1 in
+                        passwd) if (( $# == 1 )); then printf '%s\\n' "$passwd"; else grep "^$2:" <<< "$passwd"; fi ;;
+                        shadow) grep "^$2:" <<< "$shadow" ;;
+                        group) grep "^$2:" <<< "wheel:x:10:$wheel" ;;
+                      esac
+                    }}
+                    {functions}
+                    choose_mode
+                    {ask_name} > /dev/null <<< $'user0\\nfresh'
+                    echo "$username"
+                    set --
+                    {gate}
+                    echo wizard
+                """, 'test', temporary, passwd, shadow, wheel], capture_output=True, text=True, check=True)
+                return result.stdout.split()
+
+        # The setup made the account and never set its password: nobody can
+        # sign in, so the wizard starts and takes the account's name, also when
+        # the account is in wheel.
+        for never_set in ('!', '!!', '*', '!*'):
+            self.assertEqual(run_case([never_set]), ['text', 'user0', 'wizard'], never_set)
+        self.assertEqual(run_case(['!'], wheel='user0'), ['text', 'user0', 'wizard'])
+        # Somebody can sign in, or could until the account was locked.
+        self.assertEqual(run_case(['$y$hash'], wheel='user0'), ['preprovisioned', 'fresh'])
+        self.assertEqual(run_case(['!$y$hash'], wheel='user0'), ['preprovisioned', 'fresh'])
+        self.assertEqual(run_case(['!', '$y$hash'], wheel='user1'), ['preprovisioned', 'fresh'])
+        # PAM can let an account with an empty password in.
+        self.assertEqual(run_case([''], wheel='user0'), ['preprovisioned', 'fresh'])
+        # An owner without a password that no desktop setup made (SSH keys).
+        self.assertEqual(run_case(['!'], (), 'user0'), ['preprovisioned', 'fresh'])
+        self.assertEqual(run_case(['!'], ('desktop', 'complete'), 'user0'), ['preprovisioned', 'fresh'])
+        # Without any account the wizard starts as before.
+        self.assertEqual(run_case([]), ['text', 'user0', 'wizard'])
 
     def test_desktop_setup_protects_the_disk_before_the_greeter(self):
         script = (ROOT / 'libexec/aurora-firstboot').read_text()
@@ -424,6 +644,7 @@ class UnitTests(unittest.TestCase):
                 set -euo pipefail
                 text_requested() {{ return 1; }}
                 owner_exists() {{ return 1; }}
+                desktop_setup_failed() {{ return 1; }}
                 systemctl() {{ return 1; }}
                 getent() {{
                   if [[ $1 == group && $2 == wheel ]]; then
@@ -594,6 +815,122 @@ class UnitTests(unittest.TestCase):
                 else:
                     self.assertNotIn('arm_password_hooks', ran)
                     self.assertFalse((state / 'desktop').exists())
+
+    def test_console_password_prompts_keep_leading_and_trailing_spaces(self):
+        script = (ROOT / 'libexec/aurora-firstboot').read_text()
+        ask_fn = re.search(r'(?ms)^ask_disk_password\(\) \{.*?^\}$', script).group(0)
+        setup_fn = script[script.index('setup_text() {'):script.index('# BEGIN authorized_key')]
+
+        # systemd-ask-password drops a typed tab, so one at the ends must not be enrolled.
+        for sample, kept in ((' secret', ' secret'), ('secret ', 'secret '), ('  my secret  ', '  my secret  '),
+                             ('   ', '   '), (' a\\b ', ' a\\b '), ('secret\t', 'secret'), ('\tsecret', 'secret')):
+            with self.subTest(prompt='ask_disk_password', sample=sample):
+                result = subprocess.run(['bash', '-c', f"""
+                    set -euo pipefail
+                    splash_up() {{ return 1; }}
+                    say() {{ printf '%s\\n' "$*" >&2; }}
+                    fail() {{ printf 'FAIL: %s\\n' "$*" >&2; exit 1; }}
+                    {ask_fn}
+                    password=''
+                    ask_disk_password >/dev/null
+                    printf '<%s>' "$password"
+                """], input=f'{sample}\n{sample}\n', capture_output=True, text=True, check=True)
+                self.assertEqual(result.stdout, f'<{kept}>')
+
+        # A leading or trailing space typo on the confirmation must not match.
+        result = subprocess.run(['bash', '-c', f"""
+            set -euo pipefail
+            splash_up() {{ return 1; }}
+            say() {{ printf '%s\\n' "$*" >&2; }}
+            fail() {{ printf 'FAIL: %s\\n' "$*" >&2; exit 1; }}
+            {ask_fn}
+            password=''
+            ask_disk_password >/dev/null
+            printf '<%s>' "$password"
+        """], input='secret\n secret \nfinal \nfinal \n', capture_output=True, text=True, check=True)
+        self.assertIn('did not match', result.stderr)
+        self.assertEqual(result.stdout, '<final >')
+
+        # setup_text passes the verbatim password to both protect_disk and chpasswd,
+        # and rejects a space-only mismatch on confirmation.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = root / 'state'
+            state.mkdir()
+            (state / 'pending').write_text('')
+            (state / 'owner').write_text('alice\naurora\n')
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            disk_pw = root / 'disk-password'
+            chpasswd_in = root / 'chpasswd-input'
+            (bin_dir / 'chpasswd').write_text(f'#!/bin/bash\ncat > {chpasswd_in}\n')
+            (bin_dir / 'chpasswd').chmod(0o755)
+            # Patch fixed /etc and /proc paths inside setup_text so it runs unprivileged.
+            local_setup = (setup_fn
+                           .replace('/etc/hostname', str(root / 'hostname'))
+                           .replace('/proc/sys/kernel/hostname', str(root / 'kernel-hostname'))
+                           .replace('/etc/NIXOS', str(root / 'no-nixos'))
+                           .replace('/etc/gshadow', str(root / 'no-gshadow'))
+                           .replace('/etc/passwd', str(root / 'passwd'))
+                           .replace('/etc/shadow', str(root / 'shadow'))
+                           .replace('/etc/group', str(root / 'group'))
+                           .replace('"$(dirname -- "${BASH_SOURCE[0]}")/aurora-install-report"', 'true'))
+            for name in ('passwd', 'shadow', 'group'):
+                (root / name).write_text('')
+            res = subprocess.run(['bash', '-c', f"""
+                set -euo pipefail
+                PATH={bin_dir}:$PATH
+                state={state}
+                recovery_key={state}/recovery-key
+                phase=configured
+                prepare() {{ :; }}
+                read_journal() {{ :; }}
+                disk_sealed() {{ return 1; }}
+                disk_needs_password() {{ return 0; }}
+                sep_root_capable() {{ return 1; }}
+                protect_disk() {{ printf '%s' "$1" > {disk_pw}; }}
+                id() {{ if [[ ${{1:-}} == -u ]]; then echo 1000; else return 0; fi; }}
+                usermod() {{ :; }}
+                label() {{ :; }}
+                allow_wheel() {{ :; }}
+                install_authorized_key() {{ :; }}
+                fail() {{ printf 'FAIL: %s\\n' "$*" >&2; exit 1; }}
+                {local_setup}
+                setup_text
+            """], input='secret\nsecret \n my pass \n my pass \n', capture_output=True, text=True, check=True)
+            self.assertIn('do not match', res.stdout)
+            self.assertEqual(disk_pw.read_text(), ' my pass ')
+            self.assertEqual(chpasswd_in.read_text(), 'alice: my pass \n')
+
+    def test_text_wizard_refuses_the_name_of_a_system_group(self):
+        script = (ROOT / 'libexec/aurora-firstboot').read_text()
+        ask_name = re.search(r"(?ms)^    while :; do\n      read -r -p 'Linux username: '.*?^    done$", script).group(0)
+
+        def choose(*names, unfinished=''):
+            return subprocess.run(['bash', '-c', f"""
+                set -euo pipefail
+                unfinished=$1
+                desktop_setup_failed() {{ [[ -n $unfinished ]]; }}
+                is_owner() {{ [[ $1 == "$unfinished" ]]; }}
+                getent() {{
+                  case $1:$2 in
+                    passwd:root|group:root|group:video) return 0 ;;
+                    passwd:"$unfinished"|group:"$unfinished") [[ -n $unfinished ]] ;;
+                    *) return 2 ;;
+                  esac
+                }}
+                {ask_name} >&2
+                printf '%s' "$username"
+            """, 'test', unfinished], input='\n'.join(names) + '\n', capture_output=True, text=True, check=True)
+
+        result = choose('video', 'alice')
+        self.assertEqual(result.stdout, 'alice')
+        self.assertIn('group with that name', result.stderr)
+        result = choose('root', 'alice')
+        self.assertEqual(result.stdout, 'alice')
+        self.assertIn('already exists', result.stderr)
+        # An account that a failed desktop setup left has a group of its own.
+        self.assertEqual(choose('alice', unfinished='alice').stdout, 'alice')
 
 
 if __name__ == '__main__':

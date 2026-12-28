@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Extract NVIDIA x86_64 Wine NGX PE DLLs from an official NVIDIA Linux driver.
+
+NVIDIA's ARM64 Linux driver ships libnvidia-ngx.so and the Vulkan NGX/Reflex
+extensions, but omits the x86_64 Wine PE DLLs (nvngx.dll, _nvngx.dll,
+nvngx_dlssg.dll, ngx-builtins/nvngx_dlssd.dll, nvngx_update.exe) that Proton
+looks for under <nvidia_lib_dir>/nvidia/wine/.
+
+This tool reads those files from your own NVIDIA-Linux-x86_64-<version>.run
+installer (without executing it), an extracted driver directory, or a download
+from NVIDIA's official server matching the installed ARM64 NVIDIA driver
+version. No proprietary files are shipped in this repository.
+"""
+
+import argparse
+import glob
+import hashlib
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+
+DOWNLOAD_URL = (
+    "https://download.nvidia.com/XFree86/Linux-x86_64/{v}/"
+    "NVIDIA-Linux-x86_64-{v}.run"
+)
+NET_TIMEOUT = 60
+MAX_MEMBER_BYTES = 256 << 20  # 256 MiB safety cap per extracted PE file
+
+REQUIRED_FILES = (
+    "nvngx.dll",
+    "_nvngx.dll",
+)
+OPTIONAL_FILES = (
+    "nvngx_dlssg.dll",
+    "nvngx_update.exe",
+    "ngx-builtins/nvngx_dlssd.dll",
+)
+ALL_FILES = REQUIRED_FILES + OPTIONAL_FILES
+
+DEFAULT_LIB_DIRS = (
+    "/usr/lib64",
+    "/usr/lib/aarch64-linux-gnu",
+    "/usr/lib",
+    "/usr/lib/x86_64-linux-gnu",
+    "/run/opengl-driver/lib",
+)
+
+VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+(?:\.[0-9]+)?$", re.ASCII)
+GLX_VERSION_RE = re.compile(r"^libGLX_nvidia\.so\.([0-9]+\.[0-9]+(?:\.[0-9]+)?)$", re.ASCII)
+
+IMAGE_FILE_MACHINE_I386 = 0x014C
+IMAGE_FILE_MACHINE_AMD64 = 0x8664
+
+
+class ExtractError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- PE validation
+
+def validate_pe(relpath, data):
+    """Verify that extracted bytes are a valid Windows PE image (x86_64 for DLLs)."""
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise ExtractError(f"{relpath}: not a Windows PE image (missing MZ header)")
+    (pe_off,) = struct.unpack_from("<I", data, 0x3C)
+    if pe_off + 6 > len(data) or data[pe_off:pe_off + 4] != b"PE\x00\x00":
+        raise ExtractError(f"{relpath}: invalid PE signature")
+    (machine,) = struct.unpack_from("<H", data, pe_off + 4)
+    if relpath.endswith(".dll"):
+        if machine != IMAGE_FILE_MACHINE_AMD64:
+            raise ExtractError(
+                f"{relpath}: expected x86_64 PE DLL (0x8664), got machine 0x{machine:04x}"
+            )
+    elif machine not in (IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386):
+        raise ExtractError(
+            f"{relpath}: unexpected PE machine 0x{machine:04x}"
+        )
+
+
+# --------------------------------------------------------------------------- path safety
+
+def _clean_archive_parts(name, source_label):
+    """Validate an archive member path and return safe relative path components.
+
+    Refuses absolute paths, parent-directory traversal (".."), backslashes, and
+    NUL bytes so a crafted archive cannot escape the destination directory.
+    """
+    if not name or "\x00" in name or "\\" in name or name.startswith("/"):
+        raise ExtractError(f"{source_label}: refusing unsafe archive path {name!r}")
+    parts = []
+    for comp in name.split("/"):
+        if comp in ("", "."):
+            continue
+        if comp == "..":
+            raise ExtractError(f"{source_label}: refusing path traversal in {name!r}")
+        parts.append(comp)
+    return parts
+
+
+def _match_target(parts):
+    """Map safe path components to (canonical_relpath, priority) or (None, None).
+
+    Lower priority value wins when multiple paths match the same target.
+    Ignores 32-bit compatibility subtrees ("32/").
+    """
+    if not parts or "32" in parts[:-1]:
+        return None, None
+    leaf = parts[-1]
+    if len(parts) >= 2 and parts[-2] == "ngx-builtins" and leaf == "nvngx_dlssd.dll":
+        return "ngx-builtins/nvngx_dlssd.dll", 0
+    if leaf == "nvngx_dlssd.dll":
+        return "ngx-builtins/nvngx_dlssd.dll", 1
+    if leaf in ("nvngx.dll", "_nvngx.dll", "nvngx_dlssg.dll", "nvngx_update.exe"):
+        return leaf, 0
+    return None, None
+
+
+# --------------------------------------------------------------------------- inputs
+
+def _payload_offset(f):
+    head = f.read(32768)
+    m = re.search(rb"^skip=(\d+)$", head, re.M)
+    if not m:
+        raise ExtractError("not a makeself NVIDIA installer (no skip= line)")
+    f.seek(0)
+    for _ in range(int(m.group(1)) - 1):
+        if not f.readline():
+            raise ExtractError("installer is truncated")
+    return f.tell()
+
+
+def _decompressor(magic):
+    if magic.startswith(b"\x28\xb5\x2f\xfd"):
+        return ["zstd", "-dc"]
+    if magic.startswith(b"\xfd7zXZ"):
+        return ["xz", "-dc"]
+    if magic.startswith(b"\x1f\x8b"):
+        return ["gzip", "-dc"]
+    raise ExtractError("unknown installer payload compression")
+
+
+def extract_from_run(path):
+    """Extract NGX PE files from an NVIDIA .run installer without executing it."""
+    with open(path, "rb") as f:
+        off = _payload_offset(f)
+        f.seek(off)
+        magic = f.read(6)
+    cmd = _decompressor(magic)
+    if shutil.which(cmd[0]) is None:
+        raise ExtractError(f"'{cmd[0]}' is needed to unpack {path}")
+
+    found = {}  # target_relpath -> (sort_key, bytes)
+    completed = False
+    with open(path, "rb") as f:
+        f.seek(off)
+        proc = subprocess.Popen(cmd, stdin=f, stdout=subprocess.PIPE)
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
+                for m in tar:
+                    parts = _clean_archive_parts(m.name, path)
+                    target, prio = _match_target(parts)
+                    if target is None:
+                        continue
+                    if not m.isfile():
+                        raise ExtractError(
+                            f"{path}: refusing non-regular archive member {m.name!r}"
+                        )
+                    if m.size > MAX_MEMBER_BYTES:
+                        raise ExtractError(
+                            f"{path}: {m.name!r} exceeds size limit ({m.size} bytes)"
+                        )
+                    sort_key = (prio, len(parts), "/".join(parts))
+                    if target in found and found[target][0] <= sort_key:
+                        continue
+                    stream = tar.extractfile(m)
+                    if stream is None:
+                        raise ExtractError(f"{path}: cannot read archive member {m.name!r}")
+                    data = stream.read(MAX_MEMBER_BYTES + 1)
+                    if len(data) > MAX_MEMBER_BYTES:
+                        raise ExtractError(f"{path}: {m.name!r} exceeds size limit")
+                    validate_pe(target, data)
+                    found[target] = (sort_key, data)
+            while proc.stdout.read(65536):
+                pass
+            completed = True
+        except tarfile.TarError as e:
+            raise ExtractError(f"{path}: installer payload is damaged ({e})") from None
+        finally:
+            proc.stdout.close()
+            if not completed:
+                proc.kill()
+            rc = proc.wait()
+    if rc:
+        raise ExtractError(
+            f"{path}: '{cmd[0]}' failed with status {rc} (truncated or damaged installer?)"
+        )
+    return {k: v[1] for k, v in found.items()}
+
+
+def extract_from_dir(path):
+    """Extract NGX PE files from an extracted NVIDIA driver directory."""
+    root_real = os.path.realpath(path)
+    found = {}  # target_relpath -> (sort_key, bytes)
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        # Skip 32-bit compatibility subtrees and symlinked directories.
+        kept = []
+        for d in sorted(dirnames):
+            full_d = os.path.join(dirpath, d)
+            if d == "32" or os.path.islink(full_d):
+                continue
+            kept.append(d)
+        dirnames[:] = kept
+
+        rel_dir = os.path.relpath(dirpath, path)
+        dir_parts = [] if rel_dir == "." else rel_dir.split(os.sep)
+        for fn in sorted(filenames):
+            parts = dir_parts + [fn]
+            target, prio = _match_target(parts)
+            if target is None:
+                continue
+            full = os.path.join(dirpath, fn)
+            if os.path.islink(full):
+                raise ExtractError(f"{path}: refusing symlink {full!r}")
+            real = os.path.realpath(full)
+            if os.path.commonpath([root_real, real]) != root_real:
+                raise ExtractError(f"{path}: refusing path outside source root {full!r}")
+            if not os.path.isfile(full):
+                raise ExtractError(f"{path}: refusing non-regular file {full!r}")
+            size = os.path.getsize(full)
+            if size > MAX_MEMBER_BYTES:
+                raise ExtractError(f"{full}: exceeds size limit ({size} bytes)")
+            sort_key = (prio, len(parts), "/".join(parts))
+            if target in found and found[target][0] <= sort_key:
+                continue
+            with open(full, "rb") as f:
+                data = f.read()
+            validate_pe(target, data)
+            found[target] = (sort_key, data)
+    return {k: v[1] for k, v in found.items()}
+
+
+def load_files(path):
+    if os.path.isdir(path):
+        return extract_from_dir(path)
+    if not os.path.isfile(path):
+        raise ExtractError(f"{path}: no such file or directory")
+    return extract_from_run(path)
+
+
+# --------------------------------------------------------------------------- detection & download
+
+def _version_key(ver):
+    return tuple(int(p) for p in ver.split("."))
+
+
+def _glx_version_from_path(path):
+    m = GLX_VERSION_RE.match(os.path.basename(path))
+    return m.group(1) if m else None
+
+
+def find_glx_nvidia(lib_dirs=None, use_ldconfig=True):
+    """Locate libGLX_nvidia.so.* and return (realpath, version_or_None)."""
+    dirs = DEFAULT_LIB_DIRS if lib_dirs is None else tuple(lib_dirs)
+    for d in dirs:
+        soname = os.path.join(d, "libGLX_nvidia.so.0")
+        if os.path.exists(soname):
+            real = os.path.realpath(soname)
+            return real, _glx_version_from_path(real)
+
+    # Fallback: versioned libGLX_nvidia.so.<ver> directly in lib_dirs.
+    candidates = []
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for p in glob.glob(os.path.join(d, "libGLX_nvidia.so.*")):
+            real = os.path.realpath(p)
+            ver = _glx_version_from_path(real)
+            if ver:
+                candidates.append((_version_key(ver), real, ver))
+    if candidates:
+        candidates.sort(reverse=True)
+        _, real, ver = candidates[0]
+        return real, ver
+
+    if use_ldconfig and shutil.which("ldconfig"):
+        try:
+            out = subprocess.check_output(
+                ["ldconfig", "-p"], text=True, stderr=subprocess.DEVNULL, timeout=5
+            )
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        for line in out.splitlines():
+            if "libGLX_nvidia.so.0" in line and "=>" in line:
+                cand = line.split("=>", 1)[1].strip()
+                if os.path.exists(cand):
+                    real = os.path.realpath(cand)
+                    return real, _glx_version_from_path(real)
+    return None, None
+
+
+def detect_dest(lib_dirs=None, use_ldconfig=True):
+    """Resolve <nvidia_lib_dir>/nvidia/wine from installed libGLX_nvidia.so.0."""
+    real, _ = find_glx_nvidia(lib_dirs=lib_dirs, use_ldconfig=use_ldconfig)
+    if real is None:
+        raise ExtractError(
+            "cannot find libGLX_nvidia.so.0 to determine destination; "
+            "install the NVIDIA driver or pass --dest DIR"
+        )
+    return os.path.join(os.path.dirname(real), "nvidia", "wine")
+
+
+def detect_version(
+    lib_dirs=None,
+    sys_version_path="/sys/module/nvidia/version",
+    use_nvidia_smi=True,
+    use_ldconfig=True,
+):
+    """Auto-detect the installed NVIDIA driver version."""
+    _, ver = find_glx_nvidia(lib_dirs=lib_dirs, use_ldconfig=use_ldconfig)
+    if ver:
+        return ver
+
+    if sys_version_path and os.path.isfile(sys_version_path):
+        try:
+            with open(sys_version_path, "r", encoding="utf-8") as f:
+                raw = f.read().strip()
+        except OSError:
+            raw = ""
+        if VERSION_RE.fullmatch(raw):
+            return raw
+
+    if use_nvidia_smi and shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        for line in out.splitlines():
+            cand = line.strip()
+            if VERSION_RE.fullmatch(cand):
+                return cand
+    return None
+
+
+def download(version, dest_dir):
+    if not VERSION_RE.fullmatch(version):
+        raise ExtractError(f"invalid driver version: {version!r}")
+    url = DOWNLOAD_URL.format(v=version)
+    out = os.path.join(dest_dir, os.path.basename(url))
+    print(f"downloading {url} into {dest_dir}", file=sys.stderr)
+    with urllib.request.urlopen(url, timeout=NET_TIMEOUT) as r, open(out, "wb") as f:
+        shutil.copyfileobj(r, f, 1 << 20)
+        want = r.headers.get("Content-Length")
+        got = f.tell()
+    if want and want.isdigit() and got != int(want):
+        raise ExtractError(f"download incomplete: {got} of {want} bytes from {url}")
+    return out
+
+
+def default_tmpdir():
+    """$TMPDIR if set, else /var/tmp: the installer is ~400 MB and /tmp is often a small tmpfs."""
+    return os.environ.get("TMPDIR") or ("/var/tmp" if os.path.isdir("/var/tmp") else None)
+
+
+# --------------------------------------------------------------------------- output & verify
+
+def _safe_dest_path(dest_real, relpath):
+    parts = _clean_archive_parts(relpath, "destination")
+    if not parts:
+        raise ExtractError(f"invalid destination path: {relpath!r}")
+    cur = dest_real
+    for comp in parts[:-1]:
+        cur = os.path.join(cur, comp)
+        if os.path.islink(cur):
+            raise ExtractError(f"refusing symlinked subdirectory {cur}")
+    target = os.path.join(cur, parts[-1])
+    if os.path.islink(target):
+        raise ExtractError(f"refusing to overwrite symlink {target}")
+    # Ensure normalized path stays strictly within dest_real.
+    norm_target = os.path.normpath(target)
+    if os.path.commonpath([dest_real, norm_target]) != dest_real:
+        raise ExtractError(f"refusing destination outside {dest_real}: {relpath!r}")
+    return norm_target
+
+
+def write_files(files, dest, dry_run=False):
+    """Atomically write extracted NGX files into dest. Returns [(relpath, sha256, size)]."""
+    missing_req = [r for r in REQUIRED_FILES if r not in files]
+    if missing_req:
+        raise ExtractError(
+            "driver source is missing required NGX DLL(s): " + ", ".join(missing_req)
+        )
+
+    dest_check = dest.rstrip(os.sep) or os.sep
+    if os.path.islink(dest_check):
+        raise ExtractError(f"refusing symlinked destination directory {dest}")
+    dest_real = os.path.realpath(dest)
+    planned = []
+    for relpath in ALL_FILES:
+        if relpath not in files:
+            continue
+        data = files[relpath]
+        target = _safe_dest_path(dest_real, relpath)
+        digest = hashlib.sha256(data).hexdigest()
+        planned.append((relpath, target, data, digest))
+
+    results = []
+    for relpath, target, data, digest in planned:
+        if not dry_run:
+            parent = os.path.dirname(target)
+            os.makedirs(parent, mode=0o755, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".nvidia-ngx-extract.", dir=parent)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, target)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        results.append((relpath, digest, len(data)))
+    return results
+
+
+def verify_dest(dest):
+    """Verify installed NGX PE files under dest. Returns number of errors."""
+    if not os.path.isdir(dest):
+        print(f"missing  {dest} (directory does not exist)")
+        return len(REQUIRED_FILES)
+    dest_real = os.path.realpath(dest)
+    bad = 0
+    for relpath in ALL_FILES:
+        required = relpath in REQUIRED_FILES
+        full = os.path.join(dest_real, *relpath.split("/"))
+        if not os.path.lexists(full):
+            if required:
+                print(f"{'missing':8} {full}")
+                bad += 1
+            else:
+                print(f"{'optional':8} {full} (not installed)")
+            continue
+        if os.path.islink(full) or not os.path.isfile(full):
+            print(f"{'INVALID':8} {full} (not a regular file)")
+            bad += 1
+            continue
+        try:
+            with open(full, "rb") as f:
+                data = f.read()
+            validate_pe(relpath, data)
+        except (ExtractError, OSError) as e:
+            print(f"{'INVALID':8} {full} ({e})")
+            bad += 1
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        print(f"{'ok':8} {full} {digest} ({len(data)} bytes)")
+    return bad
+
+
+# --------------------------------------------------------------------------- CLI
+
+def _env_lib_dirs():
+    raw = os.environ.get("NVIDIA_NGX_LIB_DIRS")
+    if raw:
+        return [p for p in raw.split(os.pathsep) if p]
+    return None
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument(
+        "source",
+        nargs="?",
+        help="local NVIDIA-Linux-x86_64-<version>.run or extracted driver directory",
+    )
+    ap.add_argument(
+        "--download",
+        metavar="VERSION",
+        nargs="?",
+        const="auto",
+        help="download NVIDIA-Linux-x86_64-<VERSION>.run from download.nvidia.com "
+             "and extract NGX files without executing it (defaults to --version or "
+             "the auto-detected installed ARM64 NVIDIA driver version)",
+    )
+    ap.add_argument(
+        "--version",
+        default=None,
+        help="override the auto-detected NVIDIA driver version",
+    )
+    ap.add_argument(
+        "--dest",
+        default=None,
+        help="destination directory (default: <dirname(realpath(libGLX_nvidia.so.0))>/nvidia/wine)",
+    )
+    ap.add_argument(
+        "--tmpdir",
+        default=None,
+        help="directory for temporary download storage (default: $TMPDIR, else /var/tmp)",
+    )
+    ap.add_argument("--dry-run", action="store_true", help="list what would be written")
+    ap.add_argument(
+        "--verify",
+        action="store_true",
+        help="verify installed NGX PE files under --dest",
+    )
+    a = ap.parse_args(argv)
+
+    if a.source and a.download is not None:
+        ap.error("cannot combine a local source with --download")
+
+    lib_dirs = _env_lib_dirs()
+    use_ldconfig = lib_dirs is None
+
+    try:
+        if a.version and not VERSION_RE.fullmatch(a.version):
+            raise ExtractError(f"invalid driver version: {a.version!r}")
+        dest = a.dest or detect_dest(lib_dirs=lib_dirs, use_ldconfig=use_ldconfig)
+        if a.verify:
+            return 1 if verify_dest(dest) else 0
+
+        if a.download is not None:
+            if a.download != "auto":
+                version = a.download
+            elif a.version:
+                version = a.version
+            else:
+                version = detect_version(lib_dirs=lib_dirs, use_ldconfig=use_ldconfig)
+            if not version:
+                raise ExtractError(
+                    "could not auto-detect the installed NVIDIA driver version; "
+                    "pass --download VERSION or --version VERSION"
+                )
+            with tempfile.TemporaryDirectory(dir=a.tmpdir or default_tmpdir()) as tmp:
+                run_path = download(version, tmp)
+                files = load_files(run_path)
+        elif a.source:
+            files = load_files(a.source)
+        else:
+            detected = a.version or detect_version(
+                lib_dirs=lib_dirs, use_ldconfig=use_ldconfig
+            )
+            hint = f" (detected installed driver {detected})" if detected else ""
+            raise ExtractError(
+                f"no driver source given{hint}; pass a local NVIDIA-Linux-x86_64-<ver>.run, "
+                "an extracted driver directory, or --download [VERSION]"
+            )
+
+        written = write_files(files, dest, dry_run=a.dry_run)
+        verb = "would write" if a.dry_run else "wrote"
+        for relpath, digest, size in written:
+            print(f"{verb} {os.path.join(dest, relpath)} {digest} ({size} bytes)")
+        missing_opt = [o for o in OPTIONAL_FILES if o not in files]
+        if missing_opt:
+            print(
+                "note: optional NGX file(s) not present in this driver: "
+                + ", ".join(missing_opt),
+                file=sys.stderr,
+            )
+        if not a.dry_run:
+            print(
+                "These NGX files are NVIDIA's; they are for use on this machine only. "
+                "Do not redistribute them.",
+                file=sys.stderr,
+            )
+        return 0
+    except (ExtractError, OSError) as e:
+        print(f"nvidia-ngx-extract: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,4 +1,4 @@
-policy_module(aurora_secboot, 1.0.0)
+policy_module(aurora_secboot, 1.1.0)
 
 # The owner's secure boot signing keys (UEFI PK, KEK, db and the Stage 2 key)
 # under /var/lib/aurora/secboot. As security files they stay out of reach of
@@ -9,3 +9,32 @@ policy_module(aurora_secboot, 1.0.0)
 # /usr/bin (bin_t), so it runs in the domain of whoever calls it.
 type aurora_secboot_key_t;
 files_security_file(aurora_secboot_key_t)
+
+# Confine /usr/lib/systemd/systemd-bless-boot so counted UKI approval can
+# rename entries on the FAT EFI System Partition (dosfs_t) without widening
+# init_t or giving the helper access to aurora_secboot_key_t. Mirrors upstream
+# fedora-selinux/selinux-policy#3592 under an Aurora-namespaced domain so an
+# eventual upstream systemd_bless_boot_t update never collides on type name.
+gen_require(`
+	type dosfs_t;
+')
+
+systemd_domain_template(aurora_bless_boot)
+
+kernel_dgram_send(aurora_bless_boot_t)
+dev_read_sysfs(aurora_bless_boot_t)
+files_search_boot(aurora_bless_boot_t)
+
+fs_getattr_dos_fs(aurora_bless_boot_t)
+fs_getattr_xattr_fs(aurora_bless_boot_t)
+fs_read_efivarfs_files(aurora_bless_boot_t)
+fs_search_auto_mountpoints(aurora_bless_boot_t)
+rename_files_pattern(aurora_bless_boot_t, dosfs_t, dosfs_t)
+
+init_status(aurora_bless_boot_t)
+storage_raw_read_fixed_disk(aurora_bless_boot_t)
+udev_read_db(aurora_bless_boot_t)
+
+optional_policy(`
+	logging_send_syslog_msg(aurora_bless_boot_t)
+')

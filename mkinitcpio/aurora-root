@@ -5,8 +5,17 @@ build() {
   [[ -f $layout ]] || return 0
   local binary unit keyctl
   for binary in bash cryptsetup btrfs blkid lsblk awk findmnt mount umount readlink stat modprobe \
-    mkdir chmod dd date cat mv sync install grep sed kill sleep tr systemd-ask-password; do
+    mkdir rmdir mktemp chmod dd date cat cp mv sync install grep sed kill sleep tr systemd-ask-password; do
     add_binary "$(command -v "$binary")"
+  done
+  # Per-install IDs on the first boot (aurora-initrd-root). Without them the
+  # image is not offered fresh IDs (finalize-image checks the inventory).
+  for binary in tune2fs e2fsck btrfstune find rm; do
+    if command -v "$binary" >/dev/null; then
+      add_binary "$(command -v "$binary")"
+    else
+      warning "aurora-root: $binary unavailable; this image cannot give an installation its own IDs"
+    fi
   done
   if ! keyctl=$(command -v keyctl) || ! add_binary "$keyctl"; then
     warning 'aurora-root: keyctl unavailable; the desktop password cache is disabled'

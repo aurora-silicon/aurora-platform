@@ -1,1 +1,2 @@
 /var/lib/aurora/secboot(/.*)?	gen_context(system_u:object_r:aurora_secboot_key_t,s0)
+/usr/lib/systemd/systemd-bless-boot	--	gen_context(system_u:object_r:aurora_bless_boot_exec_t,s0)

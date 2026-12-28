@@ -52,7 +52,7 @@ def root_compatible(blob):
         cursor = (cursor + size + 3) & ~3
         if name == b'compatible':
             first = value.split(b'\0', 1)[0]
-            if not re.fullmatch(rb'apple,j[0-9]+[a-z]*', first):
+            if not re.fullmatch(rb'apple,[jk][0-9]+[a-z]*', first):
                 return None
             return first.decode('ascii').removeprefix('apple,')
     raise ValueError('missing root compatible')

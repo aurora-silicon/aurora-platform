@@ -39,6 +39,8 @@ class InitrdHookTests(unittest.TestCase):
             self.assertIn(f'{mapper}|/usr/lib/systemd/system/{unit}.d/aurora-root.conf', calls)
         self.assertTrue(any(call.endswith('|/etc/aurora/image-layout') for call in calls))
         self.assertIn('binary|/usr/bin/keyctl', calls)
+        self.assertIn('binary|/usr/bin/mktemp', calls)
+        self.assertIn('binary|/usr/bin/rmdir', calls)
         without_keyctl = self.run_hook(script, has_keyctl=False)
         self.assertIn('warning', without_keyctl)
         self.assertNotIn('binary|/usr/bin/keyctl', without_keyctl)
@@ -59,6 +61,8 @@ class InitrdHookTests(unittest.TestCase):
             self.assertIn(f'{mapper}|/usr/lib/systemd/system/{unit}.d/aurora-root.conf', calls)
         self.assertTrue(any(call.endswith('|/etc/aurora/image-layout') for call in calls))
         self.assertIn('binary|/usr/bin/keyctl', calls)
+        self.assertIn('binary|/usr/bin/mktemp', calls)
+        self.assertIn('binary|/usr/bin/rmdir', calls)
         without_keyctl = self.run_hook(script, has_keyctl=False)
         self.assertIn('warning', without_keyctl)
         self.assertNotIn('binary|/usr/bin/keyctl', without_keyctl)
@@ -73,6 +77,10 @@ class InitrdHookTests(unittest.TestCase):
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, '')
+
+    def test_initrd_root_runs_before_dracut_initqueue(self):
+        unit = (ROOT / 'systemd/aurora-initrd-root.service').read_text()
+        self.assertIn('Before=dracut-initqueue.service', unit)
 
 
 if __name__ == '__main__':

@@ -47,7 +47,7 @@ jobs:
     # current state anyway.
     concurrency:
       group: pr-readiness-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr || 'sweep' }}
-      cancel-in-progress: false
+      cancel-in-progress: ${{ (github.event.pull_request.number || github.event.issue.number || inputs.pr) && true || false }}
     uses: aurora-silicon/.github/.github/workflows/pr-readiness.yml@main
     with:
       pr: ${{ format('{0}', github.event.pull_request.number || github.event.issue.number || inputs.pr || '') }}

@@ -16,6 +16,7 @@ for path in /var/lib/aurora/secboot /var/lib/aurora/secboot/keys /var/lib/aurora
   echo "$path: $(matchpathcon -n "$path")"
 done
 [[ $(matchpathcon -n /usr/bin/aurora-secboot) == system_u:object_r:bin_t:s0 ]] || fail 'the CLI is not bin_t'
+[[ $(matchpathcon -n /usr/lib/systemd/systemd-bless-boot) == system_u:object_r:aurora_bless_boot_exec_t:s0 ]] || fail 'systemd-bless-boot is not aurora_bless_boot_exec_t'
 [[ $(matchpathcon -n /var/lib/aurora/firstboot) != *aurora_secboot_key_t* ]] || fail 'label leaks to firstboot'
 policy=$(ls /etc/selinux/targeted/policy/policy.* | sort -V | tail -n 1)
 # Administrators, package scriptlets (kernel-install) and systemd services
@@ -31,9 +32,21 @@ done
 # systemd starts bin_t programs as unconfined services; rpm scriptlets keep their domain.
 sesearch -T -s init_t -t bin_t -c process "$policy" | grep -q 'unconfined_service_t;' ||
   fail 'init_t does not run bin_t programs as unconfined services'
+# systemd-bless-boot runs in its own confined domain to rename counted entries
+# on the FAT ESP without widening init_t or accessing signing keys.
+sesearch -T -s init_t -t aurora_bless_boot_exec_t -c process "$policy" | grep -q 'aurora_bless_boot_t;' ||
+  fail 'init_t does not transition systemd-bless-boot to aurora_bless_boot_t'
+sesearch -A -s aurora_bless_boot_t -t dosfs_t -c file -p rename "$policy" | grep -q allow ||
+  fail 'aurora_bless_boot_t cannot rename dosfs_t files'
+for perm in write unlink; do
+  ! sesearch -A -s aurora_bless_boot_t -t dosfs_t -c file -p "$perm" "$policy" | grep -q allow ||
+    fail "aurora_bless_boot_t must not $perm dosfs_t files"
+done
+! sesearch -A -s init_t -t dosfs_t -c file -p rename "$policy" | grep -q allow ||
+  fail 'init_t must not gain dosfs_t file rename'
 # Confined services that may read every ordinary file cannot read the keys.
-for domain in httpd_t sshd_t; do
+for domain in httpd_t sshd_t aurora_bless_boot_t; do
   ! sesearch -A -s "$domain" -t aurora_secboot_key_t -c file -p read "$policy" | grep -q allow ||
     fail "$domain can read the keys"
 done
-echo 'Secure boot keys are reachable by administrators, rpm scriptlets and unconfined services only.'
+echo 'Secure boot keys and confined systemd-bless-boot domain verified.'

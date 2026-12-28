@@ -3,3 +3,5 @@ __pycache__/
 selinux/*.pp
 selinux/*.if
 selinux/tmp/
+egpu/upload-shadow/libvk_egpu_upload_shadow.so
+egpu/upload-shadow/nvidia_egpu_shadow_icd.json

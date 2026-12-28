@@ -1,0 +1,913 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""Audit runtime DMA and IOMMU isolation on an Aurora Linux machine.
+
+Python 3 standard library only. Reads sysfs, /proc/cmdline and the device tree
+(all prefixable with --root for offline fixtures and tests) without reading or
+printing per-machine identifiers (ECID, serial number, UDID or hostname).
+
+Exit status:
+  0  all DMA isolation invariants hold (verdict PASS)
+  1  one or more isolation gaps were found (verdict FAIL)
+  2  usage or unreadable sysfs error
+"""
+import argparse
+import json
+import os
+import shlex
+import struct
+import sys
+
+SCHEMA_VERSION = 1
+
+TRUTHY = frozenset(('1', 'y', 'yes', 'true', 'on', 't'))
+FALSY = frozenset(('0', 'n', 'no', 'false', 'off', 'f'))
+
+# PCI base class 0x06 covers host, ISA, PCI-to-PCI and CardBus bridges.
+PCI_CLASS_BRIDGE = 0x06
+
+# Drivers whose hardware isolates DMA through a dedicated per-context MMU
+# rather than an external DART/IOMMU block.
+DEDICATED_MMU_DRIVERS = frozenset(('aurora', 'asahi'))
+
+
+class AuditError(Exception):
+    """Unreadable sysfs or malformed environment (exit status 2)."""
+
+
+class SysRoot:
+    """Path helper supporting --root prefixes for tests and offline snapshots."""
+
+    def __init__(self, root=''):
+        self.root = os.path.realpath(root) if root else ''
+
+    def path(self, p):
+        rel = p.lstrip('/')
+        return os.path.join(self.root, rel) if self.root else p
+
+    def exists(self, p):
+        return os.path.exists(self.path(p))
+
+    def isdir(self, p):
+        return os.path.isdir(self.path(p))
+
+    def listdir(self, p):
+        try:
+            return sorted(os.listdir(self.path(p)))
+        except OSError:
+            return []
+
+    def read_text(self, p, default=None):
+        try:
+            with open(self.path(p), 'r', encoding='utf-8', errors='replace') as f:
+                return f.read()
+        except OSError:
+            return default
+
+    def read_bytes(self, p, default=None):
+        try:
+            with open(self.path(p), 'rb') as f:
+                return f.read()
+        except OSError:
+            return default
+
+    def resolve(self, p):
+        """Resolve a symlink (relative or absolute) without escaping self.root."""
+        full = self.path(p)
+        if not os.path.lexists(full):
+            return None
+        resolved = os.path.realpath(full)
+        if self.root:
+            prefix = self.root + os.sep
+            if resolved != self.root and not resolved.startswith(prefix):
+                # Re-anchor an absolute symlink target inside self.root.
+                try:
+                    target = os.readlink(full)
+                except OSError:
+                    return None
+                if os.path.isabs(target):
+                    resolved = os.path.realpath(self.path(target))
+                    if resolved != self.root and not resolved.startswith(prefix):
+                        return None
+                else:
+                    return None
+            rel = os.path.relpath(resolved, self.root)
+            return '/' if rel == '.' else '/' + rel
+        return resolved
+
+
+def parse_dt_strings(raw):
+    if not raw:
+        return []
+    return [s.decode('utf-8', errors='replace') for s in raw.split(b'\x00') if s]
+
+
+def parse_dt_u32_list(raw):
+    if not raw or len(raw) % 4 != 0:
+        return []
+    return list(struct.unpack(f'>{len(raw) // 4}I', raw))
+
+
+def is_dt_node_enabled(sr, of_path):
+    status = parse_dt_strings(sr.read_bytes(os.path.join(of_path, 'status')))
+    return not status or status[0] in ('okay', 'ok')
+
+
+def read_dt_node_meta(sr, of_path):
+    """Read non-identifying DT properties from a resolved device-tree node."""
+    meta = {
+        'compatible': [],
+        'rtkit_handoff': None,
+        'has_iommus': False,
+        'has_iommu_cells': False,
+        'has_sart': False,
+        'has_dmas': False,
+        'has_dma_coherent': False,
+        'has_dma_ranges': False,
+        'has_iommu_map': False,
+        'has_thunderbolt_switch': False,
+        'bypass_sids': [],
+        'device_type': None,
+    }
+    if not of_path or not sr.isdir(of_path):
+        return meta
+    meta['compatible'] = parse_dt_strings(sr.read_bytes(os.path.join(of_path, 'compatible')))
+    handoff = parse_dt_strings(sr.read_bytes(os.path.join(of_path, 'apple,rtkit-handoff')))
+    if handoff:
+        meta['rtkit_handoff'] = handoff[0]
+    dev_type = parse_dt_strings(sr.read_bytes(os.path.join(of_path, 'device_type')))
+    if dev_type:
+        meta['device_type'] = dev_type[0]
+    meta['has_iommus'] = sr.exists(os.path.join(of_path, 'iommus'))
+    meta['has_iommu_cells'] = sr.exists(os.path.join(of_path, '#iommu-cells'))
+    meta['has_sart'] = sr.exists(os.path.join(of_path, 'apple,sart'))
+    meta['has_dmas'] = sr.exists(os.path.join(of_path, 'dmas'))
+    meta['has_dma_coherent'] = sr.exists(os.path.join(of_path, 'dma-coherent'))
+    meta['has_dma_ranges'] = sr.exists(os.path.join(of_path, 'dma-ranges'))
+    meta['has_iommu_map'] = sr.exists(os.path.join(of_path, 'iommu-map'))
+    meta['has_thunderbolt_switch'] = sr.exists(os.path.join(of_path, 'thunderbolt-switch'))
+    meta['bypass_sids'] = parse_dt_u32_list(sr.read_bytes(os.path.join(of_path, 'apple,bypass-sids')))
+    return meta
+
+
+def find_dt_base(sr):
+    for base in ('/sys/firmware/devicetree/base', '/proc/device-tree'):
+        if sr.isdir(base):
+            return base
+    return None
+
+
+def read_machine(sr):
+    dt_base = find_dt_base(sr) or '/sys/firmware/devicetree/base'
+    model_list = parse_dt_strings(sr.read_bytes(os.path.join(dt_base, 'model')))
+    compat = parse_dt_strings(sr.read_bytes(os.path.join(dt_base, 'compatible')))
+    krel = sr.read_text('/proc/sys/kernel/osrelease')
+    if krel is not None:
+        krel = krel.strip()
+    elif not sr.root:
+        krel = os.uname().release
+    else:
+        krel = ''
+    return {
+        'model': model_list[0] if model_list else '',
+        'compatible': compat,
+        'kernel_release': krel,
+    }
+
+
+def audit_cmdline(sr):
+    raw = sr.read_text('/proc/cmdline')
+    findings = []
+    info = {
+        'present': raw is not None,
+        'iommu_passthrough': None,
+        'iommu_strict': None,
+        'iommu_flags': [],
+    }
+    if raw is None:
+        return info, findings
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+
+    for tok in tokens:
+        if '=' not in tok:
+            continue
+        key, val = tok.split('=', 1)
+        norm_key = key.replace('-', '_')
+        low_val = val.strip().lower()
+        if norm_key == 'iommu.passthrough':
+            info['iommu_passthrough'] = val
+            if low_val in TRUTHY:
+                findings.append({
+                    'code': 'cmdline-iommu-passthrough',
+                    'severity': 'fail',
+                    'target': '/proc/cmdline',
+                    'detail': f'kernel command line enables IOMMU passthrough ({tok})',
+                })
+        elif norm_key == 'iommu.strict':
+            info['iommu_strict'] = val
+            if low_val in FALSY:
+                findings.append({
+                    'code': 'cmdline-iommu-non-strict',
+                    'severity': 'fail',
+                    'target': '/proc/cmdline',
+                    'detail': f'kernel command line disables strict IOMMU TLB invalidation ({tok})',
+                })
+        elif norm_key == 'iommu':
+            parts = [p.strip().lower() for p in val.split(',') if p.strip()]
+            info['iommu_flags'].extend(parts)
+            if 'pt' in parts:
+                findings.append({
+                    'code': 'cmdline-iommu-passthrough',
+                    'severity': 'fail',
+                    'target': '/proc/cmdline',
+                    'detail': f'kernel command line enables IOMMU passthrough ({tok})',
+                })
+            if 'off' in parts:
+                findings.append({
+                    'code': 'cmdline-iommu-disabled',
+                    'severity': 'fail',
+                    'target': '/proc/cmdline',
+                    'detail': f'kernel command line disables IOMMU ({tok})',
+                })
+    return info, findings
+
+
+def parse_reserved_regions(text):
+    regions = []
+    if not text:
+        return regions
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 3:
+            regions.append({
+                'start': parts[0] if parts else '',
+                'end': parts[1] if len(parts) > 1 else '',
+                'size_bytes': None,
+                'kind': 'malformed',
+            })
+            continue
+        try:
+            start = int(parts[0], 0)
+            end = int(parts[1], 0)
+        except ValueError:
+            regions.append({
+                'start': parts[0],
+                'end': parts[1],
+                'size_bytes': None,
+                'kind': 'malformed',
+            })
+            continue
+        kind = parts[2]
+        size = (end - start + 1) if end >= start else -1
+        regions.append({
+            'start': f'0x{start:016x}',
+            'end': f'0x{end:016x}',
+            'size_bytes': size,
+            'kind': kind,
+        })
+    return regions
+
+
+def group_sort_key(name):
+    return (0, int(name)) if name.isdigit() else (1, name)
+
+
+def audit_iommu_controllers(sr):
+    """Inspect registered IOMMU controllers and cross-check enabled DT IOMMUs."""
+    ctrl_names = sr.listdir('/sys/class/iommu')
+    records = []
+    findings = []
+    registered_of = set()
+    registered_devs = set()
+
+    for cname in ctrl_names:
+        cpath = sr.resolve(os.path.join('/sys/class/iommu', cname)) or os.path.join('/sys/class/iommu', cname)
+        dev_real = sr.resolve(os.path.join(cpath, 'device'))
+        if not dev_real and os.path.basename(os.path.dirname(cpath)) == 'iommu':
+            dev_real = os.path.dirname(os.path.dirname(cpath))
+        of_path = sr.resolve(os.path.join(dev_real, 'of_node')) if dev_real else None
+        dt_meta = read_dt_node_meta(sr, of_path)
+        dev_name = os.path.basename(dev_real) if dev_real else None
+        if of_path:
+            registered_of.add(of_path)
+        if dev_name:
+            registered_devs.add(dev_name)
+        records.append({
+            'name': cname,
+            'device': dev_name,
+            'compatible': dt_meta['compatible'],
+            'bypass_sids': dt_meta['bypass_sids'],
+        })
+
+    reported_of = set()
+
+    # Check every instantiated platform device declaring #iommu-cells.
+    for dname in sr.listdir('/sys/bus/platform/devices'):
+        dpath = os.path.join('/sys/bus/platform/devices', dname)
+        real_dev = sr.resolve(dpath) or dpath
+        of_path = sr.resolve(os.path.join(real_dev, 'of_node'))
+        if not of_path or not sr.isdir(of_path):
+            continue
+        if not sr.exists(os.path.join(of_path, '#iommu-cells')) or not is_dt_node_enabled(sr, of_path):
+            continue
+        if of_path in registered_of or dname in registered_devs or sr.listdir(os.path.join(real_dev, 'iommu')):
+            continue
+        reported_of.add(of_path)
+        drv_path = sr.resolve(os.path.join(real_dev, 'driver'))
+        drv = os.path.basename(drv_path) if drv_path else 'unbound'
+        compat = parse_dt_strings(sr.read_bytes(os.path.join(of_path, 'compatible')))
+        compat_str = ', '.join(compat) if compat else 'unknown'
+        findings.append({
+            'code': 'iommu-controller-not-registered',
+            'severity': 'fail',
+            'target': f'platform:{dname}',
+            'detail': (f'enabled DT IOMMU controller {dname} ({drv}, {compat_str}) '
+                       f'is not registered under /sys/class/iommu'),
+        })
+
+    # Walk static DT root and simple-bus/simple-pm-bus containers so an enabled
+    # controller missing from the platform bus altogether still fails closed.
+    dt_base = find_dt_base(sr)
+    if dt_base:
+        stack = [dt_base]
+        while stack:
+            cur = stack.pop()
+            for entry in sr.listdir(cur):
+                child = os.path.join(cur, entry)
+                if not sr.isdir(child):
+                    continue
+                if not is_dt_node_enabled(sr, child):
+                    continue
+                if sr.exists(os.path.join(child, '#iommu-cells')):
+                    if child not in registered_of and child not in reported_of:
+                        reported_of.add(child)
+                        rel = os.path.relpath(child, dt_base)
+                        compat = parse_dt_strings(sr.read_bytes(os.path.join(child, 'compatible')))
+                        compat_str = ', '.join(compat) if compat else 'unknown'
+                        findings.append({
+                            'code': 'iommu-controller-not-registered',
+                            'severity': 'fail',
+                            'target': f'dt:/{rel}',
+                            'detail': (f'enabled DT IOMMU node /{rel} ({compat_str}) '
+                                       f'is not registered under /sys/class/iommu'),
+                        })
+                    continue
+                compat = parse_dt_strings(sr.read_bytes(os.path.join(child, 'compatible')))
+                if any(c in ('simple-bus', 'simple-pm-bus') for c in compat):
+                    stack.append(child)
+
+    return records, findings
+
+
+def audit_iommu_groups(sr, allow_dma_fq=False, no_direct_regions=False, max_direct_bytes=None):
+    controllers, ctrl_findings = audit_iommu_controllers(sr)
+    groups_dir = '/sys/kernel/iommu_groups'
+    group_names = sorted(sr.listdir(groups_dir), key=group_sort_key)
+
+    findings = list(ctrl_findings)
+    groups = []
+
+    if not controllers:
+        findings.append({
+            'code': 'no-iommu-controllers',
+            'severity': 'fail',
+            'target': '/sys/class/iommu',
+            'detail': 'no IOMMU controllers registered under /sys/class/iommu',
+        })
+    if not group_names:
+        findings.append({
+            'code': 'no-iommu-groups',
+            'severity': 'fail',
+            'target': groups_dir,
+            'detail': 'no IOMMU groups found under /sys/kernel/iommu_groups',
+        })
+
+    for gname in group_names:
+        gpath = os.path.join(groups_dir, gname)
+        gtype = (sr.read_text(os.path.join(gpath, 'type')) or '').strip() or 'unknown'
+        resv = parse_reserved_regions(sr.read_text(os.path.join(gpath, 'reserved_regions')))
+
+        devices = []
+        dev_dir = os.path.join(gpath, 'devices')
+        for dname in sr.listdir(dev_dir):
+            dpath = os.path.join(dev_dir, dname)
+            real_dev = sr.resolve(dpath) or dpath
+            drv_path = sr.resolve(os.path.join(real_dev, 'driver'))
+            iommu_path = sr.resolve(os.path.join(real_dev, 'iommu'))
+            subsys_path = sr.resolve(os.path.join(real_dev, 'subsystem'))
+            of_path = sr.resolve(os.path.join(real_dev, 'of_node'))
+            dt_meta = read_dt_node_meta(sr, of_path)
+
+            dev_entry = {
+                'name': dname,
+                'subsystem': os.path.basename(subsys_path) if subsys_path else '',
+                'driver': os.path.basename(drv_path) if drv_path else None,
+                'iommu': os.path.basename(iommu_path) if iommu_path else None,
+                'compatible': dt_meta['compatible'],
+            }
+            if dt_meta['rtkit_handoff']:
+                dev_entry['rtkit_handoff'] = dt_meta['rtkit_handoff']
+            devices.append(dev_entry)
+
+        group_rec = {
+            'id': int(gname) if gname.isdigit() else gname,
+            'type': gtype,
+            'devices': devices,
+            'reserved_regions': resv,
+        }
+        groups.append(group_rec)
+
+        dev_names = ', '.join(d['name'] for d in devices) or '(empty)'
+        iommus = sorted({d['iommu'] for d in devices if d['iommu']})
+        handoffs = sorted({d['rtkit_handoff'] for d in devices if d.get('rtkit_handoff')})
+
+        if gtype == 'identity':
+            extra = []
+            if iommus:
+                extra.append('iommu=' + ','.join(iommus))
+            if handoffs:
+                extra.append('handoff=' + ','.join(handoffs))
+            suffix = f' ({"; ".join(extra)})' if extra else ''
+            findings.append({
+                'code': 'identity-bypass-group',
+                'severity': 'fail',
+                'target': f'iommu_group:{gname}',
+                'detail': f'IOMMU group {gname} uses hardware identity bypass for {dev_names}{suffix}',
+            })
+        elif gtype == 'DMA-FQ':
+            if not allow_dma_fq:
+                findings.append({
+                    'code': 'lazy-tlb-invalidation-group',
+                    'severity': 'fail',
+                    'target': f'iommu_group:{gname}',
+                    'detail': f'IOMMU group {gname} uses deferred flush-queue (DMA-FQ) for {dev_names}',
+                })
+        elif gtype not in ('DMA', 'blocked'):
+            findings.append({
+                'code': 'non-dma-group-type',
+                'severity': 'fail',
+                'target': f'iommu_group:{gname}',
+                'detail': f'IOMMU group {gname} has non-DMA domain type "{gtype}" for {dev_names}',
+            })
+
+        for r in resv:
+            if r['kind'] == 'malformed' or (r['size_bytes'] is not None and r['size_bytes'] <= 0):
+                findings.append({
+                    'code': 'malformed-reserved-region',
+                    'severity': 'fail',
+                    'target': f'iommu_group:{gname}',
+                    'detail': f'IOMMU group {gname} has malformed reserved region {r["start"]}..{r["end"]}',
+                })
+            elif r['kind'] in ('direct', 'direct-relaxable') and no_direct_regions:
+                findings.append({
+                    'code': 'direct-reserved-region',
+                    'severity': 'fail',
+                    'target': f'iommu_group:{gname}',
+                    'detail': (f'IOMMU group {gname} exposes {r["kind"]} mapping '
+                               f'{r["start"]}..{r["end"]} ({r["size_bytes"]} bytes) for {dev_names}'),
+                })
+            elif (r['kind'] in ('direct', 'direct-relaxable') and max_direct_bytes is not None
+                  and r['size_bytes'] is not None and r['size_bytes'] > max_direct_bytes):
+                findings.append({
+                    'code': 'direct-reserved-region-too-large',
+                    'severity': 'fail',
+                    'target': f'iommu_group:{gname}',
+                    'detail': (f'IOMMU group {gname} {r["kind"]} mapping {r["start"]}..{r["end"]} '
+                               f'({r["size_bytes"]} bytes) exceeds limit {max_direct_bytes} bytes '
+                               f'for {dev_names}'),
+                })
+
+    return controllers, groups, findings
+
+
+def audit_pci_devices(sr, allow_dma_fq=False):
+    pci_dir = '/sys/bus/pci/devices'
+    devices = []
+    findings = []
+
+    for bdf in sr.listdir(pci_dir):
+        dpath = os.path.join(pci_dir, bdf)
+        real_dev = sr.resolve(dpath) or dpath
+        cls_raw = (sr.read_text(os.path.join(real_dev, 'class')) or '').strip()
+        try:
+            cls_num = int(cls_raw, 16)
+        except ValueError:
+            cls_num = None
+        is_bridge = cls_num is not None and ((cls_num >> 16) & 0xff) == PCI_CLASS_BRIDGE
+
+        drv_path = sr.resolve(os.path.join(real_dev, 'driver'))
+        grp_path = sr.resolve(os.path.join(real_dev, 'iommu_group'))
+        grp_id = os.path.basename(grp_path) if grp_path else None
+        grp_type = (sr.read_text(os.path.join(grp_path, 'type')) or '').strip() if grp_path else None
+        untrusted_raw = (sr.read_text(os.path.join(real_dev, 'untrusted')) or '').strip()
+        removable_raw = (sr.read_text(os.path.join(real_dev, 'removable')) or '').strip()
+
+        rec = {
+            'bdf': bdf,
+            'class': cls_raw or None,
+            'is_bridge': is_bridge,
+            'driver': os.path.basename(drv_path) if drv_path else None,
+            'iommu_group': int(grp_id) if (grp_id and grp_id.isdigit()) else grp_id,
+            'iommu_group_type': grp_type,
+            'untrusted': untrusted_raw == '1' if untrusted_raw in ('0', '1') else None,
+            'removable': removable_raw or None,
+        }
+        devices.append(rec)
+
+        if is_bridge:
+            continue
+
+        if grp_id is None:
+            findings.append({
+                'code': 'pci-endpoint-no-iommu',
+                'severity': 'fail',
+                'target': f'pci:{bdf}',
+                'detail': f'PCIe endpoint {bdf} ({rec["driver"] or "unbound"}) has no IOMMU group',
+            })
+        elif grp_type == 'identity':
+            findings.append({
+                'code': 'pci-endpoint-identity-bypass',
+                'severity': 'fail',
+                'target': f'pci:{bdf}',
+                'detail': (f'PCIe endpoint {bdf} ({rec["driver"] or "unbound"}) is in identity bypass '
+                           f'IOMMU group {grp_id}'),
+            })
+        elif grp_type == 'DMA-FQ' and (rec['untrusted'] or not allow_dma_fq):
+            code = 'pci-untrusted-non-strict' if rec['untrusted'] else 'pci-endpoint-non-strict'
+            findings.append({
+                'code': code,
+                'severity': 'fail',
+                'target': f'pci:{bdf}',
+                'detail': (f'PCIe endpoint {bdf} ({rec["driver"] or "unbound"}) uses non-strict '
+                           f'IOMMU group type "{grp_type}"'),
+            })
+        elif grp_type not in ('DMA', 'DMA-FQ', 'blocked'):
+            findings.append({
+                'code': 'pci-endpoint-non-dma',
+                'severity': 'fail',
+                'target': f'pci:{bdf}',
+                'detail': f'PCIe endpoint {bdf} has non-DMA IOMMU group type "{grp_type}"',
+            })
+
+    return devices, findings
+
+
+def find_inherited_iommu_group(sr, real_dev):
+    cur = real_dev
+    while cur and cur not in ('/', '/sys', '/sys/devices'):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+        grp = sr.resolve(os.path.join(cur, 'iommu_group'))
+        if grp:
+            gid = os.path.basename(grp)
+            gtype = (sr.read_text(os.path.join(grp, 'type')) or '').strip() or 'unknown'
+            return {
+                'ancestor': os.path.basename(cur),
+                'iommu_group': int(gid) if gid.isdigit() else gid,
+                'iommu_group_type': gtype,
+            }
+    return None
+
+
+def find_sart_suppliers(sr, real_dev):
+    suppliers = []
+    for entry in sr.listdir(real_dev):
+        if not entry.startswith('supplier:'):
+            continue
+        link_dir = sr.resolve(os.path.join(real_dev, entry))
+        if not link_dir:
+            continue
+        sup = sr.resolve(os.path.join(link_dir, 'supplier'))
+        if not sup:
+            continue
+        drv = sr.resolve(os.path.join(sup, 'driver'))
+        drv_name = os.path.basename(drv) if drv else None
+        sup_of = sr.resolve(os.path.join(sup, 'of_node'))
+        sup_compat = (
+            parse_dt_strings(sr.read_bytes(os.path.join(sup_of, 'compatible')))
+            if sup_of else []
+        )
+        if ('.sart' in entry
+                or drv_name == 'apple-sart'
+                or any(c.endswith('-sart') for c in sup_compat)):
+            suppliers.append({
+                'name': os.path.basename(sup),
+                'driver': drv_name,
+            })
+    return suppliers
+
+
+def is_dedicated_mmu_device(sr, real_dev, driver, dt_meta):
+    if driver in DEDICATED_MMU_DRIVERS and sr.isdir(os.path.join(real_dev, 'drm')):
+        return True
+    for compat in dt_meta['compatible']:
+        if compat.startswith('apple,agx-'):
+            return True
+    return False
+
+
+def audit_non_dart_platform_devices(sr):
+    plat_dir = '/sys/bus/platform/devices'
+    bus_masters = []
+    findings = []
+
+    for dname in sr.listdir(plat_dir):
+        dpath = os.path.join(plat_dir, dname)
+        real_dev = sr.resolve(dpath) or dpath
+        drv_path = sr.resolve(os.path.join(real_dev, 'driver'))
+        if not drv_path:
+            if not sr.resolve(os.path.join(real_dev, 'iommu_group')):
+                of_path = sr.resolve(os.path.join(real_dev, 'of_node'))
+                dt_meta = read_dt_node_meta(sr, of_path)
+                if dt_meta['rtkit_handoff']:
+                    bus_masters.append({
+                        'name': dname,
+                        'driver': None,
+                        'classification': 'unbound-live-handoff',
+                        'compatible': dt_meta['compatible'],
+                        'rtkit_handoff': dt_meta['rtkit_handoff'],
+                    })
+                    findings.append({
+                        'code': 'unbound-live-handoff-no-iommu',
+                        'severity': 'fail',
+                        'target': f'platform:{dname}',
+                        'detail': (f'unbound platform device {dname} declares '
+                                   f'apple,rtkit-handoff="{dt_meta["rtkit_handoff"]}" '
+                                   f'without an attached IOMMU group'),
+                    })
+            continue
+        if sr.resolve(os.path.join(real_dev, 'iommu_group')):
+            continue
+
+        driver = os.path.basename(drv_path)
+        of_path = sr.resolve(os.path.join(real_dev, 'of_node'))
+        dt_meta = read_dt_node_meta(sr, of_path)
+
+        if dt_meta['has_iommus']:
+            bus_masters.append({
+                'name': dname,
+                'driver': driver,
+                'classification': 'missing-iommu',
+                'compatible': dt_meta['compatible'],
+            })
+            findings.append({
+                'code': 'platform-device-missing-iommu',
+                'severity': 'fail',
+                'target': f'platform:{dname}',
+                'detail': (f'bound platform device {dname} ({driver}) declares DT iommus '
+                           f'but has no attached IOMMU group'),
+            })
+            continue
+
+        inherited = find_inherited_iommu_group(sr, real_dev)
+        if inherited is not None:
+            rec = {
+                'name': dname,
+                'driver': driver,
+                'classification': 'inherited-iommu',
+                'ancestor': inherited['ancestor'],
+                'iommu_group': inherited['iommu_group'],
+                'iommu_group_type': inherited['iommu_group_type'],
+            }
+            bus_masters.append(rec)
+            continue
+
+        sart_suppliers = find_sart_suppliers(sr, real_dev)
+        if dt_meta['has_sart'] or sart_suppliers:
+            rec = {
+                'name': dname,
+                'driver': driver,
+                'classification': 'sart-filtered',
+                'compatible': dt_meta['compatible'],
+                'sart_suppliers': sart_suppliers,
+            }
+            bus_masters.append(rec)
+            if not sart_suppliers:
+                findings.append({
+                    'code': 'sart-supplier-missing',
+                    'severity': 'fail',
+                    'target': f'platform:{dname}',
+                    'detail': (f'bound platform device {dname} ({driver}) declares DT apple,sart '
+                               f'but has no apple-sart supplier device link'),
+                })
+            else:
+                unbound = [s['name'] for s in sart_suppliers if not s['driver']]
+                if unbound:
+                    findings.append({
+                        'code': 'sart-supplier-unbound',
+                        'severity': 'fail',
+                        'target': f'platform:{dname}',
+                        'detail': (f'SART-filtered device {dname} ({driver}) has unbound SART '
+                                   f'supplier(s): {", ".join(unbound)}'),
+                    })
+            continue
+
+        if is_dedicated_mmu_device(sr, real_dev, driver, dt_meta):
+            bus_masters.append({
+                'name': dname,
+                'driver': driver,
+                'classification': 'dedicated-mmu',
+                'compatible': dt_meta['compatible'],
+            })
+            continue
+
+        is_simple_bus_container = (
+            driver == 'simple-pm-bus'
+            and not dt_meta['has_dma_coherent']
+            and any(c in ('simple-bus', 'simple-pm-bus') for c in dt_meta['compatible'])
+        )
+        if (dt_meta['device_type'] == 'pci' or dt_meta['has_iommu_map']
+                or dt_meta['has_thunderbolt_switch'] or is_simple_bus_container):
+            bus_masters.append({
+                'name': dname,
+                'driver': driver,
+                'classification': 'bus-bridge',
+                'compatible': dt_meta['compatible'],
+            })
+            continue
+
+        if dt_meta['has_dmas']:
+            bus_masters.append({
+                'name': dname,
+                'driver': driver,
+                'classification': 'dma-engine-client',
+                'compatible': dt_meta['compatible'],
+            })
+            continue
+
+        if dt_meta['has_dma_coherent'] or dt_meta['has_dma_ranges']:
+            bus_masters.append({
+                'name': dname,
+                'driver': driver,
+                'classification': 'unisolated-dma-capable',
+                'compatible': dt_meta['compatible'],
+            })
+            findings.append({
+                'code': 'unisolated-dma-device',
+                'severity': 'fail',
+                'target': f'platform:{dname}',
+                'detail': (f'bound platform device {dname} ({driver}) advertises DMA capability '
+                           f'without an IOMMU group, SART filter or dedicated MMU'),
+            })
+
+    return bus_masters, findings
+
+
+def run_audit(sr, allow_dma_fq=False, no_direct_regions=False, max_direct_bytes=None):
+    if not sr.isdir('/sys'):
+        raise AuditError(f'sysfs directory not found under {sr.path("/sys")}.')
+
+    machine = read_machine(sr)
+    cmdline_info, cmd_findings = audit_cmdline(sr)
+    controllers, groups, group_findings = audit_iommu_groups(
+        sr,
+        allow_dma_fq=allow_dma_fq,
+        no_direct_regions=no_direct_regions,
+        max_direct_bytes=max_direct_bytes,
+    )
+    pci_devices, pci_findings = audit_pci_devices(sr, allow_dma_fq=allow_dma_fq)
+    non_dart, plat_findings = audit_non_dart_platform_devices(sr)
+
+    findings = cmd_findings + group_findings + pci_findings + plat_findings
+
+    type_counts = {}
+    direct_region_count = 0
+    direct_region_bytes = 0
+    for g in groups:
+        type_counts[g['type']] = type_counts.get(g['type'], 0) + 1
+        for r in g['reserved_regions']:
+            if r['kind'] in ('direct', 'direct-relaxable'):
+                direct_region_count += 1
+                if r['size_bytes'] and r['size_bytes'] > 0:
+                    direct_region_bytes += r['size_bytes']
+
+    pci_endpoints = [p for p in pci_devices if not p['is_bridge']]
+    non_dart_counts = {}
+    for bm in non_dart:
+        c = bm['classification']
+        non_dart_counts[c] = non_dart_counts.get(c, 0) + 1
+
+    verdict = 'PASS' if not findings else 'FAIL'
+    return {
+        'schema_version': SCHEMA_VERSION,
+        'verdict': verdict,
+        'policy': {
+            'allow_dma_fq': allow_dma_fq,
+            'no_direct_regions': no_direct_regions,
+            'max_direct_bytes': max_direct_bytes,
+        },
+        'machine': machine,
+        'cmdline': cmdline_info,
+        'summary': {
+            'iommu_controllers': len(controllers),
+            'iommu_controllers_with_bypass_sids': sum(1 for c in controllers if c['bypass_sids']),
+            'iommu_groups_total': len(groups),
+            'iommu_group_types': dict(sorted(type_counts.items())),
+            'direct_reserved_regions': direct_region_count,
+            'direct_reserved_bytes': direct_region_bytes,
+            'pci_endpoints_total': len(pci_endpoints),
+            'non_dart_bus_masters': dict(sorted(non_dart_counts.items())),
+            'findings_total': len(findings),
+        },
+        'findings': findings,
+        'iommu_controllers': controllers,
+        'iommu_groups': groups,
+        'pci_devices': pci_devices,
+        'non_dart_bus_masters': non_dart,
+    }
+
+
+def format_report(report):
+    lines = []
+    m = report['machine']
+    s = report['summary']
+    compat = m['compatible'][0] if m['compatible'] else 'unknown'
+    lines.append(f'verdict: {report["verdict"]}')
+    if m['model'] or compat != 'unknown':
+        lines.append(f'machine: {m["model"] or "unknown"} ({compat})')
+    if m['kernel_release']:
+        lines.append(f'kernel: {m["kernel_release"]}')
+
+    gtypes = ', '.join(f'{k}={v}' for k, v in s['iommu_group_types'].items()) or 'none'
+    lines.append(f'iommu controllers: {s["iommu_controllers"]}')
+    bypass_ctrls = [c for c in report.get('iommu_controllers', []) if c.get('bypass_sids')]
+    if bypass_ctrls:
+        summary_sids = ', '.join(
+            f'{c["name"]}={c["bypass_sids"]}' for c in bypass_ctrls
+        )
+        lines.append(f'iommu bypass-sids: {summary_sids}')
+    lines.append(f'iommu groups: {s["iommu_groups_total"]} ({gtypes})')
+    if s['direct_reserved_regions']:
+        lines.append(f'direct reserved regions: {s["direct_reserved_regions"]} '
+                     f'({s["direct_reserved_bytes"]} bytes)')
+        for g in report['iommu_groups']:
+            devs = ', '.join(d['name'] for d in g['devices']) or '(empty)'
+            for r in g['reserved_regions']:
+                if r['kind'] in ('direct', 'direct-relaxable'):
+                    lines.append(f'  group {g["id"]}: {r["start"]}..{r["end"]} '
+                                 f'({r["size_bytes"]} bytes, {r["kind"]}) [{devs}]')
+    lines.append(f'pci endpoints: {s["pci_endpoints_total"]}')
+
+    if s['non_dart_bus_masters']:
+        nd = ', '.join(f'{k}={v}' for k, v in s['non_dart_bus_masters'].items())
+        lines.append(f'non-dart bus masters: {nd}')
+
+    if report['findings']:
+        lines.append(f'findings ({len(report["findings"])}):')
+        for f in report['findings']:
+            lines.append(f'  FAIL [{f["code"]}] {f["target"]}: {f["detail"]}')
+    else:
+        lines.append('findings: none')
+    return '\n'.join(lines)
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        prog='aurora-dma-audit',
+        description='Audit runtime DMA and IOMMU isolation across all devices.',
+    )
+    ap.add_argument('--root', default='', help='prefix sysfs, procfs and DT paths with DIR')
+    ap.add_argument('--json', action='store_true', help='print the full audit report as JSON')
+    ap.add_argument('--allow-dma-fq', action='store_true',
+                    help='allow deferred flush-queue (DMA-FQ) groups instead of strict DMA')
+    ap.add_argument('--no-direct-regions', action='store_true',
+                    help='fail when any IOMMU group contains direct/direct-relaxable reserved regions')
+    ap.add_argument('--max-direct-bytes', type=int, default=None, metavar='BYTES',
+                    help='fail when any single direct reserved region exceeds BYTES')
+    return ap
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if args.max_direct_bytes is not None and args.max_direct_bytes < 0:
+        print('aurora-dma-audit: --max-direct-bytes must be non-negative.', file=sys.stderr)
+        return 2
+    sr = SysRoot(args.root)
+    try:
+        report = run_audit(
+            sr,
+            allow_dma_fq=args.allow_dma_fq,
+            no_direct_regions=args.no_direct_regions,
+            max_direct_bytes=args.max_direct_bytes,
+        )
+    except AuditError as exc:
+        print(f'aurora-dma-audit: {exc}', file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(format_report(report))
+    return 0 if report['verdict'] == 'PASS' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

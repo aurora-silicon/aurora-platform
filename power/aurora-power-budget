@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: MIT
-"""Package power budget for the power-saver profile on Apple silicon.
+"""CPU power budget for power-saver, and GPU headroom elsewhere, on Apple silicon.
 
 macOS Low Power Mode adds a 100 ms package power budget that its performance
 controller splits dynamically across the CPU clusters, the GPU and the ANE.
@@ -20,8 +20,7 @@ daemon (tuned-ppd or power-profiles-daemon) reports "power-saver", every
      frequency QoS request that composes with thermal limits; the governor
      stays schedutil).
 
-Under the budget only the biggest cores' ceiling applies.  In every other
-profile the daemon only waits for D-Bus and writes no CPU limit.  The budget is the
+Under the budget only the biggest cores' ceiling applies.  The budget is the
 sum of every CPU's energy-model power at a policy fraction of its cluster's
 maximum, and the ceiling a policy fraction of the biggest cores' maximum (see
 budget_mw() and ceilings()); /etc/aurora/power-budget.conf may override both.  GPU and ANE
@@ -34,9 +33,19 @@ back power-saver's value.  tuned-ppd drives only ACPI's
 /sys/firmware/acpi/platform_profile, which a device tree boot does not have;
 power-profiles-daemon writes the handler before it announces a profile, so
 there the handler already holds the value and nothing is written.
+
+In balanced and performance a laptop's CPU and GPU still share one power and
+cooling envelope.  While the GPU is saturated and short of it (the die is hot, or
+warm with the GPU's performance state down), the daemon lowers the most power-hungry CPU
+clusters one operating point at a time, never below a policy fraction of their
+maximum, and gives the clock back when the GPU has room or stops being the
+bottleneck (see GpuHeadroom).  This needs no energy model.
 """
 
+import atexit
+import glob
 import json
+import math
 import os
 import select
 import signal
@@ -57,15 +66,19 @@ KERNEL_HANDLERS = ('apple-clpc',)
 # power-profiles-daemon 0.30's order of preference: a handler gets the first
 # one its choices file lists, and nothing when it lists none (where
 # power-profiles-daemon writes balanced, the CPU budget here applies instead).
+# apple-clpc lists performance only on a Mac with High Power mode.  Elsewhere
+# balanced is its fastest profile, and performance has to select it, or the
+# low-power ceiling would stay when the user leaves power-saver that way.
 PLATFORM_NAMES = {
     'power-saver': ('low-power', 'quiet'),
     'balanced': ('balanced',),
-    'performance': ('performance',),
+    'performance': ('performance', 'balanced'),
 }
 UNBOUNDED = 2147483647  # kHz: removes the user maximum request
 PERIOD = 0.1            # seconds: macOS's Low Power Mode budget window
 RAISE_PERIODS = 2       # periods a higher cap must persist before it is applied
 IDLE_RECHECK = 30.0     # seconds between profile re-reads while not capping, only without busctl
+RELEASE_RETRY = 2.0     # seconds between attempts to drop a cap the kernel refused to drop
 PPD = (
     ('org.freedesktop.UPower.PowerProfiles', '/org/freedesktop/UPower/PowerProfiles'),
     ('net.hadess.PowerProfiles', '/net/hadess/PowerProfiles'),
@@ -77,6 +90,24 @@ PPD = (
 # CEILING of their maximum, as macOS holds a single busy P core.
 DEFAULT_FRACTION = 0.45
 DEFAULT_CEILING = 0.64
+
+# GPU headroom in the other profiles (policy again; the README has the numbers).
+POWER_SUPPLY = '/sys/class/power_supply'
+DRM = '/sys/class/drm'
+THERMAL = '/sys/class/thermal'
+HWMON = '/sys/class/hwmon'
+DIE_ZONE = 'macsmc_soc_die'     # hottest SoC die sensor, the same name on every Mac
+HEADROOM_PROFILES = ('balanced', 'performance')
+HEADROOM_IDLE_PERIOD = 2.0      # seconds between GPU samples until it is saturated
+HEADROOM_PERIOD = 0.5           # seconds between samples, and steps down, while it is
+HEADROOM_SATURATED = 85         # percent: the GPU limits the frame rate from here
+HEADROOM_UNSATURATED = 75       # percent: below this it does not
+HEADROOM_LOW_SAMPLES = 2        # samples below that before the caps go
+HEADROOM_MISSING_SAMPLES = 4    # samples without a valid utilisation before the caps go
+DEFAULT_HEADROOM_FLOOR = 0.83
+DEFAULT_HEADROOM_TEMP = 90.0    # degrees Celsius
+HEADROOM_TEMP_HYSTERESIS = 6.0  # degrees Celsius below that the die counts as cool
+DEFAULT_HEADROOM_HOLD = 5.0     # seconds without pressure per operating point given back
 
 
 def log(msg):
@@ -241,23 +272,70 @@ def energy_model(cpu, dt_root=DT_ROOT, sysfs=SYSFS_CPU):
     return model or None
 
 
-class Cluster:
-    def __init__(self, path, model):
+class Policy:
+    """A cpufreq policy (one cluster) and this daemon's maximum frequency request on it."""
+
+    def __init__(self, path):
         self.path = path
         self.name = os.path.basename(path)
         self.cpus = [int(c) for c in read(os.path.join(path, 'related_cpus')).split()]
-        lo = int(read(os.path.join(path, 'cpuinfo_min_freq')))
-        hi = int(read(os.path.join(path, 'cpuinfo_max_freq')))
-        # Usable operating points: those the energy model and cpufreq share.
-        self.opps = sorted((f, uw / 1000.0) for f, uw in model.items() if lo <= f <= hi)
-        if not self.opps:
-            raise ValueError('%s: energy model and cpufreq table do not overlap' % self.name)
-        self.fmin, self.fmax = self.opps[0][0], self.opps[-1][0]
+        self.fmin = int(read(os.path.join(path, 'cpuinfo_min_freq')))
+        self.fmax = int(read(os.path.join(path, 'cpuinfo_max_freq')))
         try:    # the scheduler's relative capacity at fmax (1024 = biggest core)
             self.capacity = int(read(os.path.join(path, '..', '..', 'cpu%d' % self.cpus[0], 'cpu_capacity')))
         except (OSError, ValueError):
             self.capacity = 1024
         self.written = None     # last value this daemon wrote
+        self.refused = None     # last write failure logged, until a write succeeds
+
+    def write(self, khz):
+        if khz == self.written:
+            return
+        # A cap is noted before the write and its removal after it, so that a
+        # signal between the two still finds a request to drop.
+        previous = self.written
+        if khz != UNBOUNDED:
+            self.written = khz
+        try:
+            # One system call: a buffered file would write a cap again on the
+            # way out of a signal handler that has just dropped it.
+            fd = os.open(os.path.join(self.path, 'scaling_max_freq'), os.O_WRONLY | os.O_TRUNC)
+            try:
+                os.write(fd, b'%d' % khz)
+            finally:
+                os.close(fd)
+        except OSError as e:
+            self.written = previous
+            msg = '%s: cannot set scaling_max_freq=%d: %s' % (self.name, khz, e)
+            if msg != self.refused:
+                self.refused = msg
+                log(msg)
+        else:
+            self.written = khz
+            self.refused = None
+
+    def end(self):
+        """Drop our request.  When the kernel refuses (EBUSY while the cluster
+        is offline) the request stays noted, for the next call to drop."""
+        # scaling_max_freq reads back the resolved limit (thermal requests
+        # included), so the value found at entry is not a safe thing to
+        # restore; the unbounded request is.
+        if self.written is not None:
+            self.write(UNBOUNDED)
+        if self.written == UNBOUNDED:
+            self.written = None
+
+
+class Cluster(Policy):
+    """A cluster with an energy model, for the power-saver budget."""
+
+    def __init__(self, path, model):
+        super().__init__(path)
+        # Usable operating points: those the energy model and cpufreq share.
+        self.opps = sorted((f, uw / 1000.0) for f, uw in model.items() if self.fmin <= f <= self.fmax)
+        if not self.opps:
+            raise ValueError('%s: energy model and cpufreq table do not overlap' % self.name)
+        self.fmin, self.fmax = self.opps[0][0], self.opps[-1][0]
         self.cap = self.fmax
         self.pending = 0
 
@@ -287,37 +365,19 @@ class Cluster:
                 return mw
         return self.opps[-1][1]
 
-    def write(self, khz):
-        if khz == self.written:
-            return
-        try:
-            with open(os.path.join(self.path, 'scaling_max_freq'), 'w') as f:
-                f.write(str(khz))
-            self.written = khz
-        except OSError as e:
-            log('%s: cannot set scaling_max_freq=%d: %s' % (self.name, khz, e))
-
     def begin(self):
-        self.written = None
         self.cap = self.fmax
         self.pending = 0
 
-    def end(self):
-        # Drop our request entirely.  scaling_max_freq reads back the resolved
-        # limit (thermal requests included), so the value found at entry is
-        # not a safe thing to restore; the unbounded request is.
-        if self.written is not None:
-            self.write(UNBOUNDED)
-        self.written = None
+
+def policy_paths(sysfs=SYSFS_CPU):
+    base = os.path.join(sysfs, 'cpufreq')
+    return [os.path.join(base, name) for name in sorted(os.listdir(base)) if name.startswith('policy')]
 
 
 def clusters(sysfs=SYSFS_CPU, dt_root=DT_ROOT):
     out = []
-    base = os.path.join(sysfs, 'cpufreq')
-    for name in sorted(os.listdir(base)):
-        if not name.startswith('policy'):
-            continue
-        path = os.path.join(base, name)
+    for path in policy_paths(sysfs):
         cpu = int(read(os.path.join(path, 'related_cpus')).split()[0])
         model = energy_model(cpu, dt_root, sysfs)
         if not model:
@@ -460,6 +520,321 @@ def step(cl, times, budget, ceiling):
     return est, caps
 
 
+class SteppedPolicy(Policy):
+    """A cluster that gives way one operating point at a time, down to a floor."""
+
+    def __init__(self, path, floor):
+        super().__init__(path)
+        lowest = self.fmax * floor
+        # cpufreq lists boost operating points in a file of their own.
+        table = self.table('scaling_available_frequencies')
+        if table:
+            table |= self.table('scaling_boost_frequencies')
+        else:
+            table = {math.ceil(lowest)}     # no table: straight to the floor
+        self.ladder = [UNBOUNDED] + sorted((f for f in table if lowest <= f < self.fmax), reverse=True)
+        self.level = 0
+
+    def table(self, name):
+        try:
+            return {int(f) for f in read(os.path.join(self.path, name)).split()}
+        except (OSError, ValueError):
+            return set()
+
+    def lower(self):
+        """Take the next operating point below the limit in force, if there is one.
+
+        A thermal limit may already hold the cluster lower, where a request
+        above it does nothing.  At or below the floor nothing is written.
+        """
+        try:
+            limit = int(read(os.path.join(self.path, 'scaling_max_freq')))
+        except (OSError, ValueError):
+            limit = UNBOUNDED
+        for level in range(self.level + 1, len(self.ladder)):
+            if self.ladder[level] < limit:
+                self.move(level)
+                return
+
+    def give_back(self):
+        if self.level:
+            self.move(self.level - 1)
+
+    def move(self, level):
+        self.write(self.ladder[level])
+        if self.written == self.ladder[level]:
+            self.level = level
+
+    def end(self):
+        super().end()
+        if self.written is None:
+            self.level = 0
+
+
+def top_power(policy, sysfs=SYSFS_CPU, dt_root=DT_ROOT):
+    """Energy-model microwatts of one CPU at the policy's highest operating point, or None."""
+    model = energy_model(policy.cpus[0], dt_root, sysfs) or {}
+    usable = [f for f in model if f <= policy.fmax]
+    return model[max(usable)] if usable else None
+
+
+def hungriest(policies, sysfs=SYSFS_CPU, dt_root=DT_ROOT):
+    """The clusters whose cores draw the most at their top operating point.
+
+    By the energy model where every cluster has one, else by capacity and
+    then maximum frequency.  Clusters of the same kind go together, or work
+    would only move from one to the other.
+    """
+    def kind(p):
+        return p.capacity, p.fmax
+
+    power = {p.name: top_power(p, sysfs, dt_root) for p in policies}
+    if None in power.values():
+        lead = max(policies, key=kind)
+    else:
+        lead = max(policies, key=lambda p: (power[p.name],) + kind(p))
+    return [p for p in policies if kind(p) == kind(lead)]
+
+
+def has_battery(root=POWER_SUPPLY):
+    """Whether the machine itself runs on a battery.
+
+    A wireless mouse or keyboard registers a Battery too, with scope Device.
+    """
+    for supply in glob.glob(os.path.join(root, '*')):
+        try:
+            if read(os.path.join(supply, 'type')) != 'Battery':
+                continue
+        except OSError:
+            continue
+        try:
+            if read(os.path.join(supply, 'scope')) == 'Device':
+                continue
+        except OSError:
+            pass
+        return True
+    return False
+
+
+def find_gpu_stats(root=DRM):
+    paths = sorted(glob.glob(os.path.join(root, 'card*', 'device', 'agx_stats')))
+    return paths[0] if paths else None
+
+
+def find_die_temp(thermal=THERMAL, hwmon=HWMON):
+    """The millidegree file of the SoC die temperature, or None."""
+    for pattern, value in ((os.path.join(thermal, 'thermal_zone*', 'type'), 'temp'),
+                           (os.path.join(hwmon, 'hwmon*', 'name'), 'temp1_input')):
+        for path in sorted(glob.glob(pattern)):
+            try:
+                if read(path) == DIE_ZONE:
+                    return os.path.join(os.path.dirname(path), value)
+            except OSError:
+                continue
+    return None
+
+
+class GpuStats:
+    """Utilisation and performance state from the GPU driver's agx_stats file."""
+
+    def __init__(self, root=DRM):
+        self.root = root
+        self.path = find_gpu_stats(root)
+        self.busy = None        # (time, busy_ns) of the last sample
+
+    def sample(self, now):
+        """(utilisation percent, performance state), each None while the driver has no valid one.
+
+        util_device_percent covers only the last few tens of milliseconds, about
+        two frames, so a loaded GPU often reads low in it and a frame-limited one
+        high.  Where the driver also counts busy time, the average since the
+        last sample is used instead.
+        """
+        try:
+            lines = read(self.path).splitlines()
+        except OSError:     # the driver was rebound, maybe as another card
+            self.path = find_gpu_stats(self.root) or self.path
+            lines = []
+        stats = dict(line.split(None, 1) for line in lines if len(line.split(None, 1)) == 2)
+
+        def number(key):
+            return int(stats[key]) if stats.get(key, '').isdigit() else None
+
+        util = number('util_device_percent') if stats.get('utilisation_status') == 'valid' else None
+        pstate = number('pstate') if stats.get('pstate_status') == 'valid' else None
+        last, busy = self.busy, number('busy_ns')
+        self.busy = None if busy is None else (now, busy)
+        if util is not None and last and busy is not None and now > last[0] and busy >= last[1]:
+            util = min(100, round((busy - last[1]) / (now - last[0]) / 1e7))
+        return util, pstate
+
+
+class GpuHeadroom:
+    """Leaves a saturated GPU the power and cooling the top CPU clusters can spare.
+
+    Pressure is a hot die, or a performance state below the highest one seen
+    in this profile while the die is warm or has no sensor.  On a cool die a
+    lower state is not a lack of cooling, and capping the CPU would not end
+    it.  The highest state is learned rather than
+    counted from the GPU's OPP table: the firmware's state numbers are not
+    indices into that table on every chip, and the driver may cap the states.
+    """
+
+    def __init__(self, policies, gpu, find_temp=find_die_temp, hot=DEFAULT_HEADROOM_TEMP,
+                 cool=DEFAULT_HEADROOM_TEMP - HEADROOM_TEMP_HYSTERESIS, hold=DEFAULT_HEADROOM_HOLD):
+        self.policies = policies
+        self.gpu = gpu
+        self.find_temp = find_temp
+        self.hot, self.cool, self.hold = hot, cool, hold
+        self.peak = 0
+        self.temp_path = None
+        self.said = False
+        self.begin()
+
+    def begin(self):
+        self.gpu.busy = None
+        self.util = self.pstate = self.temp = None
+        self.saturated = False
+        self.low = self.missing = 0
+        self.clear_since = None     # start of the current stretch without pressure
+
+    def release(self):
+        """Drop the caps.  One the kernel refuses to drop stays, for the next call."""
+        for p in self.policies:
+            p.end()
+        if self.said and not self.capping:
+            self.said = False
+            log('GPU headroom: CPU caps released')
+
+    def end(self):
+        self.release()
+        self.begin()
+
+    def reset(self):
+        """Leave the profile: the next one starts without caps and learns its own highest state."""
+        self.end()
+        self.peak = 0
+
+    @property
+    def period(self):
+        return HEADROOM_PERIOD if self.saturated else HEADROOM_IDLE_PERIOD
+
+    @property
+    def capping(self):
+        return any(p.level for p in self.policies)
+
+    def die_temp(self):
+        if self.temp_path is None:
+            return None
+        try:
+            return int(read(self.temp_path)) / 1000.0
+        except (OSError, ValueError):
+            return None
+
+    def step(self, now):
+        """Take one sample and move the caps by at most one operating point."""
+        self.util, self.pstate = self.gpu.sample(now)
+        self.peak = max(self.peak, self.pstate or 0)
+        self.missing = self.missing + 1 if self.util is None else 0
+        if self.util is not None:
+            self.low = self.low + 1 if self.util < HEADROOM_UNSATURATED else 0
+        if not self.saturated:
+            if self.util is not None and self.util >= HEADROOM_SATURATED:
+                # The caps wait for the next sample, one short period away.
+                self.saturated = True
+                self.temp_path = self.find_temp()
+                self.temp = self.die_temp()
+            elif self.capping:
+                self.release()      # refused when the GPU stopped being saturated
+            return
+        if self.low >= HEADROOM_LOW_SAMPLES or self.missing >= HEADROOM_MISSING_SAMPLES:
+            self.end()
+            return
+        if self.low or self.missing:
+            return
+        self.temp = self.die_temp()
+        warm = self.temp is None or self.temp >= self.cool
+        dip = bool(self.pstate) and self.pstate < self.peak and warm
+        if self.util >= HEADROOM_SATURATED and (dip or (self.temp is not None and self.temp >= self.hot)):
+            self.clear_since = None
+            for p in self.policies:
+                p.lower()
+            if self.capping and not self.said:
+                self.said = True
+                log('GPU headroom: GPU at %d%%, state %s of %d, die %s: lowering %s' % (
+                    self.util, self.pstate, self.peak,
+                    'unknown' if self.temp is None else '%.0f C' % self.temp,
+                    ', '.join(p.name for p in self.policies)))
+        elif dip or (self.temp is not None and self.temp >= self.cool):
+            self.clear_since = None
+        elif self.clear_since is None:
+            self.clear_since = now
+        elif now - self.clear_since >= self.hold:
+            self.clear_since = now
+            for p in self.policies:
+                p.give_back()
+
+    def status(self):
+        state = {'state': 'idle'}
+        if self.saturated:
+            state = {'state': 'watching', 'gpu_percent': self.util, 'pstate': self.pstate,
+                     'peak_pstate': self.peak, 'die_celsius': self.temp}
+        if self.capping:
+            state['state'] = 'capping'
+            state['caps_khz'] = {p.name: p.ladder[p.level] for p in self.policies if p.level}
+        return state
+
+
+def setting(conf, key, default, low, high):
+    """A number from the config, or the default when it is missing or out of range."""
+    if key not in conf:
+        return default
+    try:
+        value = float(conf[key])
+    except ValueError:
+        value = math.nan
+    if low <= value <= high:
+        return value
+    log('%s: %s = %s is not a number from %g to %g; using %g' % (CONFIG, key, conf[key], low, high, default))
+    return default
+
+
+def gpu_headroom(conf, sysfs=SYSFS_CPU, dt_root=DT_ROOT, drm=DRM, supplies=POWER_SUPPLY,
+                 thermal=THERMAL, hwmon=HWMON):
+    """The GPU headroom control for this machine, or None where it does not apply."""
+    mode = conf.get('gpu_headroom', 'auto')
+    if mode not in ('auto', 'on', 'off'):
+        log('%s: gpu_headroom = %s is not auto, on or off; using auto' % (CONFIG, mode))
+        mode = 'auto'
+    if mode == 'off':
+        log('GPU headroom: off in %s' % CONFIG)
+        return None
+    if mode == 'auto' and not has_battery(supplies):
+        log('GPU headroom: not a laptop, off')
+        return None
+    gpu = GpuStats(drm)
+    if gpu.path is None:
+        log('GPU headroom: no GPU statistics, off')
+        return None
+    floor = setting(conf, 'gpu_headroom_floor', DEFAULT_HEADROOM_FLOOR, 0.1, 1)
+    hot = setting(conf, 'gpu_headroom_temp', DEFAULT_HEADROOM_TEMP, 40, 120)
+    cool = setting(conf, 'gpu_headroom_release_temp', hot - HEADROOM_TEMP_HYSTERESIS, 0, hot)
+    hold = setting(conf, 'gpu_headroom_hold', DEFAULT_HEADROOM_HOLD, 0, 3600)
+    try:
+        every = [SteppedPolicy(path, floor) for path in policy_paths(sysfs)]
+        policies = hungriest(every, sysfs, dt_root)
+    except (OSError, ValueError) as e:
+        log('GPU headroom: cannot read the CPU clusters: %s' % e)
+        return None
+    if len(policies) == len(every):     # it would slow every CPU, the game's threads included
+        log('GPU headroom: only one kind of CPU cluster, off')
+        return None
+    log('GPU headroom: %s give way to a saturated GPU, down to %s kHz, from %g C or when its state drops' % (
+        ', '.join(p.name for p in policies),
+        ', '.join(str(min(p.ladder[-1], p.fmax)) for p in policies), hot))
+    return GpuHeadroom(policies, gpu, lambda: find_die_temp(thermal, hwmon), hot, cool, hold)
+
+
 def active_profile():
     for name, path in PPD:
         try:
@@ -503,15 +878,18 @@ def cap_wanted(profile, held, have_budget):
     return profile == 'power-saver' and held is None and have_budget
 
 
-def idle_status(profile, budget, kernel_state, held):
-    state = {'profile': profile, 'capping': False}
+def idle_status(profile, budget, kernel_state, held, headroom=None):
+    """Status outside the power-saver budget; headroom is GpuHeadroom.status() where it runs."""
+    state = {'profile': profile, 'capping': bool(headroom) and headroom['state'] == 'capping'}
+    if headroom:
+        state['gpu_headroom'] = headroom
     if budget is not None:
         state['budget_mw'] = round(budget)
     if kernel_state:
         state['kernel_profiles'] = kernel_state
     if held:
         state['reason'] = 'kernel %s holds power-saver' % held
-    elif budget is None:
+    elif budget is None and not headroom:   # GPU headroom needs no energy model
         state['reason'] = 'no energy model'
     return state
 
@@ -524,15 +902,17 @@ def main():
     except (OSError, ValueError) as e:
         log('cannot read the CPU clusters: %s' % e)
         cl = None
+    conf = load_config()
+    headroom = gpu_headroom(conf)
     if not cl and not present:
         log('no device tree energy model for every CPU cluster: power-saver has no CPU budget here')
+    if not cl and not present and headroom is None:
         write_status({'profile': None, 'capping': False, 'reason': 'no energy model'})
         signal.pause()
         return
     if present:
         log('kernel %s profile handler present: it gets each profile; the CPU is capped here '
             'only while it does not hold power-saver' % ', '.join(present))
-    conf = load_config()
     budget = ceiling = None
     if cl:
         budget = budget_mw(cl, conf)
@@ -541,10 +921,14 @@ def main():
             ', '.join('%s %d-%d kHz x%d, ceiling %d' % (c.name, c.fmin, c.fmax, len(c.cpus), t)
                       for c, t in zip(cl, ceiling)), budget))
     else:
-        log('no device tree energy model for every CPU cluster: power-saver has only the kernel\'s budget')
+        if present:
+            log('no device tree energy model for every CPU cluster: power-saver has only the kernel\'s budget')
         cl = []
 
     capping = False
+    watching = None     # the profile GPU headroom runs in
+    if headroom:
+        atexit.register(headroom.end)   # also when the daemon fails
 
     def stop(*_):
         # A handler this daemon set goes back to balanced: under tuned-ppd
@@ -553,6 +937,8 @@ def main():
         # daemon set (power-profiles-daemon) is its choice and stays.
         for c in cl:
             c.end()
+        if headroom:
+            headroom.end()
         kernel.release()
         write_status({'profile': None, 'capping': False})
         sys.exit(0)
@@ -562,10 +948,15 @@ def main():
     mon = monitor()
     times = CpuTimes()
     last_status = 0.0
+    last_idle = None
+    recheck = 0.0
     est_acc, n_acc = 0.0, 0
     profile = active_profile()
     kernel_state, held = kernel.hand_over(profile)
     while True:
+        watch = profile if headroom is not None and profile in HEADROOM_PROFILES else None
+        if watching and watch != watching:      # before the budget's first cap
+            headroom.reset()
         want = cap_wanted(profile, held, budget is not None)
         if want and not capping:
             for c in cl:
@@ -581,12 +972,28 @@ def main():
                 log('power-saver: kernel %s holds it; CPU caps released' % held)
             else:
                 log('profile %s: CPU caps released' % profile)
-        if not capping:
-            write_status(idle_status(profile, budget, kernel_state, held))
-        # Capping samples every PERIOD. Otherwise wait for D-Bus: the profile
-        # is re-read on a timer only when busctl could not be started.
+        watching = watch
+        # Caps the kernel refused to drop, to be retried below.
+        stuck = not capping and any(c.written is not None for c in cl)
+        headroom_stuck = headroom is not None and not capping and not watching and headroom.capping
+        if capping:
+            last_idle = None
+        else:
+            state = idle_status(profile, budget, kernel_state, held,
+                                headroom.status() if watching or headroom_stuck else None)
+            state['capping'] = state['capping'] or stuck
+            if state != last_idle:
+                write_status(state)
+                last_idle = state
+        # Capping samples every PERIOD, GPU headroom at its own pace. Otherwise
+        # wait for D-Bus: the profile is re-read on a timer only when busctl
+        # could not be started.
         if capping:
             timeout = PERIOD
+        elif watching:
+            timeout = headroom.period
+        elif stuck or headroom_stuck:
+            timeout = RELEASE_RETRY
         else:
             timeout = None if mon else IDLE_RECHECK
         ready = []
@@ -605,8 +1012,18 @@ def main():
             kernel_state, held = kernel.hand_over(profile)
             continue
         if not capping:
-            profile = active_profile()
-            kernel_state, held = kernel.hand_over(profile)
+            now = time.monotonic()
+            if stuck:       # before headroom can cap the same cluster
+                for c in cl:
+                    c.end()
+            if headroom_stuck:
+                headroom.release()
+            if watching:
+                headroom.step(now)
+            if not mon and (not watching or now >= recheck):
+                profile = active_profile()
+                kernel_state, held = kernel.hand_over(profile)
+                recheck = now + IDLE_RECHECK
             continue
         est, caps = step(cl, times, budget, ceiling)
         est_acc += est

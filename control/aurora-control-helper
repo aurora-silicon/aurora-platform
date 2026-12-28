@@ -1,0 +1,312 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""The part of aurora-control that runs as root (control/README.md).
+
+  aurora-control-helper notch on|off            apply and save
+  aurora-control-helper privacy-on              apply and save
+  aurora-control-helper privacy-style NAME      apply and save
+  aurora-control-helper privacy-off             set for the next start
+Each first argument has a polkit action of its own; privacy-off always asks
+for an administrator.
+  aurora-control-helper restore                 apply the saved choices, at boot
+"""
+import contextlib
+import fcntl
+import glob
+import io
+import os
+import resource
+import signal
+import subprocess
+import sys
+import time
+
+NOTCH = '/sys/class/drm/card*-eDP-*/notch'
+PRIVACY = '/sys/module/capture_privacy/parameters'
+STATE = '/var/lib/aurora/control'
+LOCK = '/run/aurora-control.lock'
+LOCK_WAIT = 120  # seconds; a boot loader update can take one minute
+VALUES = {'on': 'shown', 'off': 'hidden'}
+STYLES = ('auto', 'dot', 'outline')
+OPTION = 'capture_privacy.mode=0'
+ROOT = ''  # for the tests
+GRUB_FILE = '/etc/default/grub.d/60-aurora-control.cfg'
+GRUB_TEXT = f"""# Written by 'aurora-control privacy off'; 'aurora-control privacy on' removes it.
+GRUB_CMDLINE_LINUX="${{GRUB_CMDLINE_LINUX:+$GRUB_CMDLINE_LINUX }}{OPTION}"
+"""
+RESTORE_WAIT = 5  # seconds for the display driver at boot
+
+OK, FAILED, USAGE, NO_HARDWARE, NO_RIGHTS = range(5)
+
+
+def fail(message, code):
+    print(message, file=sys.stderr)
+    return code
+
+
+def drop_what_the_caller_set():
+    """pkexec keeps the caller's limits and terminal. Neither may stop a write halfway."""
+    for name in ('FSIZE', 'CPU', 'AS', 'DATA'):
+        with contextlib.suppress(ValueError, OSError):  # only root may raise a hard limit
+            resource.setrlimit(getattr(resource, f'RLIMIT_{name}'), (resource.RLIM_INFINITY,) * 2)
+    with contextlib.suppress(ValueError, OSError):
+        resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 524288))
+    for name in ('SIGINT', 'SIGQUIT', 'SIGHUP', 'SIGTSTP', 'SIGTTIN', 'SIGTTOU'):
+        signal.signal(getattr(signal, name), signal.SIG_IGN)
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)  # or the exit codes of the boot tools are lost
+
+
+def lock():
+    """Calls that overlap must not share the files that they write. Held until closed."""
+    # Only root can open the file, so nobody else can hold the lock.
+    descriptor = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    deadline = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return descriptor
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                os.close(descriptor)
+                raise
+            time.sleep(0.05)
+
+
+def apply_notch(state):
+    files = glob.glob(NOTCH)
+    if not files:
+        return fail('This Mac has no notch.', NO_HARDWARE)
+    try:
+        for path in files:
+            with open(path, 'w', encoding='ascii') as file:
+                file.write(state + '\n')
+    except PermissionError:
+        return fail('No permission. Try again with sudo.', NO_RIGHTS)
+    except OSError as error:
+        return fail(f'The display refused the change: {error.strerror}.', FAILED)
+    return OK
+
+
+def save(name, state):
+    path = os.path.join(STATE, name)
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        with open(path + '.new', 'w', encoding='ascii') as file:
+            file.write(state + '\n')
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(path + '.new', path)
+    except OSError as error:
+        return fail(f'Changed, but not saved for the next restart: {error.strerror}.', FAILED)
+    return OK
+
+
+def set_privacy(name, value):
+    try:
+        with open(os.path.join(PRIVACY, name), 'w', encoding='ascii') as file:
+            file.write(value + '\n')
+    except FileNotFoundError:
+        return fail('This system has no on-screen privacy indicator.', NO_HARDWARE)
+    except PermissionError:
+        return fail('The kernel refused the change until the next restart.', FAILED)
+    except OSError as error:
+        return fail(f'The kernel refused the change: {error.strerror}.', FAILED)
+    return OK
+
+
+def raise_mode():
+    """Turn the indicator on; the kernel takes raises only, so leave 1 and 2."""
+    try:
+        with open(os.path.join(PRIVACY, 'mode'), encoding='ascii') as file:
+            if file.read().strip() != '0':
+                return OK
+    except OSError:
+        return fail('This system has no on-screen privacy indicator.', NO_HARDWARE)
+    return set_privacy('mode', '1')
+
+
+def boot_commands(off):
+    """How this distribution sets a kernel option, or None if this program does not know."""
+    def there(path):
+        return os.path.exists(ROOT + path)
+    if there('/etc/NIXOS'):
+        return None
+    if there('/usr/bin/grubby') or there('/usr/sbin/grubby'):
+        return [['grubby', '--update-kernel=ALL', ('--args=' if off else '--remove-args=') + OPTION]]
+    if not there('/etc/default/grub.d'):
+        return None
+    # Only Debian's and Ubuntu's: Arch has another update-grub, which puts GRUB in the place of Limine.
+    if there('/etc/debian_version') and there('/usr/sbin/update-grub'):
+        return [['/usr/sbin/update-grub']]
+    commands = []
+    # Both Limine tools succeed without doing anything on a system that does not start with Limine.
+    if there('/var/lib/omarchy/limine.enabled'):
+        if not (there('/usr/lib/omarchy-aurora/limine-cmdline') and there('/usr/bin/limine-update')):
+            return None
+        commands.append(['/usr/bin/limine-update'])
+    elif there('/boot/efi/Aurora/limine/state') and there('/usr/lib/aurora/aurora-limine-update'):
+        commands.append(['/usr/lib/aurora/aurora-limine-update'])
+    if there('/boot/grub/grub.cfg') and there('/usr/bin/grub-mkconfig'):
+        commands.append(['/usr/bin/grub-mkconfig', '-o', '/boot/grub/grub.cfg'])
+    return commands or None
+
+
+def set_boot_option(off, commands):
+    """Raises OSError or CalledProcessError."""
+    path = ROOT + GRUB_FILE
+    if commands[0][0] != 'grubby':
+        if off:
+            with open(path, 'w', encoding='ascii') as file:
+                file.write(GRUB_TEXT)
+        elif os.path.exists(path):
+            os.unlink(path)
+    for command in commands:
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              text=True, errors='replace')
+        if done.returncode:
+            print(done.stderr, end='', file=sys.stderr)
+            raise subprocess.CalledProcessError(done.returncode, command)
+
+
+def by_hand(verb):
+    return fail(f"{verb} the kernel option '{OPTION}' yourself on this system, then restart. On NixOS: "
+                f'boot.kernelParams = [ "{OPTION}" ];', FAILED)
+
+
+def privacy_off():
+    mode = current(os.path.join(PRIVACY, 'mode'))
+    if not mode:
+        return fail('This system has no on-screen privacy indicator.', NO_HARDWARE)
+    commands = boot_commands(True)
+    if commands is None:
+        return by_hand('Add')
+    try:
+        set_boot_option(True, commands)
+        code = save('privacy', 'off')
+    except (OSError, subprocess.CalledProcessError) as error:
+        code = fail(f'Could not change the start options: {error}', FAILED)
+    if code == OK:
+        if mode != '0':
+            print('Takes effect after a restart.')
+        return OK
+    # A failed 'off' must not hide the indicator at some later start.
+    try:
+        set_boot_option(False, boot_commands(False) or commands)
+    except (OSError, subprocess.CalledProcessError):
+        save('privacy', 'off')  # so that 'on' tries again
+        fail(f"The start options may still contain '{OPTION}'. "
+             "'aurora-control privacy on' removes it.", FAILED)
+    return code
+
+
+def privacy_on():
+    code = OK
+    # The option first: after 'off', only this brings the indicator back for good.
+    if saved('privacy') not in (None, 'on') or os.path.exists(ROOT + GRUB_FILE):
+        commands = boot_commands(False)
+        if commands is None:
+            code = by_hand('Remove')
+        else:
+            try:
+                set_boot_option(False, commands)
+            except (OSError, subprocess.CalledProcessError) as error:
+                code = fail(f'Could not change the start options: {error}', FAILED)
+    return raise_mode() or code or save('privacy', 'on')
+
+
+def saved(name):
+    """The saved choice, None if there is none, '' if it cannot be read."""
+    try:
+        with open(os.path.join(STATE, name), encoding='ascii') as file:
+            return file.read().strip()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError):
+        return ''
+
+
+def restore():
+    code = OK
+    if os.path.isdir(PRIVACY):  # not with a kernel that has no indicator
+        privacy = saved('privacy')
+        if privacy not in (None, 'off'):  # a damaged choice must not hide the indicator
+            code = raise_mode()
+            if privacy != 'on':
+                code = fail('The saved privacy setting is not valid; the indicator is on.', FAILED)
+        style = saved('privacy-style')
+        if style in STYLES:
+            code = set_privacy('style', style) or code
+    return restore_notch() or code
+
+
+def restore_notch():
+    state = saved('notch')
+    if state is None:
+        return OK  # no choice was made
+    if state not in VALUES.values():
+        return fail('The saved notch setting is not valid; ignored.', FAILED)
+    deadline = time.monotonic() + RESTORE_WAIT
+    while not glob.glob(NOTCH) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if not glob.glob(NOTCH):
+        return OK  # this disk is in a Mac without a notch now
+    # Every write is a display commit, so leave a panel that is right alone.
+    if all(current(path) == state for path in glob.glob(NOTCH)):
+        return OK
+    return apply_notch(state)
+
+
+def current(path):
+    try:
+        with open(path, encoding='ascii') as file:
+            return file.read().strip()
+    except OSError:
+        return ''
+
+
+def main(args):
+    os.umask(0o022)
+    if args == ['restore']:
+        return restore()
+    # The caller may not be reading, so print only when the lock is free again.
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = change_alone(args)
+    for text, stream in ((err, sys.stderr), (out, sys.stdout)):
+        with contextlib.suppress(OSError):
+            print(text.getvalue(), end='', file=stream, flush=True)
+    return code
+
+
+def change_alone(args):
+    if args == ['privacy-on']:  # at once, whoever holds the lock; privacy_on() reports problems
+        with contextlib.redirect_stderr(io.StringIO()):
+            raise_mode()
+    try:
+        held = lock()
+    except BlockingIOError:
+        return fail('Another change is still running. Try again later.', FAILED)
+    except PermissionError:
+        return fail('No permission. Try again with sudo.', NO_RIGHTS)
+    try:
+        return change(args)
+    finally:
+        os.close(held)
+
+
+def change(args):
+    if len(args) == 2 and args[0] == 'notch' and args[1] in VALUES:
+        state = VALUES[args[1]]
+        return apply_notch(state) or save('notch', state)
+    if args == ['privacy-on']:
+        return privacy_on()
+    if args == ['privacy-off']:
+        return privacy_off()
+    if len(args) == 2 and args[0] == 'privacy-style' and args[1] in STYLES:
+        return set_privacy('style', args[1]) or save('privacy-style', args[1])
+    return fail('Wrong arguments.', USAGE)
+
+
+if __name__ == '__main__':
+    drop_what_the_caller_set()
+    sys.exit(main(sys.argv[1:]))

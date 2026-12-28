@@ -1,0 +1,223 @@
+/* SPDX-License-Identifier: GPL-2.0-only
+ * Phase 2. Compose with the pinned DAK and Stage 1 checks of the Stage 1
+ * theory. Each boot has one empty Aurora slot, an immutable TBPM and fresh
+ * OSK. The AP can request quotes and writes, never an in-epoch SEP reset.
+ * The trusted measurer records the actual ordered chain before AP control.
+ * 'prefix' abstracts all AURMBL01 events through the penultimate event.
+ * A failed final lock is reachable so the verifier must check the flags.
+ */
+theory Aurora_SEP_CSR_Measured_Boot
+begin
+builtins: hashing, signing
+functions: tbpm/1, stream/2
+restriction LockPolicy:
+  "All f #i. RequireLock(f) @ i ==> f = '0x00' | f = '0x06'"
+
+// A read returns the current version of a mutable record. Updates retire
+// its version id. Locked Aurora slots have no rule that can retire them.
+restriction CurrentVersion:
+  "All b id #i #j. Retire(b,id) @ i & ReadVersion(b,id) @ j ==> j < i"
+
+restriction Equality:
+  "All x y #i. Eq(x,y) @ i ==> x = y"
+
+// A fresh latch atomically retires all earlier boots of this device.
+// Old quotes can still be delivered, but the SEP cannot service stale
+// requests, read stale slots, or sign with a retired boot's OSK.
+restriction LiveEpoch:
+  "All d b t p l #i #r #u.
+   Booted(d,b,t,p,l) @ i & RetirePriorEpochs(d) @ r &
+   EpochStep(b) @ u & i < r ==> u < r"
+
+rule Enroll_Pinned_DAK:
+  [ Fr(~device), Fr(~dak) ]
+  -->
+  [ !DAK(~device,~dak), !Pinned(~device,pk(~dak)), Out(<~device,pk(~dak)>) ]
+
+rule iBoot_Latch:
+  [ !DAK(d,k), Fr(~boot), Fr(~osk), In(<stage1,prefix,linux,rest>), Fr(~id) ]
+  --[ RetirePriorEpochs(d), Booted(d,~boot,stage1,prefix,linux) ]->
+  [ !Latch(d,~boot,tbpm(stage1),~osk), Empty(~boot,prefix,linux),
+    !OtherSlots(~boot,~id,rest), Writable(~boot,~id,rest),
+    Out(<tbpm(stage1),pk(~osk)>) ]
+
+rule Stage2_Write_Once:
+  let digest = h(stream(prefix,linux)) in
+  [ Empty(b,prefix,linux) ]
+  --[ EpochStep(b), Locked(b,'0x00',digest), Write(b,digest) ]->
+  [ !Closed(b,'0x00',digest) ]
+
+rule Stage2_Start_Ratchet:
+  [ Empty(b,prefix,linux) ]
+  --[ EpochStep(b), Write(b,h(prefix)) ]->
+  [ Ratchet(b,prefix,linux) ]
+
+// Final event and lock in the same SKS operation.
+rule Stage2_Extend_Lock:
+  let digest = h(stream(prefix,linux)) in
+  [ Ratchet(b,prefix,linux) ]
+  --[ EpochStep(b), Locked(b,'0x06',digest), Write(b,digest) ]->
+  [ !Closed(b,'0x06',digest) ]
+
+// Fault path: final event recorded with 0x02 instead of 0x06.
+rule Stage2_Missing_Lock:
+  [ Ratchet(b,prefix,linux), Fr(~id) ]
+  --[ EpochStep(b), Write(b,h(stream(prefix,linux))) ]->
+  [ Open(b,~id,stream(prefix,linux)), !Mutable(b,~id,stream(prefix,linux)) ]
+
+// One arbitrary non-empty suffix summarizes any number of AP extensions.
+rule Linux_Extend:
+  [ Open(b,id,s), In(x), Fr(~next) ]
+  --[ EpochStep(b), Retire(b,id), LinuxExtended(b,h(s),h(stream(s,x))), Write(b,h(stream(s,x))) ]->
+  [ Appended(b,~next,stream(s,x)), !Mutable(b,~next,stream(s,x)) ]
+
+rule Linux_Finalize_Suffix:
+  let digest = h(stream(s,x)) in
+  [ Appended(b,id,s), In(x) ]
+  --[ EpochStep(b), Retire(b,id), Locked(b,'0x06',digest), Write(b,digest) ]->
+  [ !Closed(b,'0x06',digest) ]
+
+rule Linux_Extend_And_Lock:
+  let digest = h(stream(s,x)) in
+  [ Open(b,id,s), In(x) ]
+  --[ EpochStep(b), Retire(b,id), Locked(b,'0x06',digest), Write(b,digest) ]->
+  [ !Closed(b,'0x06',digest) ]
+
+rule Linux_Write_Refused:
+  [ !Closed(b,f,v), In(x) ]
+  --[ EpochStep(b), ReadOnly(b,f,v,x) ]->
+  [ Out('sks_read_only') ]
+
+// Snapshots are linear. Only the SEP can construct a response to this nonce.
+rule Snapshot_Closed:
+  [ !Closed(b,f,v), In(n) ]
+  --[ EpochStep(b), Snapshot(b,n,f,v) ]->
+  [ Request(b,n,f,v) ]
+
+rule Snapshot_Open:
+  [ !Mutable(b,id,s), In(n) ]
+  --[ EpochStep(b), ReadVersion(b,id), Snapshot(b,n,'0x02',h(s)) ]->
+  [ Request(b,n,'0x02',h(s)) ]
+
+rule SEP_OSKA_DAK:
+  let cert = sign(<'ssca',pk(o),d,t,n>,k)
+      tbs = <'tbs',cert,n,<'meta11','AuroraUUID',f,v>>
+  in
+  [ !DAK(d,k), !Latch(d,b,t,o), Request(b,n,f,v) ]
+  --[ EpochStep(b), Quoted(d,b,t,n,f,v) ]->
+  [ Out(<pk(o),cert,f,v,sign(tbs,o)>) ]
+
+rule Challenge:
+  [ !Pinned(d,p), Fr(~nonce) ]
+  --[ Issued(d,~nonce) ]->
+  [ Pending(d,p,~nonce), Out(~nonce) ]
+
+// The verifier independently replays its approved AURMBL01 event sequence.
+rule Verify_DAK:
+  [ Pending(d,p,~n), In(<osk,cert>) ]
+  --[ Eq(verify(cert,<'ssca',osk,d,tbpm('approvedStage1'),~n>,p),true) ]->
+  [ Certified(d,~n,osk,cert) ]
+
+rule Verify:
+  let v = h(stream('approvedPrefix','approvedLinux'))
+      tbs = <'tbs',cert,~n,<'meta11','AuroraUUID',f,v>>
+  in
+  [ Certified(d,~n,osk,cert), In(<f,v,sig>) ]
+  --[ Eq(verify(sig,tbs,osk),true)
+    , RequireLock(f)
+    , Accept(d,~n,f,v) ]->
+  []
+
+// Enroll a nonexportable key only on approved measurements. The binding
+// persists across boots. A change to any other slot changes 'rest' too.
+rule Linux_Add_Other_Slot:
+  [ Writable(b,id,rest), In(x), Fr(~next) ]
+  --[ EpochStep(b), Retire(b,id), AddedSlot(b,rest,x) ]->
+  [ !OtherSlots(b,~next,<rest,x>) ]
+
+rule Enroll_RKO_100:
+  let v = h(stream('approvedPrefix','approvedLinux')) in
+  [ !Latch(d,b,t,o), !Closed(b,f,v), !OtherSlots(b,id,rest), Fr(~key) ]
+  --[ EpochStep(b), ReadVersion(b,id), Bound(d,~key,b,f,v,rest) ]->
+  [ !Refkey(d,~key,'0x100',f,v,rest), Out(pk(~key)) ]
+
+rule SEP_Unseal_And_Sign:
+  [ !Refkey(d,k,'0x100',f,v,rest), !Latch(d,b,t,o), !Closed(b,f,v),
+    !OtherSlots(b,id,rest), In(msg) ]
+  --[ EpochStep(b), ReadVersion(b,id), KeyUse(d,k,b,f,v,rest) ]->
+  [ Out(sign(msg,k)) ]
+
+lemma executability:
+  exists-trace
+  "Ex d b n v k r x #i #j #q #u.
+     Locked(b,'0x06',v) @ i & ReadOnly(b,'0x06',v,x) @ j &
+     (Ex #s. Quoted(d,b,tbpm('approvedStage1'),n,'0x06',v) @ s & s < q) &
+     Accept(d,n,'0x06',v) @ q & KeyUse(d,k,b,'0x06',v,r) @ u &
+     i < j & j < q & q < u"
+
+lemma executability_ro:
+  exists-trace
+  "Ex d n v #i. Accept(d,n,'0x00',v) @ i"
+
+lemma executability_other_slot_change:
+  exists-trace
+  "Ex d b k f v rest x #p #u #m.
+   Bound(d,k,b,f,v,rest) @ p & KeyUse(d,k,b,f,v,rest) @ u &
+   AddedSlot(b,rest,x) @ m & p < u & u < m"
+
+lemma executability_different_boot:
+  exists-trace
+  "Ex d b k f v rest b2 w #p #i #l.
+    Bound(d,k,b,f,v,rest) @ p &
+    Booted(d,b2,'approvedStage1','approvedPrefix','otherLinux') @ i &
+    Locked(b2,f,w) @ l & p < i & i < l & not (v = w)"
+
+lemma executability_equal_state_reboot:
+  exists-trace
+  "Ex d b b2 k v rest #i #p #j #l #u.
+    Booted(d,b,'approvedStage1','approvedPrefix','approvedLinux') @ i &
+    Bound(d,k,b,'0x06',v,rest) @ p & RetirePriorEpochs(d) @ j &
+    Booted(d,b2,'approvedStage1','approvedPrefix','approvedLinux') @ j &
+    Locked(b2,'0x06',v) @ l & KeyUse(d,k,b2,'0x06',v,rest) @ u &
+    not (b = b2) & i < p & p < j & j < l & l < u"
+
+lemma retired_epoch_cannot_resume:
+  "All d b t p l b2 t2 p2 l2 #i #j #u.
+    Booted(d,b,t,p,l) @ i & Booted(d,b2,t2,p2,l2) @ j &
+    EpochStep(b) @ u & i < j ==> u < j"
+
+lemma changed_state_reboot_refuses_key:
+  "All d b b2 k f v rest g w t p l fu vu ru #e #j #s #u.
+    Bound(d,k,b,f,v,rest) @ e & Booted(d,b2,t,p,l) @ j &
+    Locked(b2,g,w) @ s & KeyUse(d,k,b2,fu,vu,ru) @ u &
+    e < j & j < s & s < u & not (b = b2) ==>
+    f = g & v = w & rest = ru"
+
+lemma csr_immutability_after_lock:
+  "All b f v w #l #i. Locked(b,f,v) @ l & Write(b,w) @ i ==> i < l | #i = #l"
+
+lemma full_chain_measured_boot_authenticity:
+  "All d n f v #a. Accept(d,n,f,v) @ a ==>
+   (Ex b #i #l #c #s #q.
+     Booted(d,b,'approvedStage1','approvedPrefix','approvedLinux') @ i &
+     Locked(b,f,v) @ l & Issued(d,n) @ c & Snapshot(b,n,f,v) @ s &
+     Quoted(d,b,tbpm('approvedStage1'),n,f,v) @ q &
+     i < l & l < s & c < s & s < q & q < a)"
+
+lemma accepted_measurement_stays_fixed:
+  "All d b n f v w t #s #a #e.
+    Quoted(d,b,t,n,f,v) @ s & Accept(d,n,f,v) @ a &
+    LinuxExtended(b,v,w) @ e & s < a & a < e ==> v = w"
+
+lemma key_invalidated_on_slot_addition:
+  "All d k b f v r x #p #m #u.
+    Bound(d,k,b,f,v,r) @ p & AddedSlot(b,r,x) @ m &
+    KeyUse(d,k,b,f,v,r) @ u & p < m ==> u < m"
+
+lemma pcr_sealed_key_protection:
+  "All d k b f v r #u. KeyUse(d,k,b,f,v,r) @ u ==>
+   (Ex orig stage1 #i #l #p.
+     Bound(d,k,orig,f,v,r) @ p &
+     Booted(d,b,stage1,'approvedPrefix','approvedLinux') @ i &
+     Locked(b,f,v) @ l & i < l & l < u & p < u)"
+end

@@ -11,6 +11,9 @@ paths=()
 for path in /etc/aurora /usr/lib/aurora /var/lib/aurora /boot /etc/systemd; do
   paths+=("$prefix$path")
 done
+if [[ -e $prefix/usr/lib/systemd/systemd-bless-boot ]]; then
+  paths+=("$prefix/usr/lib/systemd/systemd-bless-boot")
+fi
 options=()
 [[ $root == / ]] || options+=(-r "$root")
 # The ESP is FAT and cannot carry SELinux xattrs.

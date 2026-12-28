@@ -8,10 +8,12 @@ After=upower.service aurora-charge-full-now-restore.service
 Type=simple
 ExecStart=/usr/bin/aurora-charge-full-now run
 # Runs however the one-shot ends (done, cancelled, crashed, killed): the limit comes back.
-ExecStopPost=/usr/bin/aurora-charge-full-now restore
+# --no-wait prevents blocking shutdown for SETTLE (60 s) when UPower is already stopping;
+# aurora-charge-full-now-restore.service finishes the restore on the next boot.
+ExecStopPost=/usr/bin/aurora-charge-full-now restore --no-wait
 # Backstop for the program's own 12 h ceiling (that one also counts time in suspend).
 RuntimeMaxSec=13h
-TimeoutStopSec=90
+TimeoutStopSec=15
 StateDirectory=aurora/charge-full-now
 NoNewPrivileges=yes
 PrivateTmp=yes

@@ -5,14 +5,16 @@ SYSCONFDIR ?= /etc
 LOCALSTATEDIR ?= /var
 SELINUX_DEVEL ?= /usr/share/selinux/devel/Makefile
 
-install: install-common install-dracut install-mkinitcpio install-power install-charge-full-now install-gamemode install-secboot install-secboot-mkinitcpio install-usb-gadget install-cec
+install: install-common install-dracut install-mkinitcpio install-power install-qos install-charge-full-now install-gamemode install-secboot install-secboot-mkinitcpio install-usb-gadget install-cec install-control install-memory
 
 install-common:
 	install -Dm755 libexec/aurora-initrd-root $(DESTDIR)$(LIBDIR)/aurora/aurora-initrd-root
 	install -Dm755 libexec/aurora-firstboot $(DESTDIR)$(LIBDIR)/aurora/aurora-firstboot
 	install -Dm755 libexec/aurora-firstboot-handoff $(DESTDIR)$(LIBDIR)/aurora/aurora-firstboot-handoff
+	install -Dm755 libexec/aurora-gpu-ready $(DESTDIR)$(LIBDIR)/aurora/aurora-gpu-ready
 	install -Dm755 libexec/aurora-password-hook $(DESTDIR)$(LIBDIR)/aurora/aurora-password-hook
 	install -Dm755 libexec/aurora-recovery-key $(DESTDIR)$(LIBDIR)/aurora/aurora-recovery-key
+	install -Dm755 libexec/aurora-install-report $(DESTDIR)$(LIBDIR)/aurora/aurora-install-report
 	install -Dm755 libexec/aurora-growfs-needed $(DESTDIR)$(LIBDIR)/aurora/aurora-growfs-needed
 	install -Dm755 images/harden-grub.py $(DESTDIR)$(LIBDIR)/aurora/aurora-harden-grub
 	install -Dm644 vendor/omarchy-mac-encrypt $(DESTDIR)$(LIBDIR)/aurora/vendor/omarchy-mac-encrypt
@@ -21,6 +23,7 @@ install-common:
 	install -Dm644 systemd/aurora-root-sysroot.conf $(DESTDIR)$(LIBDIR)/aurora/initrd/aurora-root-sysroot.conf
 	install -Dm644 systemd/aurora-root-mapper.conf $(DESTDIR)$(LIBDIR)/aurora/initrd/aurora-root-mapper.conf
 	install -Dm644 systemd/aurora-firstboot.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-firstboot.service
+	install -Dm644 systemd/aurora-gpu-ready.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-gpu-ready.service
 	install -Dm644 systemd/aurora-disk-rekey.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-disk-rekey.service
 	install -Dm644 systemd/aurora-recovery-key.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-recovery-key.service
 	install -Dm644 systemd/aurora-recovery-key-done.path $(DESTDIR)$(LIBDIR)/systemd/system/aurora-recovery-key-done.path
@@ -30,9 +33,19 @@ install-common:
 # Every graphical session watches for the owner-only copy; only the owner's sees it.
 	install -dm755 $(DESTDIR)$(LIBDIR)/systemd/user/graphical-session.target.wants
 	ln -sfn ../aurora-recovery-key-show.path $(DESTDIR)$(LIBDIR)/systemd/user/graphical-session.target.wants/aurora-recovery-key-show.path
+# Starts by itself on a fresh installation (its condition), so no preset enables it.
+	install -Dm644 systemd/aurora-install-report.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-install-report.service
+	install -dm755 $(DESTDIR)$(LIBDIR)/systemd/system/multi-user.target.wants
+	ln -sfn ../aurora-install-report.service $(DESTDIR)$(LIBDIR)/systemd/system/multi-user.target.wants/aurora-install-report.service
+	install -Dm644 systemd/user/aurora-install-report-ask.path $(DESTDIR)$(LIBDIR)/systemd/user/aurora-install-report-ask.path
+	install -Dm644 systemd/user/aurora-install-report-ask.service $(DESTDIR)$(LIBDIR)/systemd/user/aurora-install-report-ask.service
+	ln -sfn ../aurora-install-report-ask.path $(DESTDIR)$(LIBDIR)/systemd/user/graphical-session.target.wants/aurora-install-report-ask.path
 	install -Dm644 systemd/aurora-initrd-keymap.path $(DESTDIR)$(LIBDIR)/systemd/system/aurora-initrd-keymap.path
 	install -Dm644 systemd/aurora-initrd-keymap.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-initrd-keymap.service
 	install -Dm644 systemd/aurora-display-manager.conf $(DESTDIR)$(LIBDIR)/systemd/system/display-manager.service.d/aurora-firstboot.conf
+	install -Dm644 systemd/aurora-greetd-gpu.conf $(DESTDIR)$(LIBDIR)/systemd/system/greetd.service.d/aurora-gpu-ready.conf
+	install -Dm644 systemd/aurora-plasmalogin-plymouth.conf $(DESTDIR)$(LIBDIR)/systemd/system/plasmalogin.service.d/aurora-gpu-ready.conf
+	install -Dm644 systemd/aurora-plasmalogin-notch.conf $(DESTDIR)$(LIBDIR)/systemd/system/plasmalogin.service.d/aurora-notch.conf
 	install -Dm644 systemd/aurora-getty.conf $(DESTDIR)$(LIBDIR)/systemd/system/getty@.service.d/aurora-firstboot.conf
 	install -Dm644 systemd/aurora-getty.conf $(DESTDIR)$(LIBDIR)/systemd/system/kmsconvt@.service.d/aurora-firstboot.conf
 	install -Dm644 systemd/aurora-getty.conf $(DESTDIR)$(LIBDIR)/systemd/system/kmscon.service.d/aurora-firstboot.conf
@@ -42,6 +55,7 @@ install-common:
 	install -Dm644 systemd/aurora-getty.conf $(DESTDIR)$(LIBDIR)/systemd/system/serial-getty@.service.d/aurora-firstboot.conf
 	install -Dm644 systemd/aurora-growfs-root.conf $(DESTDIR)$(LIBDIR)/systemd/system/systemd-growfs-root.service.d/aurora-growfs.conf
 	install -Dm644 systemd/aurora-growfs.conf $(DESTDIR)$(LIBDIR)/systemd/system/systemd-growfs@.service.d/aurora-growfs.conf
+	install -Dm644 udev/85-aurora-hide-apple-partitions.rules $(DESTDIR)$(LIBDIR)/udev/rules.d/85-aurora-hide-apple-partitions.rules
 
 install-power:
 	install -Dm755 power/aurora-power-budget $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-power-budget
@@ -51,6 +65,36 @@ install-power:
 	install -Dm644 power/power-modes.conf $(DESTDIR)$(SYSCONFDIR)/aurora/power-modes.conf
 	install -Dm644 power/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-power-budget/README.md
 	install -Dm644 power/DESIGN.md $(DESTDIR)$(PREFIX)/share/doc/aurora-power-budget/DESIGN.md
+
+install-qos:
+	install -Dm755 power/aurora-qos $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-qos
+	install -dm755 $(DESTDIR)$(PREFIX)/libexec/aurora/aurora_qos
+	install -m644 power/aurora_qos/__init__.py \
+		power/aurora_qos/compositor_rt.py \
+		power/aurora_qos/config.py \
+		power/aurora_qos/conflict.py \
+		power/aurora_qos/daemon.py \
+		power/aurora_qos/enforcer.py \
+		power/aurora_qos/pipewire.py \
+		power/aurora_qos/power.py \
+		power/aurora_qos/state.py \
+		power/aurora_qos/syscalls.py \
+		power/aurora_qos/topology.py \
+		$(DESTDIR)$(PREFIX)/libexec/aurora/aurora_qos/
+	install -dm755 $(DESTDIR)$(PREFIX)/libexec/aurora/aurora_qos/adapters
+	install -m644 power/aurora_qos/adapters/__init__.py \
+		power/aurora_qos/adapters/base.py \
+		power/aurora_qos/adapters/fallback.py \
+		power/aurora_qos/adapters/gnome.py \
+		power/aurora_qos/adapters/hyprland.py \
+		power/aurora_qos/adapters/kwin.py \
+		power/aurora_qos/adapters/niri.py \
+		power/aurora_qos/adapters/sway.py \
+		$(DESTDIR)$(PREFIX)/libexec/aurora/aurora_qos/adapters/
+	install -Dm644 power/aurora-qos.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-qos.service
+	install -Dm644 power/qos.conf $(DESTDIR)$(SYSCONFDIR)/aurora/qos.conf
+	install -Dm644 power/kwin/aurora-qos-observer.js $(DESTDIR)$(PREFIX)/share/aurora/qos/kwin-observer.js
+	install -Dm644 power/QOS.md $(DESTDIR)$(PREFIX)/share/doc/aurora-qos/QOS.md
 
 # USB device mode: network, serial port and optional disk for a USB host
 # (usb-gadget/README.md). Started by udev; nothing to enable.
@@ -91,10 +135,40 @@ install-cec:
 	install -Dm644 cec/70-aurora-cec.rules $(DESTDIR)$(LIBDIR)/udev/rules.d/70-aurora-cec.rules
 	install -Dm644 cec/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-cec/README.md
 
+# aurora-control: settings of this Mac, today the notch (control/README.md).
+# Nothing to enable: the restore unit runs only after a choice was made.
+install-control:
+	install -Dm755 control/aurora-control $(DESTDIR)$(PREFIX)/bin/aurora-control
+	install -Dm755 control/aurora-control-helper $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-control-helper
+	install -Dm644 control/org.aurorasilicon.control.policy $(DESTDIR)$(PREFIX)/share/polkit-1/actions/org.aurorasilicon.control.policy
+	install -Dm644 control/aurora-control-restore.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-control-restore.service
+	install -dm755 $(DESTDIR)$(LIBDIR)/systemd/system/multi-user.target.wants
+	ln -sfn ../aurora-control-restore.service $(DESTDIR)$(LIBDIR)/systemd/system/multi-user.target.wants/aurora-control-restore.service
+	install -Dm644 control/aurora-control-plasmalogin.conf $(DESTDIR)$(LIBDIR)/systemd/system/plasmalogin.service.d/zz-aurora-control.conf
+	install -Dm644 control/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-control/README.md
+	sed -i 's|/usr/libexec/aurora|$(PREFIX)/libexec/aurora|g' $(DESTDIR)$(PREFIX)/bin/aurora-control \
+		$(DESTDIR)$(PREFIX)/share/polkit-1/actions/org.aurorasilicon.control.policy \
+		$(DESTDIR)$(LIBDIR)/systemd/system/aurora-control-restore.service \
+		$(DESTDIR)$(LIBDIR)/systemd/system/plasmalogin.service.d/zz-aurora-control.conf
+
+# Compressed swap on Macs with 8 GB of memory (memory/README.md). Nothing to
+# enable: setting up zram0 starts the unit, and its conditions decide.
+install-memory:
+	install -Dm644 memory/zram-8gb.conf $(DESTDIR)$(LIBDIR)/aurora/zram-8gb.conf
+	install -Dm644 memory/aurora-zram-8gb.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-zram-8gb.service
+	install -Dm644 memory/aurora-zram-8gb.conf $(DESTDIR)$(LIBDIR)/systemd/system/systemd-zram-setup@zram0.service.d/50-aurora-zram-8gb.conf
+	install -Dm644 memory/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-memory/README.md
+
+# Optional, not part of install or install-memory (arch-specific binary):
+# Dynamic swapfile manager and macOS-style memory pressure daemon
+# (memory/pager/README.md).
+install-memory-pager:
+	$(MAKE) -C memory/pager install DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" LIBDIR="$(LIBDIR)" SYSCONFDIR="$(SYSCONFDIR)"$(if $(BUILDDIR), BUILDDIR="$(BUILDDIR)")
+
 # Optional, not part of install: Thunderbolt/USB4 NVIDIA eGPU bring-up and
 # session environment selection (egpu/README.md). Packaged opt-in so default
 # images without the NVIDIA stack do not blacklist nouveau.
-install-egpu:
+install-egpu: install-nvidia-ngx-extract
 	install -Dm755 egpu/aurora-nvidia-egpu-up $(DESTDIR)$(PREFIX)/libexec/aurora/aurora-nvidia-egpu-up
 	install -Dm644 egpu/aurora-nvidia-egpu.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-nvidia-egpu.service
 	sed -i 's|/usr/libexec/aurora|$(PREFIX)/libexec/aurora|g' $(DESTDIR)$(LIBDIR)/systemd/system/aurora-nvidia-egpu.service
@@ -103,6 +177,19 @@ install-egpu:
 	install -Dm755 egpu/aurora-egpu-env-generator $(DESTDIR)$(LIBDIR)/systemd/user-environment-generators/60-aurora-egpu
 	install -Dm644 egpu/aurora-egpu-profile.sh $(DESTDIR)$(SYSCONFDIR)/profile.d/aurora-egpu.sh
 	install -Dm644 egpu/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-nvidia-egpu/README.md
+
+# Optional, not part of install or install-egpu (arch-specific shared library):
+# Vulkan ICD upload-shadow shim for NVIDIA Thunderbolt/USB4 eGPUs
+# (egpu/upload-shadow/README.md).
+install-egpu-upload-shadow:
+	$(MAKE) -C egpu/upload-shadow install DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" LIBDIR="$(LIBDIR)"$(if $(BUILDDIR), BUILDDIR="$(BUILDDIR)")
+
+# NVIDIA x86_64 Wine NGX PE DLL extractor (tools/nvidia-ngx-extract/README.md):
+# extracts DLSS/NGX Wine DLLs from the user's own matching NVIDIA x86_64 driver;
+# no proprietary binaries are installed by make.
+install-nvidia-ngx-extract:
+	install -Dm755 tools/nvidia-ngx-extract/nvidia-ngx-extract $(DESTDIR)$(PREFIX)/bin/nvidia-ngx-extract
+	install -Dm644 tools/nvidia-ngx-extract/README.md $(DESTDIR)$(PREFIX)/share/doc/nvidia-ngx-extract/README.md
 
 # NVIDIA GP10x video firmware extractor (tools/nvidia-fw-extract/README.md): a tool
 # the user runs against their own NVIDIA driver; no firmware is installed by make.
@@ -120,8 +207,10 @@ install-gamemode:
 # first-boot key adoption service and the default configuration (secboot/).
 install-secboot:
 	install -Dm755 secboot/aurora-secboot $(DESTDIR)$(PREFIX)/bin/aurora-secboot
+	install -Dm755 secboot/aurora-dma-audit $(DESTDIR)$(PREFIX)/bin/aurora-dma-audit
 	install -Dm755 secboot/92-aurora-secboot.install $(DESTDIR)$(LIBDIR)/kernel/install.d/92-aurora-secboot.install
 	install -Dm644 secboot/aurora-secboot-adopt.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-secboot-adopt.service
+	install -Dm644 secboot/boot-complete-readiness.conf $(DESTDIR)$(LIBDIR)/systemd/system/boot-complete.target.d/50-aurora-secboot.conf
 	install -Dm644 secboot/secboot.conf $(DESTDIR)$(SYSCONFDIR)/aurora/secboot.conf
 	install -Dm644 secboot/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-secboot/README.md
 	install -Dm644 secboot/stage1-existing-install.md $(DESTDIR)$(PREFIX)/share/doc/aurora-secboot/stage1-existing-install.md
@@ -152,3 +241,23 @@ selinux/aurora_secboot.pp: selinux/aurora_secboot.te selinux/aurora_secboot.fc
 
 install-selinux-secboot: selinux/aurora_secboot.pp
 	install -Dm644 selinux/aurora_secboot.pp $(DESTDIR)$(PREFIX)/share/selinux/packages/targeted/aurora_secboot.pp
+
+# Optional lab tools. No changes to the default install or boot hooks.
+.PHONY: install-attestation-client install-attestation-verifier
+install-attestation-client:
+	install -Dm755 attestation/aurora-quote $(DESTDIR)$(PREFIX)/bin/aurora-quote
+	install -Dm755 attestation/aurora-attest-collect $(DESTDIR)$(PREFIX)/bin/aurora-attest-collect
+
+install-attestation-verifier:
+	install -Dm644 attestation/reference.py $(DESTDIR)$(LIBDIR)/aurora-attestation/reference.py
+	install -Dm644 attestation/verifier.py $(DESTDIR)$(LIBDIR)/aurora-attestation/verifier.py
+	install -Dm644 attestation/keylime_aurora_policy.py $(DESTDIR)$(LIBDIR)/aurora-attestation/keylime_aurora_policy.py
+	install -Dm644 attestation/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-attestation/README.md
+
+# Explicit opt-in for the diagnostic and SEP CSR services. No change to the default install.
+.PHONY: install-attestation-stage1
+install-attestation-stage1: install-attestation-verifier
+	install -Dm644 attestation/stage1_service.py $(DESTDIR)$(LIBDIR)/aurora-attestation/stage1_service.py
+	install -Dm644 attestation/sep_csr_service.py $(DESTDIR)$(LIBDIR)/aurora-attestation/sep_csr_service.py
+	install -d $(DESTDIR)$(LIBDIR)/aurora-attestation/sep_stage1
+	install -m644 attestation/sep_stage1/__init__.py attestation/sep_stage1/manifest.py attestation/sep_stage1/verifier.py $(DESTDIR)$(LIBDIR)/aurora-attestation/sep_stage1/

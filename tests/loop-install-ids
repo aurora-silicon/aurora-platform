@@ -1,0 +1,303 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Disposable integration test. Must run in its own mount namespace as root.
+#
+# The same image installed twice on one disk: installation B first (A is an
+# earlier attempt that was never started), then A. Each installer run gave
+# its EFI partition a new serial and wrote aurora/install-ids. Each first
+# boot must give its own Boot and Root new UUIDs, rewrite only its own boot
+# configuration, encrypt only its own root with its own key, and leave the
+# other installation alone. An interrupted first boot finishes on the next.
+set -euo pipefail
+# `! command` never trips errexit; a negative check must fail the test itself.
+refute() { if "$@"; then echo "Unexpectedly succeeded: $*" >&2; exit 1; fi; }
+[[ $(id -u) == 0 ]] || { echo 'Root in a disposable CI worker is required' >&2; exit 2; }
+[[ ! -e /dev/mapper/root ]] || { echo 'A root mapping already exists; refusing the test' >&2; exit 2; }
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+scratch=$(mktemp -d)
+loop=""
+cleanup() {
+  set +e
+  for target in /run/aurora-root/ids/root /run/aurora-root/ids/boot /run/aurora-root/ids/esp /run/aurora-root/ids-read \
+    /run/aurora-root/root /run/aurora-root/esp /run/aurora-root/boot /run/omarchy-mac-encrypt/probe \
+    /run/omarchy-mac-encrypt/shrink "$scratch/mnt"; do
+    mountpoint -q "$target" && timeout --kill-after=2s 5s umount "$target"
+  done
+  [[ -z $loop ]] || {
+    if cryptsetup status root >/dev/null 2>&1; then timeout --kill-after=2s 5s cryptsetup close root; fi
+    timeout --kill-after=2s 5s losetup -d "$loop"
+  }
+}
+trap cleanup EXIT
+truncate -s 1900M "$scratch/disk.raw"
+printf 'label: gpt\nsize=64M,type=U\nsize=128M,type=L\nsize=640M,type=L\nsize=64M,type=U\nsize=128M,type=L\nsize=640M,type=L\n' |
+  sfdisk "$scratch/disk.raw"
+loop=$(losetup --find --show --partscan "$scratch/disk.raw")
+[[ $loop =~ ^/dev/loop[0-9]+$ ]] || exit 1
+udevadm settle
+declare -A esp=([A]=${loop}p1 [B]=${loop}p4) boot=([A]=${loop}p2 [B]=${loop}p5) root=([A]=${loop}p3 [B]=${loop}p6)
+
+# The image, built once: its IDs are the ones every copy carries.
+image_serial=1FE07AA4
+mkfs.ext4 -q -L AURORA_BOOT -O metadata_csum,metadata_csum_seed "${boot[A]}"
+mkfs.btrfs -q -f -L AURORA_ROOT "${root[A]}"
+image_boot=$(blkid -s UUID -o value "${boot[A]}")
+image_root=$(blkid -s UUID -o value "${root[A]}")
+image_esp=${image_serial:0:4}-${image_serial:4:4}
+mkdir -p "$scratch/mnt" "$scratch/systemd"
+mount "${root[A]}" "$scratch/mnt"
+btrfs subvolume create "$scratch/mnt/root"
+r=$scratch/mnt/root
+mkdir -p "$r/var/lib/aurora/firstboot" "$r/usr/lib/aurora" "$r/etc/aurora" "$r/etc/kernel" "$r/etc/default"
+touch "$r/var/lib/aurora/firstboot/pending"
+printf 'aurora-btrfs-v1\n' > "$r/usr/lib/aurora/image-format"
+printf 'format=1\nroot_uuid=%s\nboot_uuid=%s\nroot_subvolume=root\n' "$image_root" "$image_boot" > "$r/etc/aurora/image-layout"
+cat > "$r/etc/fstab" <<EOF
+UUID=$image_root / btrfs subvol=root,compress=zstd:1 0 0
+UUID=$image_root /home btrfs subvol=home,compress=zstd:1 0 0
+UUID=$image_boot /boot ext4 defaults 0 2
+UUID=$image_esp /boot/efi vfat umask=0077 0 2
+EOF
+printf 'root=UUID=%s rw rootflags=subvol=root\n' "$image_root" > "$r/etc/kernel/cmdline"
+printf 'GRUB_CMDLINE_LINUX="quiet"\n' > "$r/etc/default/grub"
+# The rewrite keeps a file's mode, and removes copies a power cut left behind.
+chmod 0640 "$r/etc/fstab"
+# Fedora's labels, as an initramfs with no policy loaded sees them.
+setfattr -n security.selinux -v system_u:object_r:etc_t:s0 "$r/etc/fstab"
+setfattr -n security.selinux -v system_u:object_r:bootloader_etc_t:s0 "$r/etc/default/grub"
+setfattr -n security.selinux -v system_u:object_r:etc_t:s0 "$r/etc/kernel/cmdline"
+printf 'root=UUID=%s\n' "$image_root" > "$r/etc/default/grub.aurora-ids"
+# Enough tree blocks that btrfstune can be stopped while it rewrites them.
+for d in $(seq 1 60); do
+  mkdir "$r/usr/lib/aurora/filler-$d"
+  (cd "$r/usr/lib/aurora/filler-$d" && touch $(seq 1 1500))
+done
+umount "$scratch/mnt"
+mount "${boot[A]}" "$scratch/mnt"
+mkdir -p "$scratch/mnt/grub" "$scratch/mnt/grub2" "$scratch/mnt/loader/entries"
+cat > "$scratch/mnt/grub/grub.cfg" <<EOF
+set root="\$aurora_boot"
+search --no-floppy --fs-uuid --set=esp $image_esp
+linux /vmlinuz root=UUID=$image_root rw rootflags=subvol=root
+EOF
+printf 'options root=UUID=%s rw rootflags=subvol=root\n' "$image_root" > "$scratch/mnt/loader/entries/aurora.conf"
+touch "$scratch/mnt/grub2/aurora-boot-$image_boot" "$scratch/mnt/grub/aurora-boot-$image_boot"
+umount "$scratch/mnt"
+# The installer writes the same image to B.
+dd if="${boot[A]}" of="${boot[B]}" bs=4M conv=fsync status=none
+dd if="${root[A]}" of="${root[B]}" bs=4M conv=fsync status=none
+udevadm settle
+
+declare -A esp_partuuid new_boot new_root
+for x in A B; do
+  # Each installer run formats its EFI partition with a new serial.
+  mkfs.vfat -F32 -i "$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')" "${esp[$x]}" >/dev/null
+  esp_partuuid[$x]=$(blkid -s PARTUUID -o value "${esp[$x]}")
+  new_boot[$x]=$(cat /proc/sys/kernel/random/uuid)
+  new_root[$x]=$(cat /proc/sys/kernel/random/uuid)
+  mount "${esp[$x]}" "$scratch/mnt"
+  mkdir -p "$scratch/mnt/omarchy" "$scratch/mnt/aurora" "$scratch/mnt/EFI/BOOT"
+  printf 'format=1\nencrypt=1\nlane=edge\n' > "$scratch/mnt/omarchy/install.conf"
+  cat > "$scratch/mnt/aurora/install-ids" <<EOF
+format=1
+image_esp_serial=$image_esp
+esp_serial=$(blkid -s UUID -o value "${esp[$x]}")
+image_boot_uuid=$image_boot
+image_root_uuid=$image_root
+boot_partuuid=$(blkid -s PARTUUID -o value "${boot[$x]}")
+root_partuuid=$(blkid -s PARTUUID -o value "${root[$x]}")
+boot_uuid=${new_boot[$x]}
+root_uuid=${new_root[$x]}
+EOF
+  python3 -B - "$repo/images/harden-grub.py" "$image_boot" > "$scratch/mnt/EFI/BOOT/grub.cfg" <<'PYTHON'
+import runpy, sys
+print(runpy.run_path(sys.argv[1])['arch_stub'](sys.argv[2], '/grub'))
+PYTHON
+  printf '/Aurora\n    protocol: linux\n    cmdline: root=UUID=%s rw rootflags=subvol=root\n' "$image_root" > "$scratch/mnt/limine.conf"
+  umount "$scratch/mnt"
+done
+[[ $(blkid -s UUID -o value "${esp[A]}") != "$(blkid -s UUID -o value "${esp[B]}")" ]]
+
+# The initramfs both copies carry knows only the image's IDs.
+printf 'format=1\nroot_uuid=%s\nboot_uuid=%s\nroot_subvolume=root\n' "$image_root" "$image_boot" > "$scratch/layout"
+printf 'root=UUID=%s rootflags=subvol=root rootfstype=btrfs\n' "$image_root" > "$scratch/cmdline"
+export AURORA_ENCRYPT_LIBRARY="$repo/vendor/omarchy-mac-encrypt"
+export AURORA_IMAGE_LAYOUT="$scratch/layout"
+export OMARCHY_MAC_ENCRYPT_CMDLINE="$scratch/cmdline"
+export OMARCHY_MAC_ENCRYPT_SYSTEMD_RUN="$scratch/systemd"
+export OMARCHY_MAC_ENCRYPT_FAILED_FILE="$scratch/failure"
+export OMARCHY_MAC_ENCRYPT_PROGRESS_FILE="$scratch/progress"
+export OMARCHY_MAC_ENCRYPT_CONSOLE="$scratch/console"
+export AURORA_KMSG="$scratch/kmsg"
+export AURORA_UDEV_RULES="$scratch/udev-rules"
+touch "$scratch/console"
+first_boot() {
+  printf '%s\000' "${esp_partuuid[$1]}" > "$scratch/esp-property-$1"
+  AURORA_ESP_PROPERTY="$scratch/esp-property-$1" timeout --kill-after=5s 180s bash -x "$repo/libexec/aurora-initrd-root"
+}
+# Without the per-install IDs, the copies would be refused (#109). B's first
+# boot is interrupted before and during the Root
+# UUID change and again after the configuration rewrite, before tune2fs.
+export REAL_BTRFSTUNE
+REAL_BTRFSTUNE=$(command -v btrfstune)
+mkdir -p "$scratch/wrappers"
+cat > "$scratch/wrappers/btrfstune" <<'EOF'
+#!/bin/bash
+echo 'disposable test: power lost before the Root UUID changed' >&2
+exit 1
+EOF
+chmod 0755 "$scratch/wrappers/btrfstune"
+if PATH="$scratch/wrappers:$PATH" first_boot B; then
+  echo 'Expected the interrupted first boot to stop' >&2
+  exit 1
+fi
+[[ $(blkid -c /dev/null -s UUID -o value "${boot[B]}") == "$image_boot" ]]
+[[ $(blkid -c /dev/null -s UUID -o value "${root[B]}") == "$image_root" ]]
+refute cryptsetup isLuks "${root[B]}"
+# Before touching Root, the old stub must already have a unique marker
+# to select even though both copies still carry the image Boot UUID.
+mount -o ro "${esp[B]}" "$scratch/mnt"
+grep -Fxq "aurora_install_boot=${new_boot[B]}" "$scratch/mnt/aurora/grub-$image_boot.env"
+grep -Fq "/aurora/grub-$image_boot.env" "$scratch/mnt/EFI/BOOT/grub.cfg"
+umount "$scratch/mnt"
+mount -o ro "${boot[B]}" "$scratch/mnt"
+[[ -f $scratch/mnt/grub/aurora-boot-${new_boot[B]} && -f $scratch/mnt/grub/aurora-boot-$image_boot ]]
+umount "$scratch/mnt"
+rm -f "$scratch/failure"
+cat > "$scratch/wrappers/btrfstune" <<'EOF'
+#!/bin/bash
+# disposable test: an initramfs built before the metadata UUID change ran
+# btrfstune -U, the rewrite of every tree block, and power was lost during it
+log=$(mktemp)
+stdbuf -oL "$REAL_BTRFSTUNE" -f -U "$NEW_ROOT_B" "${@: -1}" > "$log" 2>&1 &
+pid=$!
+while kill -0 "$pid" 2>/dev/null; do
+  if grep -q 'Change fsid in extent tree' "$log"; then kill -9 "$pid"; break; fi
+done
+wait "$pid"
+cat "$log" >&2
+exit 1
+EOF
+if NEW_ROOT_B=${new_root[B]} PATH="$scratch/wrappers:$PATH" first_boot B; then
+  echo 'Expected the interrupted first boot to stop' >&2
+  exit 1
+fi
+# The superblock already shows the new UUID on a half-changed filesystem.
+flags=$(btrfs inspect-internal dump-super "${root[B]}" | awk '$1 == "flags" { print $2 }')
+(( flags & (1 << 35) )) || { echo 'btrfstune finished before it could be stopped; the test needs more tree blocks' >&2; exit 1; }
+[[ $(blkid -c /dev/null -s UUID -o value "${root[B]}") == "${new_root[B]}" ]]
+refute cryptsetup isLuks "${root[B]}"
+rm -f "$scratch/failure"
+rm "$scratch/wrappers/btrfstune"
+# Let the preflight inspect the real filesystem, then fail the write.
+printf '#!/bin/bash\n[[ $1 == -l ]] || exit 1\nexec %q "$@"\n' "$(command -v tune2fs)" > "$scratch/wrappers/tune2fs"
+chmod 0755 "$scratch/wrappers/tune2fs"
+if PATH="$scratch/wrappers:$PATH" first_boot B; then
+  echo 'Expected the first boot to stop before changing the Boot UUID' >&2
+  exit 1
+fi
+[[ $(blkid -c /dev/null -s UUID -o value "${boot[B]}") == "$image_boot" ]]
+mount -o ro "${esp[B]}" "$scratch/mnt"
+[[ ! -e $scratch/mnt/aurora/grub-$image_boot.env ]]
+grep -q "/grub/aurora-boot-${new_boot[B]}" "$scratch/mnt/EFI/BOOT/grub.cfg"
+refute grep -q -- '--fs-uuid' "$scratch/mnt/EFI/BOOT/grub.cfg"
+umount "$scratch/mnt"
+mount -o ro "${boot[B]}" "$scratch/mnt"
+[[ -f $scratch/mnt/grub/aurora-boot-${new_boot[B]} && ! -e $scratch/mnt/grub/aurora-boot-$image_boot ]]
+[[ -f $scratch/mnt/aurora/install-ids.applied ]]
+umount "$scratch/mnt"
+refute cryptsetup isLuks "${root[B]}"
+rm -f "$scratch/failure"
+printf 'Resuming the interrupted first boot of B\n'
+
+check_installation() {
+  local x=$1 other=$2 key
+  # Its own filesystems carry its own IDs; the other copy is unchanged here.
+  [[ $(blkid -c /dev/null -s UUID -o value "${boot[$x]}") == "${new_boot[$x]}" ]]
+  cryptsetup isLuks "${root[$x]}"
+  [[ -b /dev/mapper/root ]]
+  [[ $(blkid -c /dev/null -s UUID -o value /dev/mapper/root) == "${new_root[$x]}" ]]
+  btrfs inspect-internal dump-super /dev/mapper/root | grep -Eq "^fsid[[:space:]]+${new_root[$x]}$"
+  if [[ $x == B ]]; then
+    # B finished the full rewrite an earlier initramfs started: the tree
+    # blocks carry the new fsid and no separate metadata UUID is kept.
+    btrfs inspect-internal dump-super /dev/mapper/root | grep -Eq '^metadata_uuid[[:space:]]+00000000-0000-0000-0000-000000000000$'
+    btrfs inspect-internal dump-tree -t chunk /dev/mapper/root | grep -q "^fs uuid ${new_root[$x]}$"
+  else
+    # A changed only its superblock: the tree blocks keep the image's fsid as
+    # the metadata UUID.
+    btrfs inspect-internal dump-super /dev/mapper/root | grep -Eq "^metadata_uuid[[:space:]]+$image_root$"
+  fi
+  mount -o subvol=root /dev/mapper/root "$scratch/mnt"
+  grep -q "^UUID=${new_root[$x]} / btrfs" "$scratch/mnt/etc/fstab"
+  grep -q "^UUID=${new_root[$x]} /home btrfs" "$scratch/mnt/etc/fstab"
+  grep -q "^UUID=${new_boot[$x]} /boot ext4" "$scratch/mnt/etc/fstab"
+  grep -q "^UUID=$(blkid -c /dev/null -s UUID -o value "${esp[$x]}") /boot/efi vfat" "$scratch/mnt/etc/fstab"
+  [[ $(stat -c %a "$scratch/mnt/etc/fstab") == 640 ]]
+  [[ $(getfattr --only-values -n security.selinux "$scratch/mnt/etc/fstab") == system_u:object_r:etc_t:s0 ]]
+  [[ $(getfattr --only-values -n security.selinux "$scratch/mnt/etc/kernel/cmdline") == system_u:object_r:etc_t:s0 ]]
+  refute test -e "$scratch/mnt/etc/default/grub.aurora-ids"
+  grep -qx "root_uuid=${new_root[$x]}" "$scratch/mnt/etc/aurora/image-layout"
+  grep -qx "boot_uuid=${new_boot[$x]}" "$scratch/mnt/etc/aurora/image-layout"
+  grep -q "root=UUID=${new_root[$x]} " "$scratch/mnt/etc/kernel/cmdline"
+  [[ -e $scratch/mnt/var/lib/aurora/firstboot/ids-changed ]]
+  refute grep -rqiF -e "$image_root" -e "$image_boot" -e "$image_esp" "$scratch/mnt/etc"
+  # Prove on the next boot that this is the root it opens.
+  if [[ ! -e $scratch/mnt/installation ]]; then printf '%s\n' "$x" > "$scratch/mnt/installation"; fi
+  grep -qx "$x" "$scratch/mnt/installation"
+  umount "$scratch/mnt"
+  mount "${boot[$x]}" "$scratch/mnt"
+  grep -Fq 'set root="$aurora_boot"' "$scratch/mnt/grub/grub.cfg"
+  grep -q "root=UUID=${new_root[$x]} " "$scratch/mnt/grub/grub.cfg"
+  grep -q "root=UUID=${new_root[$x]} " "$scratch/mnt/loader/entries/aurora.conf"
+  [[ -e $scratch/mnt/grub2/aurora-boot-${new_boot[$x]} && ! -e $scratch/mnt/grub2/aurora-boot-$image_boot ]]
+  refute grep -rqiF -e "$image_root" -e "$image_boot" -e "$image_esp" "$scratch/mnt/grub" "$scratch/mnt/loader"
+  key=$scratch/mnt/omarchy/luks-key
+  [[ $(stat -c %s "$key") == 64 ]]
+  grep -qx "partition=$(blkid -c /dev/null -s PARTUUID -o value "${root[$x]}")" "$scratch/mnt/omarchy/encrypt.state"
+  # Its key opens its own root only.
+  cryptsetup open --test-passphrase --key-file "$key" "${root[$x]}"
+  if cryptsetup isLuks "${root[$other]}"; then
+    refute cryptsetup open --test-passphrase --key-file "$key" "${root[$other]}"
+  fi
+  umount "$scratch/mnt"
+  mount -o ro "${esp[$x]}" "$scratch/mnt"
+  grep -q "/grub/aurora-boot-${new_boot[$x]}" "$scratch/mnt/EFI/BOOT/grub.cfg"
+  grep -q "root=UUID=${new_root[$x]} " "$scratch/mnt/limine.conf"
+  umount "$scratch/mnt"
+  # This boot's command line still names the image's root; udev lets it find
+  # this installation's root.
+  grep -qx "ENV{ID_FS_UUID}==\"${new_root[$x]}\", OPTIONS+=\"link_priority=100\", SYMLINK+=\"disk/by-uuid/$image_root\"" \
+    "$scratch/udev-rules/61-aurora-image-root.rules"
+  cryptsetup close root
+}
+
+first_boot B
+[[ ! -e $scratch/failure ]]
+check_installation B A
+# A is still the untouched earlier copy.
+[[ $(blkid -c /dev/null -s UUID -o value "${boot[A]}") == "$image_boot" ]]
+[[ $(blkid -c /dev/null -s UUID -o value "${root[A]}") == "$image_root" ]]
+refute cryptsetup isLuks "${root[A]}"
+first_boot A
+[[ ! -e $scratch/failure ]]
+check_installation A B
+# Later boots of each, with the initramfs that still knows the image's IDs,
+# open each installation's own root.
+for x in B A; do
+  rm -f "$scratch/udev-rules/61-aurora-image-root.rules"
+  first_boot "$x"
+  [[ ! -e $scratch/failure ]]
+  check_installation "$x" "$( [[ $x == A ]] && echo B || echo A )"
+done
+# An initramfs rebuilt with this installation's IDs needs no mapping.
+printf 'format=1\nroot_uuid=%s\nboot_uuid=%s\nroot_subvolume=root\n' "${new_root[A]}" "${new_boot[A]}" > "$scratch/layout"
+printf 'root=UUID=%s rootflags=subvol=root rootfstype=btrfs\n' "${new_root[A]}" > "$scratch/cmdline"
+rm -f "$scratch/udev-rules/61-aurora-image-root.rules"
+first_boot A
+[[ -b /dev/mapper/root && ! -e $scratch/udev-rules/61-aurora-image-root.rules ]]
+cryptsetup close root
+# Six distinct filesystem IDs on one disk.
+ids=$(for p in "${esp[@]}" "${boot[@]}"; do blkid -c /dev/null -s UUID -o value "$p"; done; printf '%s\n%s\n' "${new_root[A]}" "${new_root[B]}")
+[[ $(sort -u <<< "$ids" | wc -l) == 6 ]]
+echo 'PASS the same image installed twice: each first boot gave its own Boot and Root new UUIDs (Btrfs fsid by a metadata UUID change, or by finishing an interrupted full rewrite), rewrote only its own fstab, image layout, command lines and GRUB/Limine configuration, encrypted only its own root with its own key, finished after an interrupted first boot, and later boots opened each installation'"'"'s own root'

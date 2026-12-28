@@ -29,10 +29,12 @@ Short guide for owners who chose their own keys at install: [own-keys.md](own-ke
 | `LOCKDOWN` | `integrity` (default), `confidentiality` | The `lockdown=` value in every UKI. |
 | `KEY_DIR` | `/var/lib/aurora/secboot/keys` | Owner keys. |
 | `ESP` | empty | Empty: the ESP named by the device tree's `/chosen/aurora,efi-system-partition` (or, from aura builds before the rename, `asahi,efi-system-partition`), else `/boot/efi`. |
+| `UKI_STORE` | `esp` (default), `root` | Keep versioned UKIs in `ESP/EFI/Linux` or `/var/lib/aurora/ukis`. |
 | `UKI_BUILD` | `auto` (default), `yes`, `no` | When the distribution hooks build a UKI: `auto` when `db.key` exists or the secure path is on. |
 | `STAGE2_SIGN` | `auto` (default), `yes`, `no` | Whether `stage2 hook` signs the Stage 2 the updater wrote: `auto` when `stage2.key` exists and `KEY_OWNER` is `owner` or `both`. `yes` fails the update when it cannot sign. |
 | `STAGE2_SECVER` | `1` | Security version in Stage 2 signatures. Stage 1 refuses one below its floor. |
 | `AURORA_DB` | `/usr/share/aurora/secboot/aurora-db` | Directory of Aurora's UKI signing certificates (PEM, `*.crt`) that `KEY_OWNER=both` trusts. Empty until Aurora signs UKIs; until then `both` verifies only what the owner signs. |
+| `ENFORCE` | `off` (default), `on` | Mirrored from `aurora/secboot/policy` on the ESP. Explicit opt-in only; syncing it never enables `SECURE_PATH=yes` on its own. Measured boot and SEP attestation are always on (no toggle). |
 
 ## Keys
 
@@ -55,6 +57,13 @@ When the owner chose their own keys at install, the installer writes `aurora/sec
 root, records `KEY_OWNER`, and overwrites and unlinks the ESP copies. Until that first boot, anyone who can read the ESP can
 read the Stage 2 key. Overwriting is best effort on flash storage.
 
+Measured boot and SEP attestation are always on with no opt-out: they only record and attest the boot chain and never block
+booting. Enforcing secure boot is opt-in. The installer may write `aurora/secboot/policy` (`ENFORCE=off|on`) on the ESP.
+Unlike the Stage 2 key files, `aurora/secboot/policy` stays on the ESP so macOS Recovery and Stage 1 updates can inspect or
+change enforcing mode; `aurora-secboot keys adopt` mirrors `ENFORCE` into `/etc/aurora/secboot.conf` on boot without wiping
+the ESP file and without flipping `SECURE_PATH=yes`. An absent `policy` file means `ENFORCE=off`, and any legacy
+`MEASURED_BOOT=` line is ignored.
+
 ## Commands
 
 Exit status 0 on success, 1 when a request is refused (one sentence on stderr), 2 on usage errors. `--root DIR` puts every
@@ -75,6 +84,8 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
 - `cmdline [--lab]`: the secure-path command line. It starts from `/etc/kernel/cmdline` (else `/proc/cmdline` without
   `BOOT_IMAGE=` and `initrd=`), removes the tokens below with one warning each, and adds `aurora.vendorfw=` and
   `lockdown=<LOCKDOWN>`.
+  Without an SELinux setup (`/etc/selinux/config`) it also adds `security=apparmor`, unless the line already has `security=`
+  or `lsm=`. The shared kernel would otherwise start SELinux without a policy.
   dm-verity hashes (`usrhash=`, `roothash=`) pass, but `systemd.verity=` / `rd.systemd.verity=` set off and
   `*verity_*_options=` with `ignore-corruption` or `ignore-zero-blocks` are removed.
   `aurora.vendorfw=` binds this Mac's vendor firmware archive (`ESP/vendorfw/firmware.cpio`), which stays on the ESP and
@@ -98,10 +109,12 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   the command line filter (NixOS names its generation's init this way); `P` must be absolute, without spaces or quotes. No devicetree goes in the UKI: U-Boot
   passes the one it booted with. It signs with `db.key` when it exists, else leaves the UKI unsigned with a warning. The
   default output is `ESP/EFI/Linux/aurora-<machine-id>-<KVER>.efi`; it is written to a temporary file in the same directory,
-  synced and renamed. The defaults for the image are `/usr/lib/modules/KVER/vmlinuz` and `/boot/vmlinuz-KVER`, and for the
+  synced and renamed. When signing locally, allow space for one additional UKI on the destination and one unsigned
+  image in the system temporary directory. Set `TMPDIR` to a writable directory outside the ESP with enough free space
+  if the default temporary filesystem is too small. The defaults for the image are `/usr/lib/modules/KVER/vmlinuz` and `/boot/vmlinuz-KVER`, and for the
   initramfs `/boot/initramfs-KVER.img`.
 - `uki remove KVER`: remove that kernel's UKI.
-- `uki verify [PATH...]`: `sbverify --cert db.crt` on each UKI (default: all of this machine's). Exit 1 if any fails.
+- `uki verify [PATH...]`: `sbverify --cert db.crt` on each UKI (default: all of this machine's). Exit 1 if any fails or a signed EFI executable lacks a kernel section.
 - `enable [--uki P]`: refused under `KEY_OWNER=aurora` and when neither the running nor the newest kernel has a verified UKI
   (with `--uki`: when `P` is not a UKI that verifies). When `EFI/BOOT/BOOTAA64.EFI` is a boot loader rather than a UKI, it
   is copied to `EFI/BOOT/BOOTAA64.EFI.aurora-shim`, replacing an older copy, so a loader a package update just wrote is the
@@ -130,7 +143,8 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   a signature security version below the floor, too little space. `--enforce` is also refused unless this
   boot's record shows the Stage 1 next-stage entry `audit` (or `enforce`) and `verified` with this key, the
   ESP Stage 2 (and a staged `.next`) verifies with this key at or above the floor, no `aura-try` trial is
-  armed, Stage 2 signing is on, and the updater signs (`/usr/share/aurora/stage2-sign-hook` or
+  armed, and each Stage 2 has a U-Boot seed whose keys verify the installed UKI. Stage 2 signing must be on,
+  and the updater must sign (`/usr/share/aurora/stage2-sign-hook` or
   `/etc/aurora/stage2-sign-hook`) or `--sign-stage2-by-hand` is given.
 - `stage2 sign [--path P]`: sign the Stage 2 Stage 1 loads (and a staged `.next`) with `stage2.key`, through
   aura's `secboot_sign.py sign-image`; an existing trailer is replaced. Refused when Stage 2 signing is off.
@@ -138,7 +152,7 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   fixed 16 KiB region of its built-in variable seed that ends in `AURORA-UEFI-SEED`, raw or inside the gzip member
   update-aura writes. The signature then covers the keys, so Stage 1 checks them with the rest. Signing is refused
   unless the Stage 2 holds exactly one such region, well formed; without UEFI keys the region is left empty, with a
-  warning, and under an enforcing Stage 1 that U-Boot boots nothing.
+  warning, only while Stage 1 is not enforcing.
   Every file (Stage 2 and a staged `.next`) is checked before any is written. Also refused (and `stage2 hook` leaves Stage 2 unsigned, or fails under `STAGE2_SIGN=yes`) when this Mac's Stage 1
   (`aurora,aura-stage1-version`, or `asahi,m1n1-stage1-version` from aura builds before the rename) is older than aura 1.0.0b11 and the Stage 2 does not step over an image trailer
   (aura#710; it looks for the line aura#711 logs, or #710's own): such a Stage 1 appends its ESP, NVMe and trial lines after the trailer, and an older Stage 2 stops there.
@@ -148,6 +162,33 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   signing is on, unchanged otherwise (also when the configuration is absent, or when the Stage 2's aura is
   older than 1.0.0b11 and cannot skip a trailer, unless `STAGE2_SIGN=yes`). Signing is deterministic, so the
   same input gives the same output. Exit 1 fails the update and the updater keeps the last Stage 2.
+
+For a secure ESP Stage 2 with an enforcing owner descriptor (aura#990), the
+updater must request `stage2 hook IN OUT --require-payloads` and then
+`stage2 verify --path OUT --require-payloads`. The input must be a fresh
+composition of the provisioned executable, device trees, U-Boot and options.
+The hook requires a measured Stage 1 audit or enforcing boot with the same
+verified key, a compatible security version and a seed that verifies the
+installed UKI. It fills the U-Boot seed first. Aura's `secboot_sign.py`
+then signs those final payloads and the complete image at the same version.
+The hook checks both signatures before publishing the output.
+
+A marked executable always requires both signatures when verified. Plain
+`stage2 sign` and a hook without the option refuse to sign it. An explicit
+payload request also fails with a legacy executable, missing keys or older
+Aura tools. Existing unmarked images use the ordinary commands. This
+interface does not provision a template, enroll a key or change boot policy.
+
+When the running Stage 1 records an enforcing policy, both `stage2 sign` and `stage2 hook` require
+the signing key ID verified at boot and a U-Boot seed that verifies the installed
+`EFI/BOOT/BOOTAA64.EFI` UKI. The hook refuses unsigned fallback even if the configuration disappears.
+Check the mounted ESP and restore the enrolled keys if an update fails these checks. An installer
+preference of `ENFORCE=on` alone leaves the audit and key setup steps available.
+
+For an enforcing Stage 1, keep `STAGE2_SECVER`
+at least as high as the Stage 2 security version verified at boot, even when signing a fresh
+package composition. The boot record reports the version that ran. Stage 1 may enforce a lower
+minimum. This check leaves existing fallback images and the enrolled minimum unchanged.
 
 `status` also prints what this boot's Stage 1 recorded about Stage 2 and the verdict of the Stage 2 on the ESP.
 
@@ -171,9 +212,54 @@ Both hooks do nothing until `/etc/aurora/secboot.conf` exists. With `UKI_BUILD=a
 failed build only fails the hook while the secure path is on, so the default path never blocks a kernel update. Both call
 `aurora-secboot hook add|remove`, which is meant for these hooks only.
 
+### Keeping versioned images off the ESP
+
+For a new owner or dual-key installation with a small ESP, set `UKI_STORE=root` before the first
+build. Allow space under `/var/lib/aurora/ukis` for the retained images and build files. The
+directory is created with mode 0700. Each image contains a copy of the initramfs.
+Build, verify, enable and remove use only the selected store for automatic selection. Explicit
+paths still work. Changing the setting leaves existing images in place. To switch back, disable
+the secure path, select `esp`, rebuild and verify the images there before enabling it again.
+
+The firmware still loads `EFI/BOOT/BOOTAA64.EFI` on the ESP. Budget space for the saved loader,
+the current UKI and a complete replacement during an update. An interrupted or failed copy before
+rename leaves the current loader in place. The updater keeps the previous loader open while
+it renames and syncs the replacement, then syncs the directory. Restoring the saved loader
+uses the same sequence. If a sync fails, the new name may already be visible. Check the ESP
+and verify the loader before rebooting. FAT can retain temporary files or lose free space
+after an interruption. Keep an independent recovery path available.
+
+With the secure path active, the root store requires a signed and verified build. Removal
+installs a verified alternative first and refuses to delete the last image. These checks cover
+file publication only. A valid signature alone cannot prove that a kernel will boot.
+
+## DMA and IOMMU isolation audit
+
+`aurora-dma-audit [--root DIR] [--json] [--allow-dma-fq] [--no-direct-regions] [--max-direct-bytes N]`
+audits runtime DMA isolation directly from sysfs, `/proc/cmdline` and the device tree with no chip or board tables
+and no per-machine identifiers (ECID, serial number, UDID or hostname) in its output.
+
+Exit status 0 when every invariant holds (`verdict: PASS`), 1 when any gap is found (`verdict: FAIL`), and 2 on
+usage or unreadable sysfs errors. It verifies:
+
+- `/proc/cmdline` does not set `iommu.passthrough=1`, `iommu=pt`, `iommu=off` or `iommu.strict=0`.
+- Every `/sys/kernel/iommu_groups/*` entry uses strict `DMA` (or `blocked`), failing closed on `identity` bypass
+  groups and (unless `--allow-dma-fq` is passed) deferred flush-queue (`DMA-FQ`) groups, while reporting every
+  `direct` / `direct-relaxable` reserved region and its exact byte size.
+- Every non-bridge PCIe endpoint has an attached `DMA` IOMMU group (untrusted external endpoints always require
+  strict `DMA`).
+- Non-DART bound platform devices are classified from hardware properties (`inherited-iommu`, `sart-filtered` with
+  bound SART supplier, `dedicated-mmu`, `bus-bridge`, `dma-engine-client`), failing if a device declares DT `iommus`
+  without an attached group, declares DT `apple,sart` without a bound `supplier:*.sart` link, or advertises DMA
+  capability without an isolation domain.
+
 ## Tests
 
 `python3 -m unittest discover -s tests` runs `tests/test_secboot.py` with fake `ukify`, `sbsign`, `sbverify` and `openssl` on
 `PATH`. The Stage 1 and Stage 2 tests use aura's real tools from an aura checkout (`../aura`, or `AURORA_TEST_AURA`) and are
 skipped without one. Where the real tools exist (a Fedora container or VM), `tests/secboot-roundtrip` makes keys, builds and signs a real
 UKI from the installed kernel, verifies it with `sbverify` and checks that a UKI signed with another key fails.
+
+For a guest-only test of automatic recovery after a signed UKI starts but its verified
+system partition fails, see [Boot counting with two verified system images](counted-uki.md).
+The installed hook still publishes a single default loader.

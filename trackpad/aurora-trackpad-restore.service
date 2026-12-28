@@ -1,0 +1,10 @@
+[Unit]
+Description=Restore the built-in trackpad click level after local mounts
+After=local-fs.target
+ConditionPathExists=/var/lib/aurora-trackpad/level
+ConditionPathExists=/sys/module/hid_magicmouse/parameters/haptic_click_level
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/libexec/aurora-trackpad-click
+ExecStart=/usr/libexec/aurora-trackpad-click --restore

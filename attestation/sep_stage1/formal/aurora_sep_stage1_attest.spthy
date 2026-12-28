@@ -1,0 +1,551 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Aurora Silicon -- SEP DAK (oska, skt=9, skg=2) Stage 1 Remote Attestation
+ * Formal Security Model in Tamarin Prover (Dolev-Yao Symbolic Model)
+ *
+ * Faithful symbolic model of the `oska_dak` Stage 1 attestation protocol and
+ * offline verifier (`attestation/sep_stage1/verifier.py`):
+ *
+ *  Trust Hierarchy (Operator-Pinned Root CA -- client roots NEVER trusted):
+ *    Device Attestation User Root CA (configured via trust_anchors)
+ *      |-- Factory Sub CA3 --> factory `dcrt` (role='role_dak', binds ECID + DAK)
+ *      `-- User Sub CA2    --> online-BAA `dcrt` (role='role_dak', CN=h(DAK), ECID bound in oskBlob)
+ *                          --> per-device `OIC` (role='role_oic', binds ECID + OIK)
+ *                          --> arbitrary non-DAK BAA certs (role='role_other', adversary-controlled!)
+ *
+ *  Hardware Multi-Boot Chain (Stage 0 verified boot + write-once hardware latches + reboot):
+ *    Stage 1 Mach-O + IM4P framing --> fuos.DGST = h_im4p(prefix, stage1, payp)
+ *    fuos.im4m (OIK-signed, bound to ECID) --> coih = h(fuos_im4m)
+ *    LocalPolicy IM4M (OIK-signed, bound to ECID, includes coih & policy_meta)
+ *      --> TBPM = h_tbpm(coih, policy_meta)  [excludes 8 volatile manx tags]
+ *    The platform boot loader verifies LocalPolicy + fuos.im4m + IM4P(stage1),
+ *    latches (boot_id, TBPM, sepi, aon, illb) into persistent per-boot hardware registers
+ *    (`!HwBootLatch`) paired with a linear `ActiveBoot` epoch token, and derives a fresh
+ *    per-boot SEP OSK key before transferring control to Stage 1.
+ *    Hardware reset (`Device_Reboot_Clear_Latch`) consumes the linear `ActiveBoot` token
+ *    and emits `Rebooted`, preventing further signing for that epoch via `NoSignAfterReboot`
+ *    while allowing a subsequent boot in a new epoch `~boot_id2`.
+ *
+ *  SEP `oska_dak` (skt=9, skg=2) Header v0 Wire Format:
+ *    - oskBlob : DAK signs <'ssca', osk_body(osk_pub, sepi, ecid, aon, illb, tbpm, nonce)>
+ *                where tbpm and ecid come ONLY from the active hardware boot latch
+ *    - aaBlob  : DAK signs <'sks ', refkey_pub>
+ *    - outer   : OSK signs <'tbs', outer_body(nonce, ecid, tbpm, oskBlob, aaBlob)>
+ *
+ *  Adversary Model (Compromised AP + Full Dolev-Yao Network):
+ *    - Full Dolev-Yao control over all messages between device(s) and Remote Verifier
+ *    - Can locally authorize arbitrary modified Stage 1 binaries via OIK-signed
+ *      LocalPolicy + fuos.im4m on any enrolled device `ecid`
+ *    - Can reboot any device arbitrarily many times between Official and Modified Stage 1
+ *    - Possesses adversary-controlled non-DAK BAA user certificates signed by User Sub CA2
+ *    - Full read access to genuine Official LocalPolicy + fuos.im4m + Official Stage 1 bytes
+ *    - Can enroll / compromise a second physical device `ecid2 != ecid1` running Official Stage 1
+ *    - Can invoke SEP `oska_dak` and the `aaBlob` ('sks ') signing oracle arbitrarily many times
+ */
+
+theory Aurora_SEP_Stage1_Attest
+begin
+
+builtins: hashing, signing
+
+functions:
+    h_tbpm/2,       // SHA-384 TBPM over canonical LocalPolicy MANP (coih, policy_meta)
+    h_im4p/3,       // SHA-384 over validated IM4P 'fuos' SEQUENCE (prefix, stage1, payp)
+    cert_subca/3,   // X.509 Sub CA cert (tag, pk_subca, sig_by_root)
+    cert_leaf/4,    // X.509 device leaf cert (role, id_or_ecid, pk_leaf, sig_by_subca)
+    fuos_im4m/5,    // Signed fuos.im4m DER (ecid, fuos_dgst, cert_oic, cert_subca, sig)
+    lpol_im4m/6,    // Signed LocalPolicy IM4M DER (ecid, coih, policy_meta, cert_oic, cert_subca, sig)
+    manb_fuos/2,    // Canonical MANB SET for fuos.im4m (ecid, fuos_dgst)
+    manb_lpol/3,    // Canonical MANB SET for LocalPolicy (ecid, coih, policy_meta)
+    osk_body/7,     // Canonical PKA_DIGEST_SLOT_ORDER preimage (osk_pub, sepi, ecid, aon, illb, tbpm, nonce)
+    osk_blob/8,     // Encoded oskBlob SEQUENCE (osk_pub, sepi, ecid, aon, illb, tbpm, nonce, sig)
+    aa_blob/2,      // Encoded aaBlob SEQUENCE (refkey_pub, sig)
+    outer_body/5    // Encoded Header v0 tbsRequest (nonce, ecid, tbpm, oskBlob, aaBlob)
+
+/* =========================================================================
+ * Restrictions
+ * ========================================================================= */
+
+restriction Equality:
+    "All x y #i. Eq(x, y) @ #i ==> x = y"
+
+restriction UniqueRootCA:
+    "All #i #j. InitRootCA() @ #i & InitRootCA() @ #j ==> #i = #j"
+
+restriction UniqueSubCA:
+    "All #i #j. InitSubCA() @ #i & InitSubCA() @ #j ==> #i = #j"
+
+restriction UniqueDeviceProvisioning:
+    "All ecid #i #j. ProvisionDevice(ecid) @ #i & ProvisionDevice(ecid) @ #j ==> #i = #j"
+
+// Hardware reset clears the write-once boot-epoch latches (TBPM/OSK): SEP cannot sign
+// using a boot epoch's latched measurements after that boot epoch has been rebooted.
+restriction NoSignAfterReboot:
+    "All ecid boot_id tbpm nonce osk_pub #r #s.
+        Rebooted(ecid, boot_id) @ #r & SEPSignOSKA(ecid, boot_id, tbpm, nonce, osk_pub) @ #s
+      ==> #s < #r"
+
+/* =========================================================================
+ * 1. Pinned PKI Hierarchy & Provisioning (Factory dcrt, Online-BAA dcrt,
+ *    OIC, and Adversary Non-DAK BAA Certs)
+ * ========================================================================= */
+
+rule Setup_Root_CA:
+    [ Fr(~sk_root) ]
+  --[ InitRootCA() ]->
+    [ !RootCA(~sk_root, pk(~sk_root))
+    , !PinnedRootPK(pk(~sk_root))
+    , Out(pk(~sk_root))
+    ]
+
+rule Setup_SubCAs:
+    let
+        sig_subca_dcrt  = sign(<'cert_subca_dcrt', pk(~sk_subca_dcrt)>, ~sk_root)
+        sig_subca_user  = sign(<'cert_subca_user', pk(~sk_subca_user)>, ~sk_root)
+        c_subca_dcrt    = cert_subca('cert_subca_dcrt', pk(~sk_subca_dcrt), sig_subca_dcrt)
+        c_subca_user    = cert_subca('cert_subca_user', pk(~sk_subca_user), sig_subca_user)
+    in
+    [ !RootCA(~sk_root, pk_root)
+    , Fr(~sk_subca_dcrt)
+    , Fr(~sk_subca_user)
+    ]
+  --[ InitSubCA() ]->
+    [ !FactorySubCA3(~sk_subca_dcrt, pk(~sk_subca_dcrt), c_subca_dcrt)
+    , !UserSubCA2(~sk_subca_user, pk(~sk_subca_user), c_subca_user)
+    , Out(pk(~sk_subca_dcrt))
+    , Out(sig_subca_dcrt)
+    , Out(pk(~sk_subca_user))
+    , Out(sig_subca_user)
+    ]
+
+// Mode A: Factory-provisioned device with 10-year factory `dcrt` (ECID + 'role_dak')
+rule Provision_Device_Factory:
+    let
+        sig_dcrt = sign(<'dcrt_factory', 'role_dak', $ecid, pk(~sk_dak)>, ~sk_subca_dcrt)
+        sig_oic  = sign(<'oic', 'role_oic', $ecid, pk(~sk_oik)>, ~sk_subca_user)
+        c_dcrt   = cert_leaf('role_dak', $ecid, pk(~sk_dak), sig_dcrt)
+        c_oic    = cert_leaf('role_oic', $ecid, pk(~sk_oik), sig_oic)
+    in
+    [ !FactorySubCA3(~sk_subca_dcrt, pk_subca_dcrt, c_subca_dcrt)
+    , !UserSubCA2(~sk_subca_user, pk_subca_user, c_subca_user)
+    , Fr(~sk_dak)
+    , Fr(~sk_oik)
+    ]
+  --[ ProvisionDevice($ecid)
+    , ProvisionedFactory($ecid)
+    ]->
+    [ !DeviceDAK($ecid, ~sk_dak, pk(~sk_dak))
+    , !DeviceOIK($ecid, ~sk_oik, pk(~sk_oik))
+    , !DeviceCerts($ecid, c_dcrt, c_subca_dcrt, c_oic, c_subca_user)
+    , !DeviceProvisioned($ecid)
+    , Out(pk(~sk_dak))
+    , Out(sig_dcrt)
+    , Out(pk(~sk_oik))
+    , Out(sig_oic)
+    ]
+
+// Mode B: Online-BAA device where User Sub CA2 certifies CN=h(pk(~sk_dak)) + 'role_dak'
+// (no ECID in cert CN; ECID is bound strictly by DAK signing hardware slot [3] in oskBlob)
+rule Provision_Device_OnlineBAA:
+    let
+        sig_dcrt = sign(<'dcrt_baa', 'role_dak', h(pk(~sk_dak)), pk(~sk_dak)>, ~sk_subca_user)
+        sig_oic  = sign(<'oic', 'role_oic', $ecid, pk(~sk_oik)>, ~sk_subca_user)
+        c_dcrt   = cert_leaf('role_dak', h(pk(~sk_dak)), pk(~sk_dak), sig_dcrt)
+        c_oic    = cert_leaf('role_oic', $ecid, pk(~sk_oik), sig_oic)
+    in
+    [ !UserSubCA2(~sk_subca_user, pk_subca_user, c_subca_user)
+    , Fr(~sk_dak)
+    , Fr(~sk_oik)
+    ]
+  --[ ProvisionDevice($ecid)
+    , ProvisionedOnlineBAA($ecid)
+    ]->
+    [ !DeviceDAK($ecid, ~sk_dak, pk(~sk_dak))
+    , !DeviceOIK($ecid, ~sk_oik, pk(~sk_oik))
+    , !DeviceCerts($ecid, c_dcrt, c_subca_user, c_oic, c_subca_user)
+    , !DeviceProvisioned($ecid)
+    , Out(pk(~sk_dak))
+    , Out(sig_dcrt)
+    , Out(pk(~sk_oik))
+    , Out(sig_oic)
+    ]
+
+// Adversary-controlled non-DAK BAA user certificate under the SAME User Sub CA2
+// (CN = h(pk(~sk_other)), but role = 'role_other' != 'role_dak' and != 'role_oic').
+// Its private key `~sk_other` is given directly to the adversary!
+rule Adversary_Obtain_NonDAK_BAA_Cert:
+    let
+        sig_other = sign(<'dcrt_baa', 'role_other', h(pk(~sk_other)), pk(~sk_other)>, ~sk_subca_user)
+    in
+    [ !UserSubCA2(~sk_subca_user, pk_subca_user, c_subca_user)
+    , Fr(~sk_other)
+    ]
+  --[ IssuedNonDAKBAACert(pk(~sk_other)) ]->
+    [ Out(~sk_other)
+    , Out(pk(~sk_other))
+    , Out(sig_other)
+    ]
+
+/* =========================================================================
+ * 2. Local Recovery Policy Authorization (Official OR Modified Stage 1)
+ * ========================================================================= */
+
+rule Authorize_Local_Stage1:
+    let
+        fuos_dgst = h_im4p(im4p_prefix, stage1, im4p_payp)
+        f_sig     = sign(manb_fuos($ecid, fuos_dgst), ~sk_oik)
+        f_im4m    = fuos_im4m($ecid, fuos_dgst, c_oic, c_subca_user, f_sig)
+        coih      = h(f_im4m)
+        l_sig     = sign(manb_lpol($ecid, coih, policy_meta), ~sk_oik)
+    in
+    [ !DeviceOIK($ecid, ~sk_oik, pk_oik)
+    , !DeviceCerts($ecid, c_dcrt, c_subca_dcrt, c_oic, c_subca_user)
+    , In(stage1)
+    , In(im4p_prefix)
+    , In(im4p_payp)
+    , In(policy_meta)
+    ]
+  --[ AuthorizedLocal($ecid, stage1, coih) ]->
+    [ Out(f_sig)
+    , Out(l_sig)
+    , Out(coih)
+    ]
+
+/* =========================================================================
+ * 3. Platform Boot Loader Verified Boot, Linear Write-Once Latch & Reboot
+ * ========================================================================= */
+
+rule BootLoader_Verify_Fuos:
+    let
+        fuos_dgst = h_im4p(im4p_prefix, stage1, im4p_payp)
+        f_im4m    = fuos_im4m($ecid, fuos_dgst, c_oic, c_subca_user, f_sig)
+    in
+    [ !DeviceOIK($ecid, ~sk_oik, pk_oik)
+    , !DeviceCerts($ecid, c_dcrt, c_subca_dcrt, c_oic, c_subca_user)
+    , In(stage1)
+    , In(im4p_prefix)
+    , In(im4p_payp)
+    , In(f_sig)
+    ]
+  --[ Eq(verify(f_sig, manb_fuos($ecid, fuos_dgst), pk_oik), true) ]->
+    [ !BootLoaderVerifiedFuos($ecid, stage1, h(f_im4m)) ]
+
+// Latches (boot_id, TBPM, sepi, aon, illb, sk_osk) into persistent per-boot hardware
+// registers (`!HwBootLatch`) for boot epoch `~boot_id` paired with linear `ActiveBoot`.
+rule BootLoader_Hardware_Boot:
+    let
+        tbpm = h_tbpm(coih, policy_meta)
+    in
+    [ !DeviceProvisioned($ecid)
+    , !DeviceOIK($ecid, ~sk_oik, pk_oik)
+    , !BootLoaderVerifiedFuos($ecid, stage1, coih)
+    , In(policy_meta)
+    , In(l_sig)
+    , Fr(~boot_id)
+    , Fr(~sk_osk)
+    , Fr(~sepi)
+    , Fr(~illb)
+    ]
+  --[ Eq(verify(l_sig, manb_lpol($ecid, coih, policy_meta), pk_oik), true)
+    , BootedStage1($ecid, ~boot_id, stage1)
+    , BootedTBPM($ecid, ~boot_id, tbpm)
+    ]->
+    [ ActiveBoot($ecid, ~boot_id)
+    , !HwBootLatch($ecid, ~boot_id, tbpm, ~sepi, 'aon_custom_os', ~illb, ~sk_osk)
+    , Out(tbpm)
+    , Out(~sepi)
+    , Out(~illb)
+    , Out(pk(~sk_osk))
+    ]
+
+// Explicit hardware reboot: consumes linear `ActiveBoot($ecid, ~boot_id)` and emits
+// `Rebooted($ecid, ~boot_id)` (preventing further signing in `~boot_id` via `NoSignAfterReboot`).
+rule Device_Reboot_Clear_Latch:
+    [ ActiveBoot($ecid, ~boot_id) ]
+  --[ Rebooted($ecid, ~boot_id) ]->
+    []
+
+/* =========================================================================
+ * 4. SEP Hardware `oska_dak` & `aaBlob` Signing Rules
+ * ========================================================================= */
+
+// Reads the hardware boot latch for active epoch `~boot_id` (prohibited after `Rebooted`
+// by restriction `NoSignAfterReboot`; allows arbitrary quotes within the active boot epoch).
+rule SEP_OSKA_DAK_Sign:
+    let
+        osk_pub   = pk(~sk_osk)
+        osk_sig   = sign(<'ssca', osk_body(osk_pub, sepi, $ecid, aon, illb, tbpm, nonce)>, ~sk_dak)
+        o_blob    = osk_blob(osk_pub, sepi, $ecid, aon, illb, tbpm, nonce, osk_sig)
+
+        aa_sig    = sign(<'sks ', refkey_pub>, ~sk_dak)
+        a_blob    = aa_blob(refkey_pub, aa_sig)
+
+        outer_tbs = <'tbs', outer_body(nonce, $ecid, tbpm, o_blob, a_blob)>
+        outer_sig = sign(outer_tbs, ~sk_osk)
+    in
+    [ !DeviceDAK($ecid, ~sk_dak, pk_dak)
+    , !HwBootLatch($ecid, ~boot_id, tbpm, sepi, aon, illb, ~sk_osk)
+    , In(nonce)
+    , In(refkey_pub)
+    , In(tampered_d)
+    ]
+  --[ SEPSignOSKA($ecid, ~boot_id, tbpm, nonce, osk_pub)
+    , SEPSignWithTamperedD($ecid, tampered_d)
+    ]->
+    [ Out(osk_sig)
+    , Out(aa_sig)
+    , Out(outer_sig)
+    ]
+
+rule SEP_AABlob_Oracle:
+    [ !DeviceDAK($ecid, ~sk_dak, pk_dak)
+    , In(refkey_pub)
+    ]
+  --[ AABlobOracleCall($ecid, refkey_pub) ]->
+    [ Out(sign(<'sks ', refkey_pub>, ~sk_dak)) ]
+
+/* =========================================================================
+ * 5. Remote Verifier (Pinned X.509 Chain + Role Separation + Strict Checks)
+ * ========================================================================= */
+
+rule Verifier_Verify_SubCA_DCRT:
+    [ !PinnedRootPK(pk_root)
+    , In(pk_subca_dcrt)
+    , In(sig_subca_dcrt)
+    ]
+  --[ Eq(verify(sig_subca_dcrt, <'cert_subca_dcrt', pk_subca_dcrt>, pk_root), true) ]->
+    [ !VerifiedSubCA_DCRT(pk_subca_dcrt, cert_subca('cert_subca_dcrt', pk_subca_dcrt, sig_subca_dcrt)) ]
+
+rule Verifier_Verify_SubCA_User:
+    [ !PinnedRootPK(pk_root)
+    , In(pk_subca_user)
+    , In(sig_subca_user)
+    ]
+  --[ Eq(verify(sig_subca_user, <'cert_subca_user', pk_subca_user>, pk_root), true) ]->
+    [ !VerifiedSubCA_User(pk_subca_user, cert_subca('cert_subca_user', pk_subca_user, sig_subca_user)) ]
+
+// Mode A verifier: factory `dcrt` (strictly enforces 'role_dak' + ECID in cert)
+rule Verifier_Verify_DCRT_Factory:
+    [ !VerifiedSubCA_DCRT(pk_subca_dcrt, c_subca_dcrt)
+    , In(pk_dak)
+    , In(sig_dcrt)
+    ]
+  --[ Eq(verify(sig_dcrt, <'dcrt_factory', 'role_dak', $ecid, pk_dak>, pk_subca_dcrt), true) ]->
+    [ !VerifiedDCRT($ecid, pk_dak) ]
+
+// Mode B verifier: online-BAA `dcrt` (strictly enforces 'role_dak' + CN=h(pk_dak);
+// rejects 'role_other' and 'role_oic' certs even under the same User Sub CA2!)
+rule Verifier_Verify_DCRT_OnlineBAA:
+    [ !VerifiedSubCA_User(pk_subca_user, c_subca_user)
+    , In(pk_dak)
+    , In(sig_dcrt)
+    ]
+  --[ Eq(verify(sig_dcrt, <'dcrt_baa', 'role_dak', h(pk_dak), pk_dak>, pk_subca_user), true) ]->
+    [ !VerifiedDCRT_OnlineBAA(pk_dak) ]
+
+// OIC verifier: strictly enforces 'role_oic' + ECID (rejects DAK and 'role_other' certs!)
+rule Verifier_Verify_OIC:
+    [ !VerifiedSubCA_User(pk_subca_user, c_subca_user)
+    , In(pk_oik)
+    , In(sig_oic)
+    ]
+  --[ Eq(verify(sig_oic, <'oic', 'role_oic', $ecid, pk_oik>, pk_subca_user), true) ]->
+    [ !VerifiedOIC($ecid, pk_oik, cert_leaf('role_oic', $ecid, pk_oik, sig_oic), c_subca_user) ]
+
+// Challenge issuance: stateful server single-use nonce bound to ($ecid, expected_stage1)
+rule Verifier_Issue_Challenge:
+    [ Fr(~nonce)
+    , In(expected_stage1)
+    ]
+  --[ ChallengeIssued($ecid, ~nonce) ]->
+    [ VerifierPending($ecid, ~nonce, expected_stage1)
+    , Out(~nonce)
+    ]
+
+rule Verifier_Step1a_Verify_Outer:
+    let
+        o_blob    = osk_blob(osk_pub, sepi, $ecid, aon, illb, tbpm_hw, ~nonce, osk_sig)
+        a_blob    = aa_blob(refkey_pub, aa_sig)
+        outer_tbs = <'tbs', outer_body(~nonce, $ecid, tbpm_hw, o_blob, a_blob)>
+    in
+    [ VerifierPending($ecid, ~nonce, expected_stage1)
+    , In(osk_pub)
+    , In(sepi)
+    , In(aon)
+    , In(illb)
+    , In(tbpm_hw)
+    , In(osk_sig)
+    , In(refkey_pub)
+    , In(aa_sig)
+    , In(outer_sig)
+    ]
+  --[ Eq(verify(outer_sig, outer_tbs, osk_pub), true) ]->
+    [ VerifierOuterChecked($ecid, ~nonce, expected_stage1, osk_pub, sepi, aon, illb, tbpm_hw, osk_sig, refkey_pub, aa_sig) ]
+
+// Step B.2 (Factory dcrt path): DAK signs oskBlob carrying $ecid
+rule Verifier_Step1b_Verify_OSKBlob_Factory:
+    let
+        osk_tbs = <'ssca', osk_body(osk_pub, sepi, $ecid, aon, illb, tbpm_hw, ~nonce)>
+    in
+    [ VerifierOuterChecked($ecid, ~nonce, expected_stage1, osk_pub, sepi, aon, illb, tbpm_hw, osk_sig, refkey_pub, aa_sig)
+    , !VerifiedDCRT($ecid, pk_dak)
+    ]
+  --[ Eq(verify(osk_sig, osk_tbs, pk_dak), true)
+    , VerifiedDcrtMode($ecid, ~nonce, 'factory')
+    ]->
+    [ VerifierOSKBlobChecked($ecid, ~nonce, expected_stage1, tbpm_hw, osk_pub, pk_dak, refkey_pub, aa_sig) ]
+
+// Step B.2 (Online-BAA dcrt path): role-verified DAK signs oskBlob binding hardware $ecid in slot [3]
+rule Verifier_Step1b_Verify_OSKBlob_OnlineBAA:
+    let
+        osk_tbs = <'ssca', osk_body(osk_pub, sepi, $ecid, aon, illb, tbpm_hw, ~nonce)>
+    in
+    [ VerifierOuterChecked($ecid, ~nonce, expected_stage1, osk_pub, sepi, aon, illb, tbpm_hw, osk_sig, refkey_pub, aa_sig)
+    , !VerifiedDCRT_OnlineBAA(pk_dak)
+    ]
+  --[ Eq(verify(osk_sig, osk_tbs, pk_dak), true)
+    , VerifiedDcrtMode($ecid, ~nonce, 'online_baa')
+    ]->
+    [ VerifierOSKBlobChecked($ecid, ~nonce, expected_stage1, tbpm_hw, osk_pub, pk_dak, refkey_pub, aa_sig) ]
+
+rule Verifier_Step1c_Verify_AABlob:
+    [ VerifierOSKBlobChecked($ecid, ~nonce, expected_stage1, tbpm_hw, osk_pub, pk_dak, refkey_pub, aa_sig) ]
+  --[ Eq(verify(aa_sig, <'sks ', refkey_pub>, pk_dak), true) ]->
+    [ VerifierOSKAChecked($ecid, ~nonce, expected_stage1, tbpm_hw, osk_pub) ]
+
+rule Verifier_Step2a_Verify_LocalPolicy:
+    [ VerifierOSKAChecked($ecid, ~nonce, expected_stage1, tbpm_hw, osk_pub)
+    , !VerifiedOIC($ecid, pk_oik, c_oic, c_subca_user)
+    , In(coih)
+    , In(policy_meta)
+    , In(l_sig)
+    ]
+  --[ Eq(verify(l_sig, manb_lpol($ecid, coih, policy_meta), pk_oik), true)
+    , Eq(tbpm_hw, h_tbpm(coih, policy_meta))
+    ]->
+    [ VerifierLPolChecked($ecid, ~nonce, expected_stage1, tbpm_hw, osk_pub, coih) ]
+
+rule Verifier_Step2b_Verify_Fuos_And_Accept:
+    let
+        f_im4m = fuos_im4m($ecid, fuos_dgst, c_oic_f, c_subca_user_f, f_sig)
+    in
+    [ VerifierLPolChecked($ecid, ~nonce, expected_stage1, tbpm_hw, osk_pub, coih)
+    , !VerifiedOIC($ecid, pk_oik_f, c_oic_f, c_subca_user_f)
+    , In(fuos_dgst)
+    , In(f_sig)
+    , In(im4p_prefix)
+    , In(im4p_payp)
+    ]
+  --[ Eq(coih, h(f_im4m))
+    , Eq(verify(f_sig, manb_fuos($ecid, fuos_dgst), pk_oik_f), true)
+    , Eq(fuos_dgst, h_im4p(im4p_prefix, expected_stage1, im4p_payp))
+    , VerifierAccept($ecid, expected_stage1, ~nonce)
+    , VerifierAcceptedDetail($ecid, expected_stage1, tbpm_hw, ~nonce, osk_pub)
+    ]->
+    []
+
+/* =========================================================================
+ * 6. Helper Source / Invariant & Machine-Checked Security Lemmas
+ * ========================================================================= */
+
+// Helper invariant: any SEP_OSKA_DAK_Sign in boot epoch `boot_id` occurs strictly
+// after BootedStage1 for that exact `boot_id` and before any Rebooted(ecid, boot_id).
+lemma boot_latch_lifecycle [reuse]:
+    "All ecid boot_id tbpm nonce osk_pub #s.
+        SEPSignOSKA(ecid, boot_id, tbpm, nonce, osk_pub) @ #s
+      ==> (Ex stage1 #b.
+              BootedStage1(ecid, boot_id, stage1) @ #b
+            & BootedTBPM(ecid, boot_id, tbpm) @ #b
+            & #b < #s
+            & not (Ex #r. Rebooted(ecid, boot_id) @ #r & #r < #s))"
+
+// Lemma 1a: Executability (Factory dcrt)
+lemma executability_factory:
+    exists-trace
+    "Ex ecid boot_id stage1 nonce #p #b #c #s #m #v tbpm osk_pub.
+        ProvisionedFactory(ecid) @ #p
+      & BootedStage1(ecid, boot_id, stage1) @ #b
+      & ChallengeIssued(ecid, nonce) @ #c
+      & SEPSignOSKA(ecid, boot_id, tbpm, nonce, osk_pub) @ #s
+      & VerifiedDcrtMode(ecid, nonce, 'factory') @ #m
+      & VerifierAccept(ecid, stage1, nonce) @ #v
+      & #b < #s & #c < #s & #s < #v"
+
+// Lemma 1b: Executability (Online-BAA dcrt + multi-boot reboot transition!)
+lemma executability_online_baa_and_reboot:
+    exists-trace
+    "Ex ecid b1 b2 s1 s2 nonce #p #t1 #r #t2 #c #s #m #v tbpm osk_pub.
+        not (s1 = s2)
+      & ProvisionedOnlineBAA(ecid) @ #p
+      & BootedStage1(ecid, b1, s1) @ #t1
+      & Rebooted(ecid, b1) @ #r
+      & BootedStage1(ecid, b2, s2) @ #t2
+      & ChallengeIssued(ecid, nonce) @ #c
+      & SEPSignOSKA(ecid, b2, tbpm, nonce, osk_pub) @ #s
+      & VerifiedDcrtMode(ecid, nonce, 'online_baa') @ #m
+      & VerifierAccept(ecid, s2, nonce) @ #v
+      & #t1 < #r & #r < #t2 & #t2 < #s & #c < #s & #s < #v"
+
+// Lemma 1c: Non-vacuity of Gate 5 Case 3 + Non-DAK BAA adversary setup
+lemma executability_gate5_and_nondak_threat_reachable:
+    exists-trace
+    "Ex ecid boot_id official_s1 mod_s1 coih_off coih_mod tbpm_mod nonce osk_pub pk_other #a1 #a2 #b #c #s #n.
+        not (official_s1 = mod_s1)
+      & IssuedNonDAKBAACert(pk_other) @ #n
+      & AuthorizedLocal(ecid, official_s1, coih_off) @ #a1
+      & AuthorizedLocal(ecid, mod_s1, coih_mod) @ #a2
+      & BootedStage1(ecid, boot_id, mod_s1) @ #b
+      & ChallengeIssued(ecid, nonce) @ #c
+      & SEPSignOSKA(ecid, boot_id, tbpm_mod, nonce, osk_pub) @ #s"
+
+// Lemma 2: Injective Stage 1 Authenticity (Factory + Online-BAA + Multi-Boot)
+// Every VerifierAccept(ecid, stage1, nonce) guarantees that in a SINGLE boot epoch `boot_id`:
+//   (a) `ecid` genuinely hardware-booted `stage1` at `#b`,
+//   (b) SEP signed `nonce` under hardware-latched TBPM in that SAME `boot_id` at `#s`
+//       AFTER `#b` and `#c`, with NO reboot clearing `boot_id` before `#s`,
+//   (c) No two VerifierAccept events reuse the same `nonce` (injective agreement).
+lemma injective_stage1_authenticity [reuse]:
+    "All ecid stage1 nonce #v.
+        VerifierAccept(ecid, stage1, nonce) @ #v
+      ==> (Ex boot_id #b #c #s tbpm osk_pub.
+              BootedStage1(ecid, boot_id, stage1) @ #b
+            & ChallengeIssued(ecid, nonce) @ #c
+            & SEPSignOSKA(ecid, boot_id, tbpm, nonce, osk_pub) @ #s
+            & #b < #s
+            & #c < #s
+            & #s < #v
+            & not (Ex #r. Rebooted(ecid, boot_id) @ #r & #r < #s))
+        & (All ecid2 stage1_2 #v2.
+              VerifierAccept(ecid2, stage1_2, nonce) @ #v2
+            ==> #v2 = #v)"
+
+// Lemma 3: Anti-Substitution (Gate 5 Case 3 — holds even across multi-boot & non-DAK BAA!)
+// If every boot of `ecid` that has not already rebooted before `#c` is modified (`s != official_stage1`),
+// Verifier NEVER accepts `(ecid, official_stage1, nonce)` -- even if `ecid` booted `official_stage1`
+// in an earlier boot epoch before rebooting into modified Stage 1!
+lemma anti_substitution_gate5_case3:
+    "All ecid official_stage1 nonce #c #v.
+        ChallengeIssued(ecid, nonce) @ #c
+      & VerifierAccept(ecid, official_stage1, nonce) @ #v
+      & (All b #b. BootedStage1(ecid, b, official_stage1) @ #b
+            ==> (Ex #r. Rebooted(ecid, b) @ #r & #r < #c))
+      ==> F"
+
+// Lemma 4: Cross-Device Isolation (Factory & Online-BAA)
+lemma cross_device_isolation:
+    "All ecid1 ecid2 b2 official_stage1 tbpm2 osk_pub2 nonce #b2 #s2 #v.
+        not (ecid1 = ecid2)
+      & BootedStage1(ecid2, b2, official_stage1) @ #b2
+      & SEPSignOSKA(ecid2, b2, tbpm2, nonce, osk_pub2) @ #s2
+      & not (Ex b1 #b1. BootedStage1(ecid1, b1, official_stage1) @ #b1)
+      & VerifierAccept(ecid1, official_stage1, nonce) @ #v
+      ==> F"
+
+// Lemma 5: `aaBlob` ('sks ') Oracle & Non-DAK BAA Non-Forgeability
+lemma aa_blob_oracle_non_forgeability:
+    "All ecid stage1 tbpm nonce osk_pub #v.
+        VerifierAcceptedDetail(ecid, stage1, tbpm, nonce, osk_pub) @ #v
+      ==> (Ex boot_id #s. SEPSignOSKA(ecid, boot_id, tbpm, nonce, osk_pub) @ #s & #s < #v)"
+
+end

@@ -10,6 +10,8 @@ case $profile in
   fedora-kde|fedora-gnome|fedora-minimal) distribution=fedora backend=dracut;;
   arch-kde|arch-gnome|arch-minimal) distribution=arch backend=mkinitcpio;;
   debian-kde|debian-gnome|debian-minimal) distribution=debian backend=dracut;;
+  # Ubuntu is packaged and booted as Debian is (dpkg, maintainer-script units, dracut's initrd.img-<kernel>).
+  ubuntu-gnome|ubuntu-minimal) distribution=ubuntu backend=dracut;;
   *) echo 'Unsupported image finalizer profile' >&2; exit 2;;
 esac
 # END profile
@@ -27,8 +29,11 @@ cleanup() {
       umount -R "$scratch/root${mount:+/$mount}" || clean=0
     fi
   done
+  if mountpoint -q "$scratch"; then
+    umount -R "$scratch" || clean=0
+  fi
   if (( clean == 1 )); then
-    [[ -z $loop ]] || losetup -d "$loop"
+    [[ -z $loop ]] || losetup -d "$loop" 2>/dev/null || true
     rm -rf "$scratch"
   else
     echo "Image mounts remain at $scratch; preserving them for recovery" >&2
@@ -37,6 +42,10 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
+# Keep finalizer mounts private so they never propagate into host slave mount
+# namespaces and umount -R never propagates back into the host's /dev or /sys.
+mount --bind "$scratch" "$scratch"
+mount --make-private "$scratch"
 # The kernel scans the partition table while losetup attaches the image, and
 # devtmpfs creates each partition node before that returns, so the checks
 # below need nothing from udev. Nothing here uses /dev/disk links.
@@ -56,14 +65,20 @@ mount "${loop}p2" "$scratch/root/boot"
 mount "${loop}p1" "$scratch/root/boot/efi"
 for path in dev proc sys run; do mkdir -p "$scratch/root/$path"; done
 mount --rbind /dev "$scratch/root/dev"
+mount --make-rslave "$scratch/root/dev"
 mount -t proc proc "$scratch/root/proc"
 mount --rbind /sys "$scratch/root/sys"
+mount --make-rslave "$scratch/root/sys"
 mount -t tmpfs tmpfs "$scratch/root/run"
 install -d -m 0755 "$scratch/root/etc/aurora" "$scratch/root/usr/lib/aurora"
 install -d -m 0700 "$scratch/root/var/lib/aurora/firstboot"
 printf 'format=1\nroot_uuid=%s\nboot_uuid=%s\nroot_subvolume=root\n' "$root_uuid" "$boot_uuid" > "$scratch/root/etc/aurora/image-layout"
 printf 'aurora-btrfs-v1\n' > "$scratch/root/usr/lib/aurora/image-format"
 touch "$scratch/root/var/lib/aurora/firstboot/pending"
+# Persist boot journals on installed systems without embedding any builder logs.
+install -d -m 0755 "$scratch/root/etc/systemd/journald.conf.d"
+printf '[Journal]\nStorage=persistent\n' > "$scratch/root/etc/systemd/journald.conf.d/10-aurora-persistent.conf"
+
 # Images carry no account, encryption key, machine identity or builder keyring.
 [[ ! -e $scratch/root/boot/omarchy/luks-key ]]
 [[ ! -e $scratch/root/var/lib/aurora/firstboot/luks-key ]]
@@ -109,7 +124,7 @@ if [[ $backend == dracut ]]; then
     echo 'Unit states differ from their presets; the first boot cannot apply them' >&2
     exit 1
   fi
-  if [[ $distribution == debian ]]; then
+  if [[ $distribution == debian || $distribution == ubuntu ]]; then
     # Enable-only mode never reports a unit that is enabled against the
     # image's "disable *" catch-all, such as one a maintainer script enabled.
     # A full preset pass would, but it also drops the image's default.target
@@ -129,6 +144,7 @@ if [[ $backend == dracut ]]; then
   initrd=/boot/${initrd/KERNEL/$kernel}
   chroot "$scratch/root" dracut --force --no-hostonly --add 'aurora-root systemd-ask-password' "$initrd" "$kernel"
   chroot "$scratch/root" lsinitrd "$initrd" > "$output/initramfs-inventory.txt"
+  id_inventories=("$output/initramfs-inventory.txt")
   grep -q 'aurora-initrd-root.service' "$output/initramfs-inventory.txt"
   grep -q 'aurora/image-layout' "$output/initramfs-inventory.txt"
   if [[ $distribution == fedora ]]; then
@@ -143,6 +159,14 @@ else
     # after mkinitcpio -P embeds /etc/aurora/image-layout into the initramfs.
     chroot "$scratch/root" /usr/lib/aurora/aurora-limine-update --no-clean
   fi
+  id_inventories=()
+  for image in "$scratch/root/boot"/initramfs-*.img; do
+    [[ -f $image && $image != *fallback* ]] || continue
+    inventory="$scratch/${image##*/}.inventory"
+    chroot "$scratch/root" lsinitcpio "${image#"$scratch/root"}" > "$inventory"
+    id_inventories+=("$inventory")
+    cat "$inventory" >> "$output/initramfs-inventory.txt"
+  done
   # Each installed Mac creates its own pacman master key; only public keyrings ship.
   rm -rf "$scratch/root/etc/pacman.d/gnupg"
 # END mkinitcpio
@@ -187,14 +211,36 @@ cp "$scratch/root/etc/fstab" "$output/fstab"
 # BEGIN package list
 if [[ $distribution == fedora ]]; then
   chroot "$scratch/root" rpm -qa --qf '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' | sort > "$output/packages.txt"
-elif [[ $distribution == debian ]]; then
-  # dpkg-query also lists removed packages whose configuration files remain.
+elif [[ $distribution == debian || $distribution == ubuntu ]]; then
+  # The first letter is the requested action (including hold). Only the
+  # second letter describes the current state. Exclude packages with errors.
   chroot "$scratch/root" dpkg-query -W -f '${db:Status-Abbrev} ${Package} ${Version} ${Architecture}\n' |
-    awk '$1 == "ii" {print $2, $3, $4}' | sort > "$output/packages.txt"
+    awk '$1 ~ /^.i$/ {print $2, $3, $4}' | sort > "$output/packages.txt"
 else
   chroot "$scratch/root" pacman -Q > "$output/packages.txt"
 fi
 # END package list
+# BEGIN per-install IDs
+# The installer gives each installation its own filesystem IDs only when the
+# first-boot initramfs can apply them: the adapter that knows aurora/install-ids
+# and the tools it runs.
+# Keep the combined inventory for diagnostics, but never let one kernel's
+# initramfs supply a missing tool for another.
+# Without a separate checksum seed, changing Boot's UUID can require
+# rewriting inode checksums. The first-boot adapter refuses such images.
+install_ids=0
+if (( ${#id_inventories[@]} )) &&
+  LC_ALL=C tune2fs -l "${loop}p2" | grep -E '^Filesystem features:.*[[:space:]]metadata_csum_seed([[:space:]]|$)' >/dev/null &&
+  grep -qx '# BEGIN Aurora per-install IDs' "$scratch/root/usr/lib/aurora/aurora-initrd-root"; then
+  install_ids=1
+  for inventory in "${id_inventories[@]}"; do
+    for tool in aurora-initrd-root tune2fs e2fsck btrfstune find rm; do
+      grep -Eq "(^|[ /])$tool\$" "$inventory" || install_ids=0
+    done
+  done
+fi
+# END per-install IDs
+btrfs filesystem sync "$scratch/root"
 sync
 # Unmount the filesystems before copying their final byte identities.
 for path in dev proc sys run boot/efi boot ''; do
@@ -202,7 +248,7 @@ for path in dev proc sys run boot/efi boot ''; do
 done
 dd if="${loop}p2" of="$output/boot.img" bs=4M conv=sparse status=none
 dd if="${loop}p3" of="$output/root.img" bs=4M conv=sparse status=none
-python3 - "$output" "$profile" "$root_uuid" "$boot_uuid" "$efi_uuid" "$(blockdev --getsize64 "${loop}p1")" "$distribution" <<'PY'
+python3 - "$output" "$profile" "$root_uuid" "$boot_uuid" "$efi_uuid" "$(blockdev --getsize64 "${loop}p1")" "$distribution" "$install_ids" <<'PY'
 import hashlib,json,sys
 from pathlib import Path
 out=Path(sys.argv[1]); profile=sys.argv[2]
@@ -212,8 +258,10 @@ for name in ('boot.img','root.img'):
  with path.open('rb') as stream: digest=hashlib.file_digest(stream,'sha256').hexdigest()
  images[name]={'bytes':path.stat().st_size,'sha256':digest}
 (out/'image.json').write_text(json.dumps({'schema':1,'installation_profile':profile,
- 'layout_kind':{'fedora':'fedora','arch':'alarm','debian':'debian'}[sys.argv[7]]+'-btrfs-v1',
+ 'layout_kind':{'fedora':'fedora','arch':'alarm','debian':'debian','ubuntu':'ubuntu'}[sys.argv[7]]+'-btrfs-v1',
  'root_uuid':sys.argv[3],'boot_uuid':sys.argv[4],'efi_uuid':sys.argv[5],
  'efi_volume_id':sys.argv[5].replace('-',''),'efi_bytes':int(sys.argv[6]),
- 'root_subvolume':'root','home_subvolume':'home','images':images},indent=2)+'\n')
+ 'root_subvolume':'root','home_subvolume':'home','images':images,
+ # 1: the first boot applies aurora/install-ids (per-install filesystem IDs).
+ 'install_ids':int(sys.argv[8]) if len(sys.argv)>8 else 0},indent=2)+'\n')
 PY

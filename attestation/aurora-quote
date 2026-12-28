@@ -1,0 +1,73 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""Submit a fresh TPM2 quote from an enrolled lab device."""
+import argparse
+import base64
+import http.client
+import json
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+
+def post(path, body=b""):
+    # Use the loopback listener or an authenticated forward to the lab verifier.
+    conn = http.client.HTTPConnection("127.0.0.1", 8099, timeout=10)
+    try:
+        conn.request("POST", path, body, {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise SystemExit("REJECT or unavailable verifier")
+        return json.loads(response.read(4096))
+    finally:
+        conn.close()
+
+
+def selection(challenge, ima, pcr11):
+    if challenge.get("ima") is not ima or challenge.get("pcr11", False) is not pcr11:
+        raise SystemExit("different measurement profile")
+    return "sha256:0,1,2,3,4,5,6,7,9," + ("10," if ima else "") + ("11," if pcr11 else "") + "12,14"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("ak", type=Path, help="enrolled tpm2-tools AK context")
+    parser.add_argument("--ima", action="store_true", help="include the private SHA-256 IMA log and PCR10")
+    parser.add_argument("--pcr11", action="store_true", help="require the combined v2 UKI profile")
+    args = parser.parse_args()
+    if args.pcr11 and not args.ima:
+        parser.error("--pcr11 requires --ima")
+    log = Path("/sys/kernel/security/tpm0/binary_bios_measurements")
+    if not log.is_file() or not Path("/dev/tpmrm0").is_char_device():
+        raise SystemExit("TPM or firmware log unavailable")
+    challenge = post("/challenge")
+    pcrs = selection(challenge, args.ima, args.pcr11)
+    nonce = challenge["nonce"]
+    if not re.fullmatch("[0-9a-f]{64}", nonce):
+        raise SystemExit("invalid challenge")
+    with tempfile.TemporaryDirectory(dir="/run") as tmp:
+        msg, sig = Path(tmp)/"quote.msg", Path(tmp)/"quote.sig"
+        subprocess.run(["/usr/bin/tpm2_quote", "-T", "device:/dev/tpmrm0",
+                        "-c", str(args.ak.resolve(strict=True)), "-q", nonce,
+                        "-l", pcrs,
+                        "-g", "sha256", "-m", msg, "-s", sig],
+                       stdout=subprocess.DEVNULL, check=True, timeout=20)
+        body = {key: base64.b64encode(path.read_bytes()).decode("ascii")
+                for key, path in (("msg", msg), ("sig", sig), ("log", log))}
+    if args.ima:
+        with open("/sys/kernel/security/ima/binary_runtime_measurements_sha256", "rb") as src:
+            ima = src.read(2 << 20)
+        if len(ima) == 2 << 20:
+            raise SystemExit("IMA log exceeds lab limit")
+        body["ima"] = base64.b64encode(ima).decode()
+    result = post("/quote", json.dumps(dict(body, nonce=nonce)).encode())
+    if result.get("verdict") != "ACCEPT" or result.get("release") != challenge["release"]:
+        raise SystemExit("REJECT")
+    if args.pcr11 and result.get("profile") != "https://aurorasilicon.org/attestation/lab/combined-ima/2":
+        raise SystemExit("different verdict profile")
+    print("ACCEPT (pinned lab profile only)")
+
+
+if __name__ == "__main__":
+    main()

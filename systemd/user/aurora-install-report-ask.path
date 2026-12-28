@@ -1,0 +1,12 @@
+[Unit]
+Description=Ask the owner once whether to share the first-boot report
+# aurora-install-report.service puts the report here only when the installer
+# didn't ask. Only the owner can see the file.
+PartOf=graphical-session.target
+
+[Path]
+PathExists=/run/aurora-install-report/report
+Unit=aurora-install-report-ask.service
+
+[Install]
+WantedBy=graphical-session.target

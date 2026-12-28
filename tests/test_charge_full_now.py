@@ -640,6 +640,31 @@ class Busctl(unittest.TestCase):
         self.assertEqual(cf.find_battery(bus), (None, None))
         self.assertFalse(bus.enable_threshold(BAT, True))
 
+    def test_restore_no_wait_skips_settle(self):
+        with tempfile.TemporaryDirectory() as t:
+            marker = Path(t) / 'active'
+            marker.write_text(json.dumps({'path': BAT}))
+            waits = []
+
+            class FakeBus:
+                def watch(self): pass
+                def close(self): pass
+                def devices(self): return []
+                def wait(self, timeout): waits.append(timeout)
+
+            orig_marker = cf.MARKER
+            orig_bus = cf.UPowerBus
+            try:
+                cf.MARKER = str(marker)
+                cf.UPowerBus = FakeBus
+                rc = cf.main(['aurora-charge-full-now', 'restore', '--no-wait'])
+            finally:
+                cf.MARKER = orig_marker
+                cf.UPowerBus = orig_bus
+            self.assertEqual(rc, 1)
+            self.assertEqual(waits, [])
+            self.assertTrue(marker.exists())
+
 
 class Install(unittest.TestCase):
     def test_staged(self):
@@ -650,7 +675,8 @@ class Install(unittest.TestCase):
             self.assertTrue(cli.is_file() and os.access(cli, os.X_OK))
             unit = (staged / 'usr/lib/systemd/system/aurora-charge-full-now.service').read_text()
             self.assertIn('ExecStart=/usr/bin/aurora-charge-full-now run', unit)
-            self.assertIn('ExecStopPost=/usr/bin/aurora-charge-full-now restore', unit)
+            self.assertIn('ExecStopPost=/usr/bin/aurora-charge-full-now restore --no-wait', unit)
+            self.assertIn('TimeoutStopSec=15', unit)
             self.assertIn('StateDirectory=aurora/charge-full-now', unit)
             boot = (staged / 'usr/lib/systemd/system/aurora-charge-full-now-restore.service').read_text()
             self.assertIn('ConditionPathExists=%s' % cf.MARKER, boot)

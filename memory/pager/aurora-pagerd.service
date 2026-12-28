@@ -1,0 +1,43 @@
+[Unit]
+Description=Dynamic swapfile manager and memory pressure controller
+Documentation=https://github.com/aurora-silicon/aurora-platform/blob/main/memory/pager/README.md
+After=local-fs.target swap.target
+# Prevent zram-generator from activating or resurrecting /dev/zram0 underneath
+# zswap (which causes zswap -> zram0 double-compression and swap write errors).
+Conflicts=dev-zram0.swap systemd-zram-setup@zram0.service
+DefaultDependencies=yes
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/aurora-pagerd daemon
+ExecReload=/usr/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+WatchdogSec=60
+
+# Never allow the pager daemon itself to be OOM-killed or reclaimed.
+OOMScoreAdjust=-1000
+MemoryMin=8M
+MemoryLow=16M
+LimitMEMLOCK=16M
+Nice=-10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
+
+RuntimeDirectory=aurora-pagerd
+RuntimeDirectoryMode=0755
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_IPC_LOCK CAP_DAC_OVERRIDE CAP_SYS_RESOURCE CAP_FOWNER CAP_MKNOD
+
+[Install]
+WantedBy=multi-user.target

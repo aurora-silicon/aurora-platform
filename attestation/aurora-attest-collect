@@ -1,0 +1,983 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""Linux-native Aurora attestation evidence collector (monitor v1 + SEP syskeys/pnon/CSR).
+
+Collects read-only platform security posture, /dev/sep-key system-key public keys
+and certification requests (oskgp / oskc2), /dev/sep-pnon read-only boot-policy
+queries (blessed digest 0x0E, OIC 0x26, booted LocalPolicy 0x36),
+/dev/sep-attest oska(DAK) and measured boot log evidence, and
+/dev/aurora-attest monitor-bound v1 attestation bundles (TPMS_ATTEST +
+TPMT_SIGNATURE + device attestation DER) without requiring another OS installation.
+
+Raw device certificates, attestation blobs, and per-device key digests are omitted
+from default JSON output unless --include-blobs is explicitly passed.
+"""
+
+import argparse
+import base64
+import ctypes
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+
+# ---- Linux generic ioctl encoding ----
+
+_IOC_NRBITS = 8
+_IOC_TYPEBITS = 8
+_IOC_SIZEBITS = 14
+_IOC_NRSHIFT = 0
+_IOC_TYPESHIFT = _IOC_NRSHIFT + _IOC_NRBITS
+_IOC_SIZESHIFT = _IOC_TYPESHIFT + _IOC_TYPEBITS
+_IOC_DIRSHIFT = _IOC_SIZESHIFT + _IOC_SIZEBITS
+_IOC_WRITE = 1
+_IOC_READ = 2
+
+
+def _ior(magic: int, nr: int, size: int) -> int:
+    return (_IOC_READ << _IOC_DIRSHIFT) | (magic << _IOC_TYPESHIFT) | nr | (size << _IOC_SIZESHIFT)
+
+
+def _iowr(magic: int, nr: int, size: int) -> int:
+    return (
+        ((_IOC_READ | _IOC_WRITE) << _IOC_DIRSHIFT)
+        | (magic << _IOC_TYPESHIFT)
+        | nr
+        | (size << _IOC_SIZESHIFT)
+    )
+
+
+# ---- /dev/aurora-attest ABI (monitor binding v1, magic 0xB9) ----
+
+AURORA_ATTEST_ABI_VERSION = 1
+AURORA_ATTEST_NONCE_LEN = 32
+AURORA_ATTEST_TPMS_MAX = 512
+AURORA_ATTEST_SIG_MAX = 72
+AURORA_ATTEST_DEVICE_MAX = 65536
+AURORA_ATTEST_AK_SPKI_MAX = 256
+AURORA_ATTEST_INFO_F_AK_SPKI = 1 << 0
+AURORA_ATTEST_BUNDLE_HDR = 12
+AURORA_ATTEST_BUNDLE_MAX = (
+    AURORA_ATTEST_BUNDLE_HDR + AURORA_ATTEST_TPMS_MAX + AURORA_ATTEST_SIG_MAX + AURORA_ATTEST_DEVICE_MAX
+)
+AURORA_ATTEST_DOMAIN = b"Aurora/EL2/AK-Binding/v1\x00"
+AURORA_ATTEST_PCR_SELECT = bytes.fromhex("00000001000b03ff5e00")
+AURORA_ATTEST_AK_SPKI_LEN = 91
+AURORA_ATTEST_PCR_COUNT = 13
+
+
+class AuroraAttestInfo(ctypes.Structure):
+    _fields_ = [
+        ("version", ctypes.c_uint32),
+        ("page_size", ctypes.c_uint32),
+        ("max_bundle", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+    ]
+
+
+class AuroraAttestReq(ctypes.Structure):
+    _fields_ = [
+        ("flags", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("nonce", ctypes.c_uint8 * AURORA_ATTEST_NONCE_LEN),
+        ("tpms_ptr", ctypes.c_uint64),
+        ("tpms_cap", ctypes.c_uint32),
+        ("tpms_len", ctypes.c_uint32),
+        ("sig_ptr", ctypes.c_uint64),
+        ("sig_cap", ctypes.c_uint32),
+        ("sig_len", ctypes.c_uint32),
+        ("device_ptr", ctypes.c_uint64),
+        ("device_cap", ctypes.c_uint32),
+        ("device_len", ctypes.c_uint32),
+        ("ak_spki_ptr", ctypes.c_uint64),
+        ("ak_spki_cap", ctypes.c_uint32),
+        ("ak_spki_len", ctypes.c_uint32),
+    ]
+
+
+AURORA_ATTEST_IOC_MAGIC = 0xB9
+AURORA_ATTEST_IOC_INFO = _ior(AURORA_ATTEST_IOC_MAGIC, 0x01, ctypes.sizeof(AuroraAttestInfo))
+AURORA_ATTEST_IOC_COLLECT = _iowr(AURORA_ATTEST_IOC_MAGIC, 0x02, ctypes.sizeof(AuroraAttestReq))
+
+# ---- /dev/sep-key ABI (magic 0xB1, read-only syskey queries) ----
+
+SEP_KEY_IOC_MAGIC = 0xB1
+SEP_KEY_FEATURE_ATTEST = 0x40
+SEP_KEY_FEATURE_SYSKEY_INFO = 0x80
+SEP_KEY_SYSKEY_PUB_MAX = 128
+SEP_KEY_SALT_MAX = 64
+SEP_KEY_SYSKEY_CERT_MAX = 16256
+
+SYSKEY_SPECS = (
+    ("SIK", 1, 1, 97),
+    ("UIK", 2, 2, 65),
+    ("OIK", 6, 2, 97),
+    ("DAK", 9, 2, 97),
+    ("SDAK", 10, 2, 97),
+)
+
+
+class SepKeyInfo(ctypes.Structure):
+    _fields_ = [
+        ("version", ctypes.c_uint32),
+        ("flags_supported", ctypes.c_uint32),
+        ("handle_max", ctypes.c_uint32),
+        ("features", ctypes.c_uint32),
+    ]
+
+
+class SepSyskeyPub(ctypes.Structure):
+    _fields_ = [
+        ("flags", ctypes.c_uint32),
+        ("system_key_type", ctypes.c_uint32),
+        ("system_key_gen", ctypes.c_uint32),
+        ("pub_len", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 2),
+        ("public_key", ctypes.c_uint8 * SEP_KEY_SYSKEY_PUB_MAX),
+    ]
+
+
+class SepSyskeyCert(ctypes.Structure):
+    _fields_ = [
+        ("flags", ctypes.c_uint32),
+        ("system_key_type", ctypes.c_uint32),
+        ("system_key_gen", ctypes.c_uint32),
+        ("salt_len", ctypes.c_uint32),
+        ("cert_len", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 3),
+        ("salt", ctypes.c_uint8 * SEP_KEY_SALT_MAX),
+        ("cert", ctypes.c_uint8 * SEP_KEY_SYSKEY_CERT_MAX),
+    ]
+
+
+SEP_KEY_IOC_INFO = _ior(SEP_KEY_IOC_MAGIC, 0x20, ctypes.sizeof(SepKeyInfo))
+SEP_KEY_IOC_SYSKEY_PUB = _iowr(SEP_KEY_IOC_MAGIC, 0x2C, ctypes.sizeof(SepSyskeyPub))
+SEP_KEY_IOC_SYSKEY_CERT = _iowr(SEP_KEY_IOC_MAGIC, 0x2D, ctypes.sizeof(SepSyskeyCert))
+
+# ---- /dev/sep-pnon ABI (magic 'P' = 0x50, read-only header-only queries) ----
+
+SEP_PNON_IOC_MAGIC = ord("P")
+SEP_PNON_REQ_SIG = b"hcPB"
+SEP_PNON_REP_SIG = b"hrPB"
+SEP_PNON_HEADER_LEN = 32
+SEP_PNON_OOL_CAP = 7 * 16384
+SEP_PNON_DIGEST_LEN = 48
+SEP_PNON_OIC_SLOT = 0x1000
+SEP_PNON_POLICY_SLOT = 0x4000
+
+SEP_PNON_OP_BLESSED_LOCAL = 0x0E
+SEP_PNON_OP_OIC = 0x26
+SEP_PNON_OP_BOOTED_POLICY = 0x36
+
+SEP_PNON_KIND_REPLY = 0
+SEP_PNON_KIND_REFUSED = 1
+SEP_PNON_KIND_NO_REPLY = 2
+SEP_PNON_KIND_MALFORMED = 3
+
+SEP_PNON_KIND_NAMES = {
+    SEP_PNON_KIND_REPLY: "reply",
+    SEP_PNON_KIND_REFUSED: "refused",
+    SEP_PNON_KIND_NO_REPLY: "no-reply",
+    SEP_PNON_KIND_MALFORMED: "malformed",
+}
+
+
+class SepPnonXfer(ctypes.Structure):
+    _fields_ = [
+        ("req_ptr", ctypes.c_uint64),
+        ("rep_ptr", ctypes.c_uint64),
+        ("req_len", ctypes.c_uint32),
+        ("rep_cap", ctypes.c_uint32),
+        ("kind", ctypes.c_uint32),
+        ("rep_len_or_status", ctypes.c_uint32),
+    ]
+
+
+SEP_PNON_IOC_XFER = _iowr(SEP_PNON_IOC_MAGIC, 1, ctypes.sizeof(SepPnonXfer))
+
+
+# ---- Monitor binding v1 pure helpers ----
+
+
+def compute_binding_d(nonce: bytes, ak_spki_der: bytes, pcr_composite: bytes) -> bytes:
+    """Compute v1 binding digest d = SHA-256(D || N || SHA-256(AK_SPKI) || P)."""
+    if len(nonce) != AURORA_ATTEST_NONCE_LEN or all(b == 0 for b in nonce):
+        raise ValueError("nonce must be 32 nonzero bytes")
+    if len(ak_spki_der) != AURORA_ATTEST_AK_SPKI_LEN:
+        raise ValueError("ak_spki_der must be exact 91-byte P-256 SubjectPublicKeyInfo DER")
+    if len(pcr_composite) != 32:
+        raise ValueError("pcr_composite must be 32-byte SHA-256 digest")
+    ak_hash = hashlib.sha256(ak_spki_der).digest()
+    return hashlib.sha256(AURORA_ATTEST_DOMAIN + nonce + ak_hash + pcr_composite).digest()
+
+
+def unpack_monitor_bundle(raw: bytes) -> tuple[bytes, bytes, bytes]:
+    """Unpack and strictly validate a monitor v1 3-part attestation bundle."""
+    if len(raw) < AURORA_ATTEST_BUNDLE_HDR or len(raw) > AURORA_ATTEST_BUNDLE_MAX:
+        raise ValueError(f"bundle length {len(raw)} out of bounds")
+    l1, l2, l3 = struct.unpack_from("<III", raw, 0)
+    if not (1 <= l1 <= AURORA_ATTEST_TPMS_MAX):
+        raise ValueError(f"invalid TPMS_ATTEST length {l1}")
+    if not (1 <= l2 <= AURORA_ATTEST_SIG_MAX):
+        raise ValueError(f"invalid TPMT_SIGNATURE length {l2}")
+    if not (1 <= l3 <= AURORA_ATTEST_DEVICE_MAX):
+        raise ValueError(f"invalid device attestation length {l3}")
+    if AURORA_ATTEST_BUNDLE_HDR + l1 + l2 + l3 != len(raw):
+        raise ValueError("bundle framing mismatch or trailing bytes")
+    off1 = AURORA_ATTEST_BUNDLE_HDR
+    off2 = off1 + l1
+    off3 = off2 + l2
+    return raw[off1:off2], raw[off2:off3], raw[off3 : off3 + l3]
+
+
+def parse_tpms_quote(tpms: bytes, expected_nonce: bytes | None = None) -> dict:
+    """Parse raw TPMS_ATTEST (no TPM2B prefix) and verify v1 quote structure."""
+    pos = 0
+    if len(tpms) < 10:
+        raise ValueError("truncated TPMS_ATTEST")
+    magic, att_type = struct.unpack_from(">IH", tpms, pos)
+    pos += 6
+    if magic != 0xFF544347 or att_type != 0x8018:
+        raise ValueError(f"unexpected TPMS_ATTEST header ({magic:#x}, {att_type:#x})")
+
+    if pos + 2 > len(tpms):
+        raise ValueError("truncated qualifiedSigner length")
+    qlen = struct.unpack_from(">H", tpms, pos)[0]
+    pos += 2 + qlen
+    if pos + 2 > len(tpms):
+        raise ValueError("truncated extraData length")
+
+    elen = struct.unpack_from(">H", tpms, pos)[0]
+    pos += 2
+    if elen != AURORA_ATTEST_NONCE_LEN or pos + elen > len(tpms):
+        raise ValueError(f"invalid extraData length {elen}")
+    extra_data = tpms[pos : pos + elen]
+    pos += elen
+    if expected_nonce is not None and extra_data != expected_nonce:
+        raise ValueError("TPMS_ATTEST extraData does not match challenge nonce")
+
+    if pos + 25 + len(AURORA_ATTEST_PCR_SELECT) + 34 != len(tpms):
+        raise ValueError("unexpected TPMS_ATTEST trailing length")
+    pos += 25  # clockInfo (17) + firmwareVersion (8)
+    sel = tpms[pos : pos + len(AURORA_ATTEST_PCR_SELECT)]
+    pos += len(AURORA_ATTEST_PCR_SELECT)
+    if sel != AURORA_ATTEST_PCR_SELECT:
+        raise ValueError(f"unexpected PCR selection {sel.hex()}")
+
+    dlen = struct.unpack_from(">H", tpms, pos)[0]
+    pos += 2
+    if dlen != 32:
+        raise ValueError(f"invalid pcrDigest length {dlen}")
+    pcr_digest = tpms[pos : pos + 32]
+    return {
+        "extra_data_hex": extra_data.hex(),
+        "pcr_select_hex": sel.hex(),
+        "pcr_digest_hex": pcr_digest.hex(),
+        "pcr_digest": pcr_digest,
+    }
+
+
+def validate_tpmt_ecdsa_sig(sig: bytes) -> dict:
+    """Validate TPMT_SIGNATURE framing for ECDSA-SHA256 (0x0018, 0x000b)."""
+    if len(sig) < 8 or len(sig) > AURORA_ATTEST_SIG_MAX:
+        raise ValueError(f"invalid TPMT_SIGNATURE length {len(sig)}")
+    sig_alg, hash_alg = struct.unpack_from(">HH", sig, 0)
+    if (sig_alg, hash_alg) != (0x0018, 0x000B):
+        raise ValueError(f"unexpected signature scheme ({sig_alg:#x}, {hash_alg:#x})")
+    pos = 4
+    r_len = struct.unpack_from(">H", sig, pos)[0]
+    pos += 2
+    if not (1 <= r_len <= 32) or pos + r_len + 2 > len(sig):
+        raise ValueError("invalid ECDSA r length")
+    pos += r_len
+    s_len = struct.unpack_from(">H", sig, pos)[0]
+    pos += 2
+    if not (1 <= s_len <= 32) or pos + s_len != len(sig):
+        raise ValueError("invalid ECDSA s length or trailing bytes")
+    return {"sig_alg": sig_alg, "hash_alg": hash_alg, "r_len": r_len, "s_len": s_len}
+
+
+def check_der_sequence_length(buf: bytes) -> int | None:
+    """Return total DER TLV length if buf starts with a canonical SEQUENCE (0x30)."""
+    if len(buf) < 2 or buf[0] != 0x30:
+        return None
+    b1 = buf[1]
+    if b1 < 0x80:
+        total = 2 + b1
+    else:
+        n = b1 & 0x7F
+        if n == 0 or n > 4 or len(buf) < 2 + n:
+            return None
+        length = int.from_bytes(buf[2 : 2 + n], "big")
+        if length < 0x80 or buf[2] == 0:
+            return None
+        total = 2 + n + length
+    return total if total == len(buf) else None
+
+
+def build_pnon_read_request(op: int) -> bytes:
+    """Build a 32-byte header-only hcPB request for a read-only /dev/sep-pnon op."""
+    if op not in (SEP_PNON_OP_BLESSED_LOCAL, SEP_PNON_OP_OIC, SEP_PNON_OP_BOOTED_POLICY):
+        raise ValueError(f"unsupported read-only sep-pnon op: 0x{op:02x}")
+    return struct.pack("<4sI24s", SEP_PNON_REQ_SIG, op, b"\x00" * 24)
+
+
+def parse_pnon_ok_reply(raw: bytes) -> bytes:
+    """Validate an hrPB reply header with status 0 and return the reply body."""
+    if len(raw) < SEP_PNON_HEADER_LEN:
+        raise ValueError(f"pnon reply too short ({len(raw)} bytes)")
+    if raw[:4] != SEP_PNON_REP_SIG:
+        raise ValueError("pnon reply missing hrPB signature")
+    status = struct.unpack_from("<I", raw, 4)[0]
+    if status != 0:
+        raise ValueError(f"pnon reply status {status} != 0")
+    return raw[SEP_PNON_HEADER_LEN:]
+
+
+def parse_pnon_blessed_digest(raw: bytes) -> bytes:
+    """Extract the 48-byte SHA-384 blessed LocalPolicy nonce digest from an 0x0E reply."""
+    body = parse_pnon_ok_reply(raw)
+    if len(body) != SEP_PNON_DIGEST_LEN:
+        raise ValueError(f"blessed digest body length {len(body)} != {SEP_PNON_DIGEST_LEN}")
+    return body
+
+
+def parse_pnon_oic(raw: bytes) -> bytes:
+    """Extract the DER Owner Identity Certificate payload from a 0x26 reply."""
+    body = parse_pnon_ok_reply(raw)
+    if len(body) < 2:
+        raise ValueError("OIC reply body too short")
+    n = struct.unpack_from("<H", body, 0)[0]
+    if n == 0 or n > SEP_PNON_OIC_SLOT or len(body) < 2 + n:
+        raise ValueError(f"invalid OIC length {n} (body {len(body)} bytes)")
+    return body[2 : 2 + n]
+
+
+def parse_pnon_booted_policy(raw: bytes) -> bytes:
+    """Extract the signed booted LocalPolicy IM4M payload from a 0x36 reply."""
+    body = parse_pnon_ok_reply(raw)
+    if len(body) < SEP_PNON_POLICY_SLOT + 2:
+        raise ValueError("booted LocalPolicy reply body too short")
+    n = struct.unpack_from("<H", body, SEP_PNON_POLICY_SLOT)[0]
+    if n == 0 or n > SEP_PNON_POLICY_SLOT:
+        raise ValueError(f"invalid booted LocalPolicy length {n}")
+    return body[:n]
+
+
+# ---- Device collectors ----
+
+
+def collect_monitor_attest(
+    nonce: bytes,
+    *,
+    dev_path: Path = Path("/dev/aurora-attest"),
+    ak_spki_der: bytes | None = None,
+    include_blobs: bool = False,
+    ioctl_fn=fcntl.ioctl,
+) -> dict:
+    """Collect a fresh challenge-bound v1 bundle from /dev/aurora-attest."""
+    if len(nonce) != AURORA_ATTEST_NONCE_LEN or all(b == 0 for b in nonce):
+        raise ValueError("challenge nonce must be 32 nonzero bytes")
+    if not dev_path.exists():
+        return {"available": False, "path": str(dev_path), "reason": "device-absent"}
+
+    try:
+        fd = os.open(str(dev_path), os.O_RDWR)
+    except OSError as exc:
+        reason = "device-absent" if exc.errno == errno.ENOENT else "open-failed"
+        return {
+            "available": False,
+            "path": str(dev_path),
+            "collected": False,
+            "reason": reason,
+            "errno": exc.errno,
+            "errno_name": errno.errorcode.get(exc.errno, str(exc.errno)),
+        }
+    try:
+        info = AuroraAttestInfo()
+        try:
+            ioctl_fn(fd, AURORA_ATTEST_IOC_INFO, info)
+        except OSError as exc:
+            return {
+                "available": True,
+                "path": str(dev_path),
+                "collected": False,
+                "reason": "info-failed",
+                "errno": exc.errno,
+                "errno_name": errno.errorcode.get(exc.errno, str(exc.errno)),
+            }
+        if info.version != AURORA_ATTEST_ABI_VERSION or (info.flags & ~AURORA_ATTEST_INFO_F_AK_SPKI) != 0:
+            raise RuntimeError(f"unsupported monitor ABI v{info.version} flags={info.flags:#x}")
+
+        tpms_buf = (ctypes.c_uint8 * AURORA_ATTEST_TPMS_MAX)()
+        sig_buf = (ctypes.c_uint8 * AURORA_ATTEST_SIG_MAX)()
+        dev_buf = (ctypes.c_uint8 * AURORA_ATTEST_DEVICE_MAX)()
+        ak_spki_buf = (ctypes.c_uint8 * AURORA_ATTEST_AK_SPKI_MAX)()
+
+        req = AuroraAttestReq()
+        for idx, b in enumerate(nonce):
+            req.nonce[idx] = b
+        req.tpms_ptr = ctypes.addressof(tpms_buf)
+        req.tpms_cap = AURORA_ATTEST_TPMS_MAX
+        req.sig_ptr = ctypes.addressof(sig_buf)
+        req.sig_cap = AURORA_ATTEST_SIG_MAX
+        req.device_ptr = ctypes.addressof(dev_buf)
+        req.device_cap = AURORA_ATTEST_DEVICE_MAX
+        req.ak_spki_ptr = ctypes.addressof(ak_spki_buf)
+        req.ak_spki_cap = AURORA_ATTEST_AK_SPKI_MAX
+
+        try:
+            ioctl_fn(fd, AURORA_ATTEST_IOC_COLLECT, req)
+        except OSError as exc:
+            return {
+                "available": True,
+                "path": str(dev_path),
+                "info": {
+                    "version": info.version,
+                    "page_size": info.page_size,
+                    "max_bundle": info.max_bundle,
+                },
+                "collected": False,
+                "errno": exc.errno,
+                "errno_name": errno.errorcode.get(exc.errno, str(exc.errno)),
+            }
+
+        if req.tpms_len > AURORA_ATTEST_TPMS_MAX:
+            raise ValueError(f"returned tpms_len {req.tpms_len} exceeds cap {AURORA_ATTEST_TPMS_MAX}")
+        if req.sig_len > AURORA_ATTEST_SIG_MAX:
+            raise ValueError(f"returned sig_len {req.sig_len} exceeds cap {AURORA_ATTEST_SIG_MAX}")
+        if req.device_len > AURORA_ATTEST_DEVICE_MAX:
+            raise ValueError(
+                f"returned device_len {req.device_len} exceeds cap {AURORA_ATTEST_DEVICE_MAX}"
+            )
+        if req.ak_spki_len > AURORA_ATTEST_AK_SPKI_MAX:
+            raise ValueError(
+                f"returned ak_spki_len {req.ak_spki_len} exceeds cap {AURORA_ATTEST_AK_SPKI_MAX}"
+            )
+        tpms = bytes(tpms_buf[: req.tpms_len])
+        sig = bytes(sig_buf[: req.sig_len])
+        dev_cert = bytes(dev_buf[: req.device_len])
+        ak_spki = bytes(ak_spki_buf[: req.ak_spki_len])
+
+        parsed_quote = parse_tpms_quote(tpms, expected_nonce=nonce)
+        parsed_sig = validate_tpmt_ecdsa_sig(sig)
+        out = {
+            "available": True,
+            "path": str(dev_path),
+            "info": {
+                "version": info.version,
+                "page_size": info.page_size,
+                "max_bundle": info.max_bundle,
+                "flags": info.flags,
+            },
+            "collected": True,
+            "tpms_len": len(tpms),
+            "sig_len": len(sig),
+            "device_cert_len": len(dev_cert),
+            "device_cert_der_valid": check_der_sequence_length(dev_cert) is not None,
+            "pcr_select": parsed_quote["pcr_select_hex"],
+            "pcr_digest": parsed_quote["pcr_digest_hex"],
+            "sig_scheme": parsed_sig,
+        }
+        effective_ak_spki = ak_spki_der if ak_spki_der is not None else (ak_spki if ak_spki else None)
+        if ak_spki:
+            out["ak_spki_len"] = len(ak_spki)
+            out["ak_spki_sha256"] = hashlib.sha256(ak_spki).hexdigest()
+        if effective_ak_spki is not None:
+            out["binding_d"] = compute_binding_d(
+                nonce, effective_ak_spki, parsed_quote["pcr_digest"]
+            ).hex()
+        if include_blobs:
+            out["tpms_b64"] = base64.b64encode(tpms).decode("ascii")
+            out["sig_b64"] = base64.b64encode(sig).decode("ascii")
+            out["device_cert_b64"] = base64.b64encode(dev_cert).decode("ascii")
+            if ak_spki:
+                out["ak_spki_b64"] = base64.b64encode(ak_spki).decode("ascii")
+        return out
+    finally:
+        os.close(fd)
+
+
+# /dev/sep-attest ABI 1 (linux/apple_sep_attest.h). No raw SKS requests.
+_SEP_INFO = struct.Struct("<7I16sI48s")
+_SEP_DAK = struct.Struct("<QII48s")
+_SEP_READ = struct.Struct("<QII")
+ATTEST_INFO_CMD = _ior(ord("A"), 0, _SEP_INFO.size)
+ATTEST_OSKA_DAK_CMD = _iowr(ord("A"), 1, _SEP_DAK.size)
+ATTEST_PNON_RO_CMD = _iowr(ord("A"), 2, _SEP_READ.size)
+ATTEST_MBL_READ_CMD = _iowr(ord("A"), 3, _SEP_READ.size)
+_CSR_UUID = bytes.fromhex("ebf955d9c5655d26a59babedaafdcc7f")
+_MAX_LOG_BYTES = 1024 * 1024
+
+
+def _attest_read(fd, ioctl_fn, command: int, selector: int, capacity: int) -> bytes:
+    buf = ctypes.create_string_buffer(capacity)
+    req = bytearray(_SEP_READ.pack(ctypes.addressof(buf), capacity, selector))
+    ioctl_fn(fd, command, req)
+    length = _SEP_READ.unpack(req)[1]
+    if length > capacity:
+        raise ValueError("SEP read exceeded capacity")
+    return buf[:length]
+
+
+def _valid_csr_nonce(nonce: bytes) -> bool:
+    return 16 <= len(nonce) <= 32 and any(nonce)
+
+
+def collect_sep_csr(
+    nonce: bytes,
+    *,
+    root: Path = Path("/"),
+    include_blobs: bool = False,
+    ioctl_fn=fcntl.ioctl,
+) -> dict:
+    """Collect evidence only. Authentication and replay belong to the remote verifier."""
+    dev = root / "dev/sep-attest"
+    out = {"available": False, "path": str(dev), "collected": False}
+    if not _valid_csr_nonce(nonce):
+        return dict(out, reason="invalid-nonce")
+    try:
+        fd = os.open(dev, os.O_RDONLY)
+    except OSError as exc:
+        reason = "device-absent" if exc.errno == errno.ENOENT else "open-failed"
+        return dict(out, reason=reason, errno=exc.errno)
+    out["available"] = True
+    try:
+        operation = "info"
+        info = bytearray(_SEP_INFO.size)
+        ioctl_fn(fd, ATTEST_INFO_CMD, info)
+        version, sks, pnon, refkey, handoff, locked, size, uuid, flags, digest = _SEP_INFO.unpack(info)
+        if version != 1:
+            return dict(out, reason="unsupported-abi")
+        if not handoff or not size:
+            return dict(out, reason="handoff-absent")
+        if not sks or not refkey:
+            return dict(out, reason="machine-key-unavailable")
+        if uuid != _CSR_UUID or flags > 255:
+            return dict(out, reason="invalid-slot")
+        # ABI 1 reports both write-once RO and locked ratchets as locked.
+        if flags not in (0x00, 0x06) or locked != 1:
+            return dict(out, reason="unlocked-slot")
+        if not 216 <= size <= _MAX_LOG_BYTES or (size - 88) % 128:
+            return dict(out, reason="invalid-log-size")
+
+        operation = "measured-boot-log"
+        paths = list((root / "sys/bus/platform/devices").glob("*/measured_boot_log"))
+        if len(paths) > 1:
+            return dict(out, reason="ambiguous-log")
+        # Read one extra byte so a longer kernel log cannot be silently truncated.
+        log = _attest_read(fd, ioctl_fn, ATTEST_MBL_READ_CMD, 0, size + 1)
+        if paths:
+            with paths[0].open("rb") as stream:
+                if stream.read(size + 1) != log:
+                    return dict(out, reason="log-info-mismatch")
+        header = struct.pack("<8sIIII16s48s", b"AURMBL01", 1, (size - 88) // 128, flags, size, uuid, digest)
+        if len(log) != size or not log.startswith(header):
+            return dict(out, reason="log-info-mismatch")
+
+        policy = None
+        if pnon:
+            operation = "pnon-booted-policy"
+            reply = _attest_read(fd, ioctl_fn, ATTEST_PNON_RO_CMD, SEP_PNON_OP_BOOTED_POLICY, SEP_PNON_OOL_CAP)
+            policy = parse_pnon_booted_policy(reply)
+
+        operation = "oska-dak"
+        buf = ctypes.create_string_buffer(AURORA_ATTEST_DEVICE_MAX)
+        req = bytearray(_SEP_DAK.pack(ctypes.addressof(buf), len(buf), len(nonce), nonce))
+        ioctl_fn(fd, ATTEST_OSKA_DAK_CMD, req)
+        length = _SEP_DAK.unpack(req)[1]
+        if not 2 < length <= len(buf) or check_der_sequence_length(buf[:length]) is None:
+            return dict(out, reason="invalid-oska-response")
+        out.update(collected=True, version=version, slot_flags=flags, oska_dak_len=length,
+                   measured_boot_log_len=size)
+        if policy is not None:
+            out["booted_local_policy_len"] = len(policy)
+            if include_blobs:
+                out["booted_local_policy_b64"] = base64.b64encode(policy).decode("ascii")
+        if include_blobs:
+            out["oska_dak_b64"] = base64.b64encode(buf[:length]).decode("ascii")
+            out["measured_boot_log_b64"] = base64.b64encode(log).decode("ascii")
+        return out
+    except ValueError:
+        return dict(out, reason=f"invalid-{operation}-response")
+    except OSError as exc:
+        return dict(out, reason=f"{operation}-failed", errno=exc.errno)
+    finally:
+        os.close(fd)
+
+
+def collect_sep_syskeys(
+    *,
+    dev_path: Path = Path("/dev/sep-key"),
+    cert_salt: bytes | None = None,
+    include_certs: bool = False,
+    include_blobs: bool = False,
+    ioctl_fn=fcntl.ioctl,
+) -> dict:
+    """Collect read-only system-key public keys and optional oskc2 blobs from /dev/sep-key."""
+    if cert_salt is not None and len(cert_salt) > SEP_KEY_SALT_MAX:
+        raise ValueError(f"salt length {len(cert_salt)} exceeds {SEP_KEY_SALT_MAX}")
+    if not dev_path.exists():
+        return {"available": False, "path": str(dev_path), "reason": "device-absent"}
+
+    try:
+        fd = os.open(str(dev_path), os.O_RDWR)
+    except OSError as exc:
+        reason = "device-absent" if exc.errno == errno.ENOENT else "open-failed"
+        return {
+            "available": False,
+            "path": str(dev_path),
+            "reason": reason,
+            "errno": exc.errno,
+            "errno_name": errno.errorcode.get(exc.errno, str(exc.errno)),
+        }
+    try:
+        info = SepKeyInfo()
+        try:
+            ioctl_fn(fd, SEP_KEY_IOC_INFO, info)
+        except OSError as exc:
+            return {
+                "available": True,
+                "path": str(dev_path),
+                "reason": "info-failed",
+                "errno": exc.errno,
+                "errno_name": errno.errorcode.get(exc.errno, str(exc.errno)),
+            }
+        has_syskey = bool(info.features & SEP_KEY_FEATURE_SYSKEY_INFO)
+        res = {
+            "available": True,
+            "path": str(dev_path),
+            "version": info.version,
+            "features": f"0x{info.features:x}",
+            "has_attest": bool(info.features & SEP_KEY_FEATURE_ATTEST),
+            "has_syskey_info": has_syskey,
+            "public_keys": {},
+        }
+        if not has_syskey:
+            return res
+
+        for name, skt, skg, exp_len in SYSKEY_SPECS:
+            req = SepSyskeyPub()
+            req.system_key_type = skt
+            req.system_key_gen = skg
+            try:
+                ioctl_fn(fd, SEP_KEY_IOC_SYSKEY_PUB, req)
+                if req.pub_len > SEP_KEY_SYSKEY_PUB_MAX:
+                    raise ValueError(
+                        f"returned pub_len {req.pub_len} exceeds cap {SEP_KEY_SYSKEY_PUB_MAX}"
+                    )
+                raw = bytes(req.public_key[: req.pub_len])
+                entry = {
+                    "skt": skt,
+                    "skg": skg,
+                    "len": len(raw),
+                    "expected_len": exp_len,
+                    "uncompressed_ec": bool(raw) and raw[0] == 0x04 and len(raw) == exp_len,
+                }
+                if include_blobs:
+                    entry["sha256"] = hashlib.sha256(raw).hexdigest()
+                    entry["public_key_b64"] = base64.b64encode(raw).decode("ascii")
+                res["public_keys"][name] = entry
+            except OSError as exc:
+                res["public_keys"][name] = {
+                    "skt": skt,
+                    "skg": skg,
+                    "errno": exc.errno,
+                    "errno_name": errno.errorcode.get(exc.errno, str(exc.errno)),
+                }
+
+        if include_certs:
+            res["cert_requests"] = {}
+            salt = cert_salt or b""
+            for name, skt, skg, _ in SYSKEY_SPECS:
+                creq = SepSyskeyCert()
+                creq.system_key_type = skt
+                creq.system_key_gen = skg
+                creq.salt_len = len(salt)
+                for idx, b in enumerate(salt):
+                    creq.salt[idx] = b
+                try:
+                    ioctl_fn(fd, SEP_KEY_IOC_SYSKEY_CERT, creq)
+                    if creq.cert_len > SEP_KEY_SYSKEY_CERT_MAX:
+                        raise ValueError(
+                            f"returned cert_len {creq.cert_len} exceeds cap {SEP_KEY_SYSKEY_CERT_MAX}"
+                        )
+                    raw = bytes(creq.cert[: creq.cert_len])
+                    entry = {
+                        "skt": skt,
+                        "skg": skg,
+                        "len": len(raw),
+                        "der_sequence_valid": check_der_sequence_length(raw) is not None,
+                    }
+                    if include_blobs:
+                        entry["sha256"] = hashlib.sha256(raw).hexdigest()
+                        entry["cert_b64"] = base64.b64encode(raw).decode("ascii")
+                    res["cert_requests"][name] = entry
+                except OSError as exc:
+                    res["cert_requests"][name] = {
+                        "skt": skt,
+                        "skg": skg,
+                        "errno": exc.errno,
+                        "errno_name": errno.errorcode.get(exc.errno, str(exc.errno)),
+                    }
+        return res
+    finally:
+        os.close(fd)
+
+
+def collect_sep_pnon(
+    *,
+    dev_path: Path = Path("/dev/sep-pnon"),
+    include_blobs: bool = False,
+    ioctl_fn=fcntl.ioctl,
+) -> dict:
+    """Collect read-only blessed digest (0x0E), OIC (0x26), and booted LocalPolicy (0x36)."""
+    if not dev_path.exists():
+        return {"available": False, "path": str(dev_path), "reason": "device-absent"}
+
+    try:
+        fd = os.open(str(dev_path), os.O_RDWR)
+    except OSError as exc:
+        reason = "device-absent" if exc.errno == errno.ENOENT else "open-failed"
+        return {
+            "available": False,
+            "path": str(dev_path),
+            "reason": reason,
+            "errno": exc.errno,
+            "errno_name": errno.errorcode.get(exc.errno, str(exc.errno)),
+        }
+
+    queries = (
+        ("blessed_local", SEP_PNON_OP_BLESSED_LOCAL, parse_pnon_blessed_digest, False, "digest_hex"),
+        ("oic", SEP_PNON_OP_OIC, parse_pnon_oic, True, "oic_der_b64"),
+        ("booted_local_policy", SEP_PNON_OP_BOOTED_POLICY, parse_pnon_booted_policy, True, "policy_im4m_b64"),
+    )
+
+    try:
+        res: dict = {
+            "available": True,
+            "path": str(dev_path),
+            "queries": {},
+        }
+        for name, op, parser_fn, check_der, blob_key in queries:
+            req_bytes = build_pnon_read_request(op)
+            req_buf = (ctypes.c_uint8 * SEP_PNON_HEADER_LEN)(*req_bytes)
+            rep_buf = (ctypes.c_uint8 * SEP_PNON_OOL_CAP)()
+            xfer = SepPnonXfer(
+                req_ptr=ctypes.addressof(req_buf),
+                rep_ptr=ctypes.addressof(rep_buf),
+                req_len=SEP_PNON_HEADER_LEN,
+                rep_cap=SEP_PNON_OOL_CAP,
+                kind=0,
+                rep_len_or_status=0,
+            )
+            try:
+                ioctl_fn(fd, SEP_PNON_IOC_XFER, xfer)
+            except OSError as exc:
+                res["queries"][name] = {
+                    "op": op,
+                    "ok": False,
+                    "errno": exc.errno,
+                    "errno_name": errno.errorcode.get(exc.errno, str(exc.errno)),
+                }
+                continue
+
+            if xfer.kind != SEP_PNON_KIND_REPLY:
+                res["queries"][name] = {
+                    "op": op,
+                    "ok": False,
+                    "kind": xfer.kind,
+                    "kind_name": SEP_PNON_KIND_NAMES.get(xfer.kind, "unknown"),
+                    "status": xfer.rep_len_or_status,
+                }
+                continue
+
+            if xfer.rep_len_or_status > SEP_PNON_OOL_CAP:
+                raise ValueError(
+                    f"returned pnon reply_len {xfer.rep_len_or_status} exceeds cap {SEP_PNON_OOL_CAP}"
+                )
+            raw_reply = bytes(rep_buf[: xfer.rep_len_or_status])
+            try:
+                payload = parser_fn(raw_reply)
+            except ValueError as exc:
+                res["queries"][name] = {
+                    "op": op,
+                    "ok": False,
+                    "reason": "parse-failed",
+                    "detail": str(exc),
+                }
+                continue
+
+            entry: dict = {
+                "op": op,
+                "ok": True,
+                "len": len(payload),
+            }
+            if check_der:
+                entry["der_sequence_valid"] = check_der_sequence_length(payload) is not None
+            if include_blobs:
+                entry["sha256"] = hashlib.sha256(payload).hexdigest()
+                if blob_key == "digest_hex":
+                    entry[blob_key] = payload.hex()
+                else:
+                    entry[blob_key] = base64.b64encode(payload).decode("ascii")
+            res["queries"][name] = entry
+        return res
+    finally:
+        os.close(fd)
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def collect_boot_posture(root: Path = Path("/")) -> dict:
+    """Read kernel security controls and /sys/firmware/aurora/boot_security."""
+    bs_dir = root / "sys/firmware/aurora/boot_security"
+    boot_sec = {}
+    if bs_dir.is_dir():
+        for name in ("stage1_flavour", "policy", "state", "uefi_secure_boot", "lockdown", "advisory", "lp_coih"):
+            val = _read_text(bs_dir / name)
+            if val is not None:
+                boot_sec[name] = val
+        meas = _read_text(bs_dir / "measurements")
+        if meas is not None:
+            boot_sec["measurement_lines"] = len([ln for ln in meas.splitlines() if ln.strip()])
+
+    lsm_raw = _read_text(root / "sys/kernel/security/lsm") or ""
+    lsm_list = [x for x in lsm_raw.split(",") if x]
+    lockdown_raw = _read_text(root / "sys/kernel/security/lockdown") or ""
+    lockdown_mode = "unknown"
+    for tok in lockdown_raw.split():
+        if tok.startswith("[") and tok.endswith("]"):
+            lockdown_mode = tok[1:-1]
+            break
+    kexec_disabled = _read_text(root / "proc/sys/kernel/kexec_load_disabled") == "1"
+    mod_sig_enforce = _read_text(root / "sys/module/module/parameters/sig_enforce") in ("Y", "1")
+    tpm_log_present = (root / "sys/kernel/security/tpm0/binary_bios_measurements").is_file()
+    tpm_dev_present = (root / "dev/tpmrm0").exists()
+
+    enforcing_posture = (
+        ("bpf" in lsm_list)
+        and lockdown_mode in ("integrity", "confidentiality")
+        and kexec_disabled
+        and mod_sig_enforce
+        and boot_sec.get("stage1_flavour") == "secure"
+        and boot_sec.get("state") == "verified"
+        and boot_sec.get("uefi_secure_boot") == "enforcing"
+        and boot_sec.get("advisory") == "0"
+    )
+    return {
+        "boot_security": boot_sec,
+        "kernel": {
+            "bpf_lsm_active": "bpf" in lsm_list,
+            "lockdown_mode": lockdown_mode,
+            "kexec_load_disabled": kexec_disabled,
+            "module_sig_enforce": mod_sig_enforce,
+            "tpm_event_log_present": tpm_log_present,
+            "tpmrm0_present": tpm_dev_present,
+        },
+        "enforcing_posture_met": enforcing_posture,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path("/"), help="Alternate sysfs/procfs root for testing")
+    parser.add_argument("--nonce", help="Fresh hex challenge (monitor 32 bytes, SEP CSR 16..32 bytes)")
+    parser.add_argument("--cert-salt", help="Optional hex salt (<=64 B) for /dev/sep-key oskc2 cert requests")
+    parser.add_argument("--ak-spki", type=Path, help="Optional 91-byte DER P-256 AK SPKI to compute v1 binding d")
+    parser.add_argument("--monitor", action="store_true", help="Collect v1 bundle from /dev/aurora-attest")
+    parser.add_argument("--sep-csr", action="store_true", help="Collect oska(DAK), measured_boot_log and available booted policy")
+    parser.add_argument("--sep-syskeys", action="store_true", help="Collect read-only system-key info from /dev/sep-key")
+    parser.add_argument("--sep-certs", action="store_true", help="Also collect oskc2 certification blobs via /dev/sep-key")
+    parser.add_argument(
+        "--sep-pnon",
+        action="store_true",
+        help="Collect read-only blessed digest, OIC, and booted LocalPolicy from /dev/sep-pnon",
+    )
+    parser.add_argument("--include-blobs", action="store_true", help="Include base64 raw blobs and key digests in JSON output")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output (default)")
+    args = parser.parse_args(argv)
+
+    report = {
+        "schema": "aurora-attest-collect/1",
+        "posture": collect_boot_posture(args.root),
+    }
+    try:
+        nonce = bytes.fromhex(args.nonce or "")
+    except ValueError:
+        if not (args.monitor or args.sep_csr):
+            parser.error("invalid hex nonce")
+        nonce = b""
+
+    # One challenge must satisfy every requested collector before either runs.
+    if (args.monitor and (len(nonce) != AURORA_ATTEST_NONCE_LEN or not any(nonce))) or (
+        args.sep_csr and not _valid_csr_nonce(nonce)
+    ):
+        for requested, key in ((args.monitor, "monitor_attest"), (args.sep_csr, "sep_csr")):
+            if requested:
+                report[key] = {"available": False, "collected": False, "reason": "invalid-nonce"}
+        print(json.dumps(report, indent=2))
+        return 1
+
+    cert_salt = bytes.fromhex(args.cert_salt) if args.cert_salt else None
+    ak_spki = args.ak_spki.read_bytes() if args.ak_spki else None
+    rc = 0
+    if args.monitor:
+        mon = collect_monitor_attest(
+            nonce,
+            dev_path=args.root / "dev/aurora-attest",
+            ak_spki_der=ak_spki,
+            include_blobs=args.include_blobs,
+        )
+        report["monitor_attest"] = mon
+        if not mon.get("collected"):
+            rc = 1
+
+    if args.sep_csr:
+        csr = collect_sep_csr(nonce, root=args.root, include_blobs=args.include_blobs)
+        report["sep_csr"] = csr
+        if not csr["collected"]:
+            rc = 1
+
+    if args.sep_syskeys or args.sep_certs:
+        sk = collect_sep_syskeys(
+            dev_path=args.root / "dev/sep-key",
+            cert_salt=cert_salt,
+            include_certs=args.sep_certs,
+            include_blobs=args.include_blobs,
+        )
+        report["sep_syskeys"] = sk
+        if not sk.get("available") or not sk.get("has_syskey_info"):
+            rc = 1
+        elif args.sep_syskeys and not any("len" in v for v in sk.get("public_keys", {}).values()):
+            rc = 1
+        elif args.sep_certs and not any("len" in v for v in sk.get("cert_requests", {}).values()):
+            rc = 1
+
+    if args.sep_pnon:
+        pn = collect_sep_pnon(
+            dev_path=args.root / "dev/sep-pnon",
+            include_blobs=args.include_blobs,
+        )
+        report["sep_pnon"] = pn
+        queries = pn.get("queries", {})
+        if not pn.get("available") or not all(
+            queries.get(k, {}).get("ok") for k in ("blessed_local", "oic", "booted_local_policy")
+        ):
+            rc = 1
+
+    print(json.dumps(report, indent=2))
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

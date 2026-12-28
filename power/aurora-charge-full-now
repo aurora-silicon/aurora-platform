@@ -708,6 +708,9 @@ def main(argv):
     if cmd == 'arm' and len(rest) != 1:
         print(USAGE, file=sys.stderr)
         return 2
+    if cmd == 'restore' and rest and rest != ['--no-wait']:
+        print(USAGE, file=sys.stderr)
+        return 2
     if cmd == 'fire':
         return fire()
     bus = UPowerBus()
@@ -735,7 +738,7 @@ def main(argv):
             except Cancelled:           # cancelled before or after the wait loop
                 rc = restore(bus, MARKER, settle=0)
         else:
-            rc = restore(bus, MARKER)
+            rc = restore(bus, MARKER, settle=0 if '--no-wait' in rest else SETTLE)
     finally:
         bus.close()
     return rc

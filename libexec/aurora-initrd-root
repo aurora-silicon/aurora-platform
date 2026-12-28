@@ -33,21 +33,98 @@ while IFS='=' read -r key value; do
   esac
 done < "$layout"
 [[ $format == 1 && -n $BOOT_UUID && -n $AURORA_ROOT_UUID ]] || exit 1
-property=${AURORA_ESP_PROPERTY:-/sys/firmware/devicetree/base/chosen/aurora,efi-system-partition}
-# LEGACY-ASAHI(2027-02-28): aura builds before the rename write only the asahi, name.
-if [[ -z ${AURORA_ESP_PROPERTY:-} && ! -r $property ]]; then
-  property=/sys/firmware/devicetree/base/chosen/asahi,efi-system-partition
-fi
-[[ -r $property ]] || { echo 'Apple EFI partition handoff is missing' >&2; exit 1; }
-ESP_PARTUUID=$(tr -d '\000' < "$property")
-[[ $ESP_PARTUUID =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || exit 1
-udevadm settle
-ESP_DEVICE=/dev/disk/by-partuuid/$ESP_PARTUUID
-udevadm wait --timeout=60 "$ESP_DEVICE"
-ESP_UUID=$(blkid -c /dev/null -s UUID -o value "$ESP_DEVICE")
-[[ $ESP_UUID =~ ^[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}$ ]] || exit 1
+ESP_PARTUUID=""
+ESP_DEVICE=""
+AURORA_HANDOFF_PROBLEM=""
 
 omarchy_mac_encrypt_say() { printf 'aurora-root: %s\n' "$*"; }
+
+# BEGIN Aurora EFI partition handoff
+# Stage 1 hands the PARTUUID of the EFI partition it started from to the
+# kernel in /chosen. It names the disk this Mac booted from, and the
+# conversion pins every partition it writes to that disk. Some boot paths do
+# not set it: an older Stage 1 configuration, a one-shot or trial kboot, a
+# proxy kboot. Those still reach an installed root (aurora_root_main).
+aurora_esp_handoff() {
+  local property=${AURORA_ESP_PROPERTY:-/sys/firmware/devicetree/base/chosen/aurora,efi-system-partition}
+  local partuuid device uuid
+  # LEGACY-ASAHI(2027-02-28): aura builds before the rename write only the asahi, name.
+  if [[ -z ${AURORA_ESP_PROPERTY:-} && ! -r $property ]]; then
+    property=/sys/firmware/devicetree/base/chosen/asahi,efi-system-partition
+  fi
+  if [[ ! -r $property ]]; then
+    AURORA_HANDOFF_PROBLEM='the boot loader did not hand over the EFI partition (/chosen/aurora,efi-system-partition is missing)'
+    return 1
+  fi
+  partuuid=$(tr -d '\000' < "$property") || partuuid=""
+  if [[ ! $partuuid =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]]; then
+    AURORA_HANDOFF_PROBLEM='the EFI partition handoff in /chosen is not a partition UUID'
+    return 1
+  fi
+  device=/dev/disk/by-partuuid/$partuuid
+  if ! udevadm wait --timeout=60 "$device"; then
+    AURORA_HANDOFF_PROBLEM="the handed-over EFI partition $partuuid did not appear"
+    return 1
+  fi
+  uuid=$(blkid -c /dev/null -s UUID -o value "$device") || uuid=""
+  if [[ ! $uuid =~ ^[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}$ ]]; then
+    AURORA_HANDOFF_PROBLEM="the handed-over partition $partuuid is not a FAT EFI partition"
+    return 1
+  fi
+  ESP_PARTUUID=$partuuid
+  ESP_DEVICE=$device
+  ESP_UUID=$uuid
+}
+# END Aurora EFI partition handoff
+
+# BEGIN Aurora shared image IDs
+# Every image build has its own EFI partition serial, Boot UUID and Root UUID,
+# and the installer writes them unchanged. The same build installed twice on a
+# disk, or installed again beside an attempt that was never removed, leaves two
+# partitions with one ID, and /dev/disk/by-uuid then names either of them. This
+# unit could read the other installation's Boot and encrypt the other
+# installation's root, and fstab could mount the other /boot and ESP. Refuse
+# before anything is written or any state is trusted, and name the partitions.
+# Copies on other disks are left to the checks that pin Boot and root to the
+# boot disk. A btrfs root that `btrfs device add` spread over two partitions
+# shares its UUID too; only a copy also shares the device UUID (UUID_SUB).
+aurora_refuse_shared_ids() {
+  local disk=$1 esp_uuid=${2:-} part type uuid fstype sub
+  local -a esp=() boot=() problems=()
+  local -A root_count=() root_parts=()
+  [[ -n $disk ]] || return 0
+  while read -r part type; do
+    [[ $type == part ]] || continue
+    uuid=$(blkid -c /dev/null -s UUID -o value "$part" 2>/dev/null) || continue
+    fstype=$(blkid -c /dev/null -s TYPE -o value "$part" 2>/dev/null) || fstype=""
+    if [[ -n $esp_uuid && $fstype == vfat && ${uuid^^} == "${esp_uuid^^}" ]]; then
+      esp+=("$part")
+    elif [[ $uuid == "$BOOT_UUID" ]]; then
+      boot+=("$part")
+    elif [[ $fstype == btrfs && $uuid == "$AURORA_ROOT_UUID" ]]; then
+      sub=$(blkid -c /dev/null -s UUID_SUB -o value "$part" 2>/dev/null) || sub=""
+      sub=${sub:-none}
+      root_count[$sub]=$(( ${root_count[$sub]:-0} + 1 ))
+      root_parts[$sub]+="${root_parts[$sub]:+ }$part"
+    fi
+  done < <(lsblk -lnpo NAME,TYPE "/dev/$disk")
+  if (( ${#esp[@]} > 1 )); then
+    problems+=("EFI partition ID $esp_uuid (${esp[*]})")
+  fi
+  if (( ${#boot[@]} > 1 )); then
+    problems+=("Boot ID $BOOT_UUID (${boot[*]})")
+  fi
+  for sub in "${!root_count[@]}"; do
+    if [[ ${root_count[$sub]} -gt 1 ]]; then
+      problems+=("Root ID $AURORA_ROOT_UUID (${root_parts[$sub]})")
+    fi
+  done
+  (( ${#problems[@]} > 0 )) || return 0
+  local joined
+  joined=$(printf '%s; ' "${problems[@]}")
+  omarchy_mac_encrypt_fail "Partitions on /dev/$disk share this installation's ${joined%; }. The same Aurora image was installed twice on this disk, or an earlier installation attempt was not removed, so Aurora cannot tell which partitions belong to this installation, and it changed nothing. Start macOS, remove the installation or the partitions you don't need, then restart."
+}
+# END Aurora shared image IDs
 
 # BEGIN Aurora LUKS2 header geometry
 # The converter formats with cryptsetup's default 16 KiB LUKS2 metadata area.
@@ -94,13 +171,30 @@ aurora_splash_message() {
   printf '%s' "$text" > "$AURORA_SPLASH_MESSAGE" 2>/dev/null || true
 }
 
+# Retire the message aurora_splash_message showed, if any.
+aurora_splash_clear() {
+  local previous=''
+  previous=$(cat "$AURORA_SPLASH_MESSAGE" 2>/dev/null || true)
+  rm -f -- "$AURORA_SPLASH_MESSAGE" 2>/dev/null || true
+  [[ -n $previous ]] || return 0
+  omarchy_mac_encrypt_splash || return 0
+  plymouth hide-message --text="$previous" 2>/dev/null || true
+}
+
+# Every first-boot step that can take a while says so, under the spinner, so
+# nobody mistakes it for a hang and turns the Mac off in the middle of it.
+AURORA_KEEP_ON='Don'"'"'t turn off your Mac.'
+AURORA_ONCE='This takes a few minutes and happens only once.'
+AURORA_SETUP_MESSAGE="Finishing first-time setup... This can take a few minutes. $AURORA_KEEP_ON"
+
 omarchy_mac_encrypt_progress() {
   local percent=$1 text=${2:-}
   { printf '%s\n' "$percent" >"$PROGRESS_FILE"; } 2>/dev/null || true
   [[ -z $text ]] || AURORA_PROGRESS_LABEL=${text%...}
   omarchy_mac_encrypt_splash || return 0
   plymouth system-update --progress="$percent" 2>/dev/null || true
-  [[ -z ${AURORA_PROGRESS_LABEL:-} ]] || aurora_splash_message "$AURORA_PROGRESS_LABEL... $percent%"
+  [[ -z ${AURORA_PROGRESS_LABEL:-} ]] ||
+    aurora_splash_message "$AURORA_PROGRESS_LABEL... $percent%. $AURORA_ONCE $AURORA_KEEP_ON"
 }
 
 # cryptsetup --progress-json prints a JSON line about once a second. Never stop
@@ -128,6 +222,10 @@ omarchy_mac_encrypt_surface_failure() {
   local marker=${OMARCHY_MAC_ENCRYPT_FAILED_FILE:-/run/omarchy-mac-encrypt.failed}
   printf '%s\n' "$*" >"$marker" 2>/dev/null || true
   OMARCHY_MAC_ENCRYPT_SURFACED=1
+  # A failure ends in the initrd's emergency target, which quits the splash.
+  # The kernel log at KERN_CRIT still reaches the text console under "quiet",
+  # and the serial and network consoles.
+  { printf '<2>aurora-root: %s\n' "$*" >"${AURORA_KMSG:-/dev/kmsg}"; } 2>/dev/null || true
   if omarchy_mac_encrypt_splash; then
     aurora_splash_message "Aurora could not encrypt this Mac: $*"
   elif [[ -w ${OMARCHY_MAC_ENCRYPT_CONSOLE:-/dev/console} ]]; then
@@ -246,7 +344,9 @@ aurora_recovery_form() {
 # answer it asks for a passphrase, which the recovery key's offline keyslot
 # accepts.
 aurora_sep_sealed() {
-  command cryptsetup luksDump "$ROOT_DEV" 2>/dev/null | grep -Eq '^[[:space:]]+[0-9]+: aurora-sep$'
+  local dump
+  dump=$(command cryptsetup luksDump "$ROOT_DEV" 2>/dev/null) || return 1
+  grep -Eq '^[[:space:]]+[0-9]+: aurora-sep$' <<<"$dump"
 }
 
 aurora_systemd_cryptsetup() {
@@ -273,6 +373,26 @@ aurora_sep_open() {
   omarchy_mac_encrypt_point_sysroot
 }
 
+# Name a keyboard other than US in the prompt: the characters are not shown, and
+# the start files may have got another keyboard with the last update.
+aurora_unlock_prompt() {
+  # Plain bash: the start image has only the tools the hooks name.
+  local file key value layout=''
+  for file in "${AURORA_DEBIAN_KEYBOARD:-/etc/default/keyboard}" "${AURORA_VCONSOLE_CONF:-/etc/vconsole.conf}"; do
+    [[ -f $file && -z $layout ]] || continue
+    while IFS='=' read -r key value || [[ -n $key ]]; do
+      [[ $key != XKBLAYOUT ]] || layout=$value
+    done < "$file"
+    layout=${layout//[\"\']/}
+  done
+  layout=${layout%%,*}
+  if [[ $layout =~ ^[a-z]{2,8}$ && $layout != us ]]; then
+    printf 'Unlock Aurora root (%s keyboard):\n' "$layout"
+  else
+    printf 'Unlock Aurora root:\n'
+  fi
+}
+
 omarchy_mac_encrypt_open_continue() {
   if [[ $STATE_PHASE == encrypted ]]; then
     omarchy_mac_encrypt_require_key
@@ -296,7 +416,7 @@ omarchy_mac_encrypt_open_continue() {
   fi
   for attempt in 1 2 3; do
     # Do not cache answers until cryptsetup has verified them.
-    answer=$(systemd-ask-password --timeout=0 --id=aurora-root 'Unlock Aurora root:') || return 1
+    answer=$(systemd-ask-password --timeout=0 --id=aurora-root "$(aurora_unlock_prompt)") || return 1
     if printf '%s' "$answer" | cryptsetup open --allow-discards --key-file=- "$ROOT_DEV" root ||
        { aurora_recovery_form "$answer" && printf '%s' "$AURORA_RECOVERY_FORM" | cryptsetup open --allow-discards --key-file=- "$ROOT_DEV" root; }; then
       # A normalized recovery key is for disk recovery only.
@@ -327,6 +447,582 @@ omarchy_mac_encrypt_open_continue() {
   omarchy_mac_encrypt_fail 'The root passphrase did not unlock this installation'
 }
 
+# BEGIN Aurora boot without the EFI partition handoff
+# Without the handoff this unit writes nothing to the disk. Only a conversion
+# needs the handoff: a fresh image about to be encrypted, or a conversion that
+# has not finished. Those stop here and say why on every console. Every other
+# root boots as it is: a plaintext root that is not fresh, or whose encryption
+# was declined, is left alone, and a converted root is unlocked as on any boot
+# (the opened root must still carry this image's filesystem UUID). This
+# service's failure fails sysroot.mount, so returning 0 is what lets them boot.
+aurora_mount_boot_without_handoff() {
+  local boot_device=/dev/disk/by-uuid/$BOOT_UUID
+  udevadm wait --timeout=60 "$boot_device" 2>/dev/null || true
+  if [[ ! -b $boot_device ]]; then
+    omarchy_mac_encrypt_say "Boot partition UUID=$BOOT_UUID is absent"
+    return 1
+  fi
+  BOOT_MNT=/run/aurora-root/boot
+  mkdir -p "$BOOT_MNT"
+  if ! mount -o ro -t ext4 "$boot_device" "$BOOT_MNT"; then
+    omarchy_mac_encrypt_say "could not mount Boot UUID=$BOOT_UUID read-only"
+    return 1
+  fi
+  BOOT_MOUNTED=1
+  AURORA_BOOT_DEVICE=$boot_device
+}
+
+# Without the handoff there is no disk to pin the root to. Boot, when it is
+# there, holds the journal and the throwaway key, so it must share a disk with
+# the root those are for.
+aurora_check_root_without_handoff() {
+  local type parent boot_parent uuid
+  type=$(lsblk -ndo TYPE "$ROOT_DEV")
+  parent=$(lsblk -ndo PKNAME "$ROOT_DEV")
+  [[ $type == part && -n $parent ]] || omarchy_mac_encrypt_fail "resolved root $ROOT_DEV is not a partition"
+  if [[ ${BOOT_MOUNTED:-0} == 1 ]]; then
+    boot_parent=$(lsblk -ndo PKNAME "$AURORA_BOOT_DEVICE")
+    [[ $boot_parent == "$parent" ]] ||
+      omarchy_mac_encrypt_fail 'Boot and root are on different disks, and without the EFI partition handoff Aurora cannot tell which one this Mac started from'
+  fi
+  if [[ $(omarchy_mac_encrypt_fstype "$ROOT_DEV") == btrfs ]]; then
+    uuid=$(blkid -c /dev/null -s UUID -o value "$ROOT_DEV")
+    [[ $uuid == "$AURORA_ROOT_UUID" ]] || omarchy_mac_encrypt_fail 'Root UUID differs from this image'
+  fi
+}
+
+aurora_refuse_without_handoff() {
+  omarchy_mac_encrypt_fail "$1, and $AURORA_HANDOFF_PROBLEM. Without it Aurora cannot tell which disk to encrypt, so it changed nothing. Start this Mac through its Aurora boot loader (Stage 1) to finish the setup."
+}
+
+aurora_main_without_handoff() {
+  set -euo pipefail
+  ESP_MNT=""
+  ESP_MOUNTED=0
+  ESP_WAS_RO=0
+  BOOT_MNT=""
+  BOOT_MOUNTED=0
+  BOOT_KEY=""
+  ROOT_DEV=""
+  ROOT_MNT=""
+  ROOT_MOUNTED=0
+  PROBE_MOUNTED=0
+  PROGRESS_CREEP=""
+  STATE_FORMAT=""
+  STATE_PHASE=""
+  STATE_PARTITION=""
+  LUKS_UUID=""
+  STATE_EXTRA=""
+  AURORA_BOOT_DEVICE=""
+
+  trap 'omarchy_mac_encrypt_surface_unexpected $?; omarchy_mac_encrypt_cleanup' EXIT
+  udevadm settle 2>/dev/null || true
+  omarchy_mac_encrypt_say "no EFI partition handoff: $AURORA_HANDOFF_PROBLEM; a root that needs no conversion boots as it is"
+  local has_state=0 fstype current_part
+  if aurora_mount_boot_without_handoff && omarchy_mac_encrypt_read_state; then
+    has_state=1
+  fi
+  # Resolve and pin the root before trusting any state, declined included:
+  # a declined Boot on another disk must not let this disk's root through.
+  omarchy_mac_encrypt_resolve_root
+  aurora_check_root_without_handoff
+  aurora_refuse_shared_ids "$(lsblk -ndo PKNAME "$ROOT_DEV")"
+  if [[ $has_state == 1 && $STATE_PHASE == declined ]]; then
+    omarchy_mac_encrypt_say 'encryption was declined at install time; leaving the root alone'
+    return 0
+  fi
+
+  fstype=$(omarchy_mac_encrypt_fstype "$ROOT_DEV")
+  current_part=$(omarchy_mac_encrypt_partuuid "$ROOT_DEV")
+
+  if [[ $has_state == 1 ]]; then
+    if [[ -n $STATE_PARTITION && $STATE_PARTITION != unknown && $current_part != unknown &&
+          $STATE_PARTITION != "$current_part" ]]; then
+      omarchy_mac_encrypt_inconsistent "encrypt.state partition=$STATE_PARTITION does not match $current_part"
+    fi
+    case $STATE_PHASE in
+      configured|rekeyed|finished)
+        [[ $fstype == crypto_LUKS ]] ||
+          omarchy_mac_encrypt_inconsistent "phase=$STATE_PHASE but type=$fstype"
+        omarchy_mac_encrypt_open_continue
+        ;;
+      *)
+        aurora_refuse_without_handoff "The disk encryption stopped at phase=$STATE_PHASE and resumes only on a boot with the EFI partition handoff"
+        ;;
+    esac
+    return 0
+  fi
+
+  if [[ $fstype == btrfs ]]; then
+    if omarchy_mac_encrypt_fresh_image; then
+      aurora_refuse_without_handoff 'This is a fresh Aurora image, which is encrypted on its first boot'
+    fi
+    omarchy_mac_encrypt_say 'no encrypt.state and no first-boot marker: not a fresh image; leaving the root alone'
+    return 0
+  fi
+  if [[ $fstype == crypto_LUKS ]]; then
+    omarchy_mac_encrypt_say 'no encrypt.state but the root is already LUKS; leaving unlock to sd-encrypt'
+    return 0
+  fi
+  omarchy_mac_encrypt_inconsistent "no encrypt.state but root type=$fstype (expected plaintext btrfs)"
+}
+# END Aurora boot without the EFI partition handoff
+
+# BEGIN Aurora per-install IDs
+# Every copy of an image carries the IDs it was built with: the EFI partition
+# serial, the Boot UUID and the Root UUID (Btrfs fsid and metadata UUID). An
+# installer that knows this step gives each installation its own. It formats
+# the EFI partition with a new serial and writes aurora/install-ids there:
+# the image's IDs, the new serial, the partition UUIDs it created for Boot
+# and Root, and new Boot and Root UUIDs. On the first boot, before anything else reads or
+# writes the disk, this step finds Boot and Root by those partition UUIDs,
+# gives the filesystems their new UUIDs and replaces the image's IDs in the
+# boot configuration (fstab, the image layout, kernel command lines, GRUB and
+# Limine configuration). Every step checks what is already done, so a boot
+# that stops half-way repeats it on the next boot. Until the first-boot setup
+# rebuilds the initramfs, this initramfs still knows only the image's IDs, so
+# each boot maps them to this installation's through the same file.
+AURORA_INSTALL_IDS=${AURORA_INSTALL_IDS:-aurora/install-ids}
+AURORA_IDS_APPLIED=aurora/install-ids.applied
+AURORA_UUID_RE='^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'
+AURORA_ROOT_PARTUUID=""
+AURORA_IMAGE_BOOT_UUID=""
+AURORA_IMAGE_ROOT_UUID=""
+AURORA_IMAGE_ESP_SERIAL=""
+AURORA_IDS_ESP_SERIAL=""
+
+aurora_ids_fail() {
+  omarchy_mac_encrypt_fail "This installation's own partition IDs could not be set up: $1. Aurora stopped before encrypting the disk. Start macOS and install again."
+}
+
+aurora_read_install_ids() {
+  local file=$1 key value
+  local -A seen=()
+  local format="" image_esp="" esp="" image_boot="" image_root="" boot_part="" root_part="" boot="" root=""
+  [[ -f $file && ! -L $file ]] || aurora_ids_fail "$AURORA_INSTALL_IDS is not a regular file"
+  while IFS='=' read -r key value || [[ -n $key ]]; do
+    case $key in
+      format) format=$value ;;
+      image_esp_serial) image_esp=${value^^} ;;
+      esp_serial) esp=${value^^} ;;
+      image_boot_uuid) image_boot=$value ;;
+      image_root_uuid) image_root=$value ;;
+      boot_partuuid) boot_part=$value ;;
+      root_partuuid) root_part=$value ;;
+      boot_uuid) boot=$value ;;
+      root_uuid) root=$value ;;
+      *) continue ;;
+    esac
+    # A second assignment must never redirect a partition selected by the first.
+    [[ ! ${seen[$key]+set} ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has repeated $key"
+    seen[$key]=1
+  done < "$file"
+  [[ $format == 1 ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has format ${format:-none}, not 1"
+  local value_name
+  for value_name in image_boot image_root boot_part root_part boot root; do
+    [[ ${!value_name} =~ $AURORA_UUID_RE ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has no valid ${value_name}"
+  done
+  [[ $image_esp =~ ^[A-F0-9]{4}-[A-F0-9]{4}$ ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has no valid image_esp_serial"
+  [[ $esp =~ ^[A-F0-9]{4}-[A-F0-9]{4}$ ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has no valid esp_serial"
+  [[ $esp != "$image_esp" && $boot != "$image_boot" && $root != "$image_root" && $boot != "$root" && $boot_part != "$root_part" ]] ||
+    aurora_ids_fail "$AURORA_INSTALL_IDS does not give this installation new IDs"
+  AURORA_IMAGE_ESP_SERIAL=$image_esp
+  AURORA_IDS_ESP_SERIAL=$esp
+  AURORA_IMAGE_BOOT_UUID=$image_boot
+  AURORA_IMAGE_ROOT_UUID=$image_root
+  AURORA_IDS_BOOT_PARTUUID=$boot_part
+  AURORA_IDS_ROOT_PARTUUID=$root_part
+  AURORA_IDS_BOOT_UUID=$boot
+  AURORA_IDS_ROOT_UUID=$root
+}
+
+# The partition with this UUID, on the disk this Mac started from.
+aurora_ids_partition() {
+  local partuuid=$1 what=$2 device=/dev/disk/by-partuuid/$1 parent
+  udevadm wait --timeout=60 "$device" 2>/dev/null || true
+  [[ -b $device ]] || aurora_ids_fail "the $what partition $partuuid is missing"
+  device=$(readlink -f "$device")
+  parent=$(lsblk -ndo PKNAME "$device")
+  [[ -n $parent && $parent == "$(lsblk -ndo PKNAME "$ESP_DEVICE")" ]] ||
+    aurora_ids_fail "the $what partition $partuuid is not on the disk this Mac started from"
+  printf '%s\n' "$device"
+}
+
+aurora_ids_check_boot_uuid() {
+  local device=$1 uuid
+  uuid=$(blkid -c /dev/null -s UUID -o value "$device") || uuid=""
+  [[ $uuid == "$AURORA_IDS_BOOT_UUID" || $uuid == "$AURORA_IMAGE_BOOT_UUID" ]] ||
+    aurora_ids_fail "Boot ($device) has UUID ${uuid:-none}, neither the image's nor this installation's"
+  # Check before any Root conversion or configuration change.
+  if [[ $uuid != "$AURORA_IDS_BOOT_UUID" ]]; then
+    LC_ALL=C tune2fs -l "$device" | grep -E '^Filesystem features:.*[[:space:]]metadata_csum_seed([[:space:]]|$)' >/dev/null ||
+      aurora_ids_fail "Boot ($device) needs an independent ext4 checksum seed"
+  fi
+  printf '%s\n' "$uuid"
+}
+
+aurora_ids_new_boot_uuid() {
+  local device=$1 status=0 current
+  current=$(aurora_ids_check_boot_uuid "$device") || exit 1
+  [[ $current != "$AURORA_IDS_BOOT_UUID" ]] || return 0
+  # A mounted, seeded ext4 lets tune2fs use EXT4_IOC_SETFSUUID.
+  # Offline, the UUID and superblock checksum can be separate writes.
+  # The configuration rewrite has already created and released this mount.
+  local mnt=/run/aurora-root/ids/boot
+  e2fsck -fp "$device" || status=$?
+  (( status < 2 )) || aurora_ids_fail "e2fsck found errors on Boot ($device, status $status)"
+  mount -t ext4 -o rw,nosuid,nodev,noexec "$device" "$mnt" || aurora_ids_fail 'could not mount Boot for its UUID change'
+  status=0
+  tune2fs -U "$AURORA_IDS_BOOT_UUID" "$device" || status=$?
+  umount "$mnt" || aurora_ids_fail 'could not unmount Boot after its UUID change'
+  (( status == 0 )) || aurora_ids_fail "tune2fs could not give Boot its new UUID"
+  [[ $(blkid -c /dev/null -s UUID -o value "$device") == "$AURORA_IDS_BOOT_UUID" ]] ||
+    aurora_ids_fail "Boot ($device) did not retain its new UUID"
+  omarchy_mac_encrypt_say "Boot $device: UUID $AURORA_IMAGE_BOOT_UUID -> $AURORA_IDS_BOOT_UUID"
+}
+
+# Root gets this installation's UUID as a metadata UUID change (btrfstune -M):
+# the fsid in the superblock becomes this installation's, and the superblock
+# keeps the image's fsid as its metadata UUID, which the tree blocks still
+# carry. That is two superblock commits, not a rewrite of every tree block,
+# so it takes well under a second whatever the size of the image. An
+# installation made from the same image elsewhere on the disk keeps the
+# image's fsid; the kernel tells the two apart by fsid, and blkid,
+# /dev/disk/by-uuid and root=UUID= name only the fsid.
+#
+# Images built before this used btrfstune -U, which rewrites the fsid in
+# every tree block. Power lost during that rewrite leaves
+# BTRFS_SUPER_FLAG_CHANGING_FSID (1 << 35) set and the filesystem unmountable
+# until it is finished. A power cut during -M leaves
+# BTRFS_SUPER_FLAG_CHANGING_FSID_V2 (1 << 36) with the image's fsid, which
+# current kernels refuse to mount. Both are finished here on the next boot.
+AURORA_BTRFS_CHANGING_FSID=$(( 1 << 35 ))
+AURORA_BTRFS_CHANGING_FSID_V2=$(( 1 << 36 ))
+
+# A superblock field of Root as btrfs inspect-internal dump-super prints it.
+aurora_ids_root_super() {
+  local value
+  value=$(btrfs inspect-internal dump-super "$1" 2>/dev/null | awk -v field="$2" '$1 == field { print $2; exit }')
+  [[ -n $value ]] || aurora_ids_fail "could not read the superblock $2 of Root ($1)"
+  printf '%s\n' "$value"
+}
+
+aurora_ids_root_flags() {
+  local flags
+  flags=$(aurora_ids_root_super "$1" flags) || exit 1
+  [[ $flags =~ ^0x[0-9a-fA-F]+$ ]] || aurora_ids_fail "could not read the superblock flags of Root ($1)"
+  printf '%s\n' "$(( flags ))"
+}
+
+aurora_ids_root_done() {
+  local device=$1 flags
+  flags=$(aurora_ids_root_flags "$device") || exit 1
+  (( !(flags & (AURORA_BTRFS_CHANGING_FSID | AURORA_BTRFS_CHANGING_FSID_V2)) )) &&
+    [[ $(blkid -c /dev/null -s UUID -o value "$device") == "$AURORA_IDS_ROOT_UUID" ]]
+}
+
+aurora_ids_new_root_uuid() {
+  local device=$1 uuid fstype flags
+  fstype=$(omarchy_mac_encrypt_fstype "$device")
+  # Encryption runs only after the IDs are applied.
+  [[ $fstype != crypto_LUKS ]] || return 0
+  [[ $fstype == btrfs ]] || aurora_ids_fail "Root ($device) is ${fstype:-unformatted}, not Btrfs"
+  uuid=$(blkid -c /dev/null -s UUID -o value "$device") || uuid=""
+  flags=$(aurora_ids_root_flags "$device") || exit 1
+  if (( flags & AURORA_BTRFS_CHANGING_FSID )); then
+    # An earlier initramfs's -U was interrupted. btrfstune wrote the new fsid
+    # to the superblock first, so it already shows; -u finishes the rewrite
+    # it finds (-U with that UUID would be refused: this very device shows
+    # it). Every tree block is rewritten, which can take a while.
+    [[ $uuid == "$AURORA_IDS_ROOT_UUID" ]] ||
+      aurora_ids_fail "Root ($device) has an unfinished change to UUID ${uuid:-none}, not this installation's"
+    aurora_splash_message "$AURORA_SETUP_MESSAGE"
+    omarchy_mac_encrypt_say "Root $device: finishing the interrupted change to UUID $AURORA_IDS_ROOT_UUID"
+    btrfstune -f -u "$device" || aurora_ids_fail "btrfstune could not finish giving Root its new UUID"
+    aurora_ids_root_done "$device" || aurora_ids_fail "Root ($device) did not finish its UUID change"
+    omarchy_mac_encrypt_say "Root $device: finished the interrupted change to UUID $AURORA_IDS_ROOT_UUID"
+    return 0
+  fi
+  if (( flags & AURORA_BTRFS_CHANGING_FSID_V2 )); then
+    # -M commits the in-progress flag first, then the new fsid with the flag
+    # cleared, so an interrupted change still shows the image's fsid.
+    # btrfstune resumes such a change only to the fsid the superblock shows:
+    # -m (no UUID given) does that, which just clears the flag. Then -M
+    # below makes the change again.
+    [[ $uuid == "$AURORA_IMAGE_ROOT_UUID" ]] ||
+      aurora_ids_fail "Root ($device) has an unfinished metadata UUID change on UUID ${uuid:-none}, not the image's"
+    btrfstune -m "$device" || aurora_ids_fail "btrfstune could not clear the unfinished change of Root's UUID"
+    flags=$(aurora_ids_root_flags "$device") || exit 1
+    (( !(flags & AURORA_BTRFS_CHANGING_FSID_V2) )) &&
+      [[ $(blkid -c /dev/null -s UUID -o value "$device") == "$AURORA_IMAGE_ROOT_UUID" ]] ||
+      aurora_ids_fail "Root ($device) still has an unfinished change of its UUID"
+  elif [[ $uuid == "$AURORA_IDS_ROOT_UUID" ]]; then
+    return 0
+  else
+    [[ $uuid == "$AURORA_IMAGE_ROOT_UUID" ]] ||
+      aurora_ids_fail "Root ($device) has UUID ${uuid:-none}, neither the image's nor this installation's"
+  fi
+  btrfstune -M "$AURORA_IDS_ROOT_UUID" "$device" ||
+    aurora_ids_fail "btrfstune could not give Root its new UUID"
+  aurora_ids_root_done "$device" || aurora_ids_fail "Root ($device) did not keep its new UUID"
+  omarchy_mac_encrypt_say "Root $device: UUID $AURORA_IMAGE_ROOT_UUID -> $AURORA_IDS_ROOT_UUID"
+}
+
+# Replace the image's IDs with this installation's. The new copy is made
+# beside the file with cp -a, which keeps its owner, mode and extended
+# attributes, the SELinux label included: no policy is loaded yet, so the
+# label is copied as stored (the initramfs has no chcon). Only then is its
+# content replaced. It is synced and renamed over the file, so a power cut
+# leaves either the old file or the new one. A repeat finds nothing left to
+# replace.
+aurora_ids_rewrite_file() {
+  local file=$1 tmp
+  [[ -f $file && ! -L $file ]] || return 0
+  grep -qiF -e "$AURORA_IMAGE_BOOT_UUID" -e "$AURORA_IMAGE_ROOT_UUID" -e "$AURORA_IMAGE_ESP_SERIAL" -- "$file" || {
+    [[ $? == 1 ]] && return 0
+    aurora_ids_fail "could not read $file"
+  }
+  tmp=$file.aurora-ids
+  cp -a -- "$file" "$tmp" || aurora_ids_fail "could not copy $file"
+  # Match the scan regardless of case. GRUB marker paths on Boot are
+  # case-sensitive, so always use the spelling of the new marker and IDs.
+  sed -e "s/$AURORA_IMAGE_BOOT_UUID/$AURORA_IDS_BOOT_UUID/gI" \
+      -e "s/$AURORA_IMAGE_ROOT_UUID/$AURORA_IDS_ROOT_UUID/gI" \
+      -e "s/$AURORA_IMAGE_ESP_SERIAL/${ESP_UUID^^}/gI" -- "$file" > "$tmp" || aurora_ids_fail "could not rewrite $file"
+  sync -- "$tmp" 2>/dev/null || sync
+  mv -f -- "$tmp" "$file" || aurora_ids_fail "could not replace $file"
+  sync -f -- "${file%/*}" 2>/dev/null || sync
+  omarchy_mac_encrypt_say "replaced the image's IDs in ${file#/run/aurora-root/ids/}"
+}
+
+# GRUB environment block on the handed-over ESP. Until every stub has been
+# replaced, even the image stub can select the unique, already synced marker.
+aurora_ids_publish_grub_env() {
+  local file=$1 block padding
+  printf -v block '# GRUB Environment Block\naurora_install_boot=%s\n' "$AURORA_IDS_BOOT_UUID"
+  printf -v padding '%*s' "$((1024 - ${#block}))" ''
+  block+=${padding// /#}
+  if [[ -e $file || -L $file ]]; then
+    [[ -f $file && ! -L $file && $(stat -c %s "$file") == 1024 && $(<"$file") == "$block" ]] ||
+      aurora_ids_fail 'invalid or stale GRUB environment block'
+    return 0
+  fi
+  rm -f -- "$file.tmp" || aurora_ids_fail 'could not clear the temporary GRUB environment block'
+  printf '%s' "$block" > "$file.tmp" || aurora_ids_fail 'could not write the GRUB environment block'
+  sync -- "$file.tmp" 2>/dev/null || sync
+  mv -f -- "$file.tmp" "$file" || aurora_ids_fail 'could not publish the GRUB environment block'
+  sync -f "${file%/*}" 2>/dev/null || sync
+}
+
+aurora_ids_rewrite() (
+  local boot_device=$1 root_device=$2 base=/run/aurora-root/ids file marker
+  mkdir -p "$base/esp" "$base/boot" "$base/root"
+  mount -t vfat "$ESP_DEVICE" "$base/esp" || aurora_ids_fail 'could not mount the EFI partition'
+  # In particular, release Boot after an interrupted btrfstune so a retry
+  # can run e2fsck. Scope the cleanup to these private initramfs mounts.
+  trap 'for mnt in root boot esp; do umount "$base/$mnt" 2>/dev/null || true; done' EXIT
+  mount -t ext4 "$boot_device" "$base/boot" || aurora_ids_fail 'could not mount Boot'
+  local grub_env=$base/esp/aurora/grub-$AURORA_IMAGE_BOOT_UUID.env
+  marker=$base/boot/$AURORA_IDS_APPLIED
+  local expected observed
+  printf -v expected 'boot_uuid=%s\nroot_uuid=%s\n' "$AURORA_IDS_BOOT_UUID" "$AURORA_IDS_ROOT_UUID"
+  [[ ! -L ${marker%/*} && ! -L $marker ]] || aurora_ids_fail 'unexpected completion marker link'
+  if [[ ! -e $marker ]]; then
+    [[ $(omarchy_mac_encrypt_fstype "$root_device") == btrfs ]] ||
+      aurora_ids_fail 'Root is already encrypted, but its boot configuration was never given this installation’s IDs'
+    local dir list=$base/config-files stubs=$base/esp-files
+    find "$base/esp" -maxdepth 4 -type f \( -iname '*.conf' -o -iname '*.cfg' \) -print0 > "$stubs" ||
+      aurora_ids_fail 'could not scan the EFI partition'
+    # Both ESP stubs must work until the last one has been replaced. Keep
+    # both names durable across the transition, including a partial retry.
+    local -a missing=()
+    local old new has_grub=0
+    for dir in grub grub2; do
+      old=$base/boot/$dir/aurora-boot-$AURORA_IMAGE_BOOT_UUID
+      new=$base/boot/$dir/aurora-boot-$AURORA_IDS_BOOT_UUID
+      [[ ! -L $base/boot/$dir && ! -L $old && ! -L $new ]] ||
+        aurora_ids_fail 'unexpected GRUB Boot marker symlink'
+      [[ ! -e $old || -f $old ]] && [[ ! -e $new || -f $new ]] ||
+        aurora_ids_fail 'unexpected GRUB Boot marker type'
+      if [[ -f $old && ! -e $new ]]; then
+        cp -a -- "$old" "$new" || aurora_ids_fail 'could not stage the GRUB Boot marker'
+      fi
+      if [[ -f $new ]]; then
+        has_grub=1
+      else
+        missing+=(-e "/$dir/aurora-boot-$AURORA_IMAGE_BOOT_UUID" -e "/$dir/aurora-boot-$AURORA_IDS_BOOT_UUID")
+      fi
+    done
+    # UUID-only configurations need no marker. Check both old and resumed
+    # references before changing any stub, even when only one target is missing.
+    if (( ${#missing[@]} )); then
+      while IFS= read -r -d '' file; do
+        if grep -iF "${missing[@]}" -- "$file" >/dev/null; then
+          aurora_ids_fail "missing GRUB Boot marker referenced by $file"
+        elif [[ $? != 1 ]]; then
+          aurora_ids_fail "could not read $file"
+        fi
+      done < "$stubs"
+    fi
+    sync -f "$base/boot" 2>/dev/null || sync
+    if (( has_grub )); then
+      aurora_ids_publish_grub_env "$grub_env"
+    fi
+  fi
+  aurora_ids_new_root_uuid "$root_device"
+  if [[ ! -e $marker ]]; then
+    mount -t btrfs -o subvol=root "$root_device" "$base/root" || aurora_ids_fail 'could not mount Root'
+    # Copies left by a power cut during an earlier rewrite are not
+    # configuration; remove them before looking for the image's IDs.
+    find "$base/esp" "$base/boot" "$base/root/etc" -maxdepth 4 -type f -name '*.aurora-ids' -delete 2>/dev/null || true
+    # Collect the paths before rewriting. A process substitution would hide
+    # find errors and let us mark a partial scan complete.
+    find "$base/boot" -maxdepth 4 -type f \( -name '*.conf' -o -name '*.cfg' \) -print0 > "$list" ||
+      aurora_ids_fail 'could not scan Boot'
+    find "$base/root/etc" -maxdepth 1 -type f \( -name fstab -o -name crypttab \) -print0 >> "$list" ||
+      aurora_ids_fail 'could not scan /etc'
+    for dir in aurora kernel default nixos; do
+      [[ -d $base/root/etc/$dir ]] || continue
+      find "$base/root/etc/$dir" -maxdepth 1 -type f -print0 >> "$list" ||
+        aurora_ids_fail "could not scan /etc/$dir"
+    done
+    while IFS= read -r -d '' file; do
+      aurora_ids_rewrite_file "$file"
+    done < "$stubs"
+    rm -- "$stubs"
+    sync -f "$base/esp" 2>/dev/null || sync
+    if (( has_grub )); then
+      rm -- "$grub_env" || aurora_ids_fail 'could not retire the GRUB environment block'
+      sync -f "$base/esp" 2>/dev/null || sync
+    fi
+    for dir in grub grub2; do
+      old=$base/boot/$dir/aurora-boot-$AURORA_IMAGE_BOOT_UUID
+      [[ -f $old ]] || continue
+      rm -- "$old" || aurora_ids_fail 'could not retire the GRUB Boot marker'
+    done
+    # A second untouched installation can still select an image marker.
+    # Retire ours before making the shared kernel command line specific.
+    sync -f "$base/boot" 2>/dev/null || sync
+    while IFS= read -r -d '' file; do
+      aurora_ids_rewrite_file "$file"
+    done < "$list"
+    rm -- "$list"
+    # The first-boot setup rebuilds the initramfs and boot entries with them.
+    install -d -m 0755 "$base/root/var/lib/aurora/firstboot"
+    : > "$base/root/var/lib/aurora/firstboot/ids-changed"
+    sync -f "$base/root/var/lib/aurora/firstboot" 2>/dev/null || sync
+    umount "$base/root" || aurora_ids_fail 'could not unmount Root'
+    install -d -m 0755 "${marker%/*}"
+    # Discard a temporary file left by an interrupted publication.
+    rm -f -- "$marker.tmp" || aurora_ids_fail 'could not clear the temporary completion marker'
+    printf '%s' "$expected" > "$marker.tmp"
+    sync -- "$marker.tmp" 2>/dev/null || sync
+    mv -f -- "$marker.tmp" "$marker"
+    sync -f "$base/boot" 2>/dev/null || sync
+  fi
+  # A retry can skip rewriting even after encryption, but only for this pair of IDs.
+  [[ -f $marker && ! -L $marker && $(stat -c %s "$marker") == "${#expected}" ]] &&
+    LC_ALL=C IFS= read -r -N "${#expected}" observed < "$marker" &&
+    [[ $observed == "$expected" ]] ||
+    aurora_ids_fail 'invalid or stale installation ID completion marker'
+  umount "$base/boot" || aurora_ids_fail 'could not unmount Boot'
+  umount "$base/esp" || aurora_ids_fail 'could not unmount the EFI partition'
+  trap - EXIT
+)
+
+# root= on a command line written before this installation had its own IDs
+# names the image's Root UUID. Let it find this installation's root (and,
+# once encrypted, its opened mapping) until the boot entries are rebuilt.
+aurora_ids_alias_root() {
+  local root_device=$1 rules=${AURORA_UDEV_RULES:-/run/udev/rules.d}
+  grep -qw "root=UUID=$AURORA_IMAGE_ROOT_UUID" "${OMARCHY_MAC_ENCRYPT_CMDLINE:-/proc/cmdline}" 2>/dev/null || return 0
+  mkdir -p "$rules"
+  printf 'ENV{ID_FS_UUID}=="%s", OPTIONS+="link_priority=100", SYMLINK+="disk/by-uuid/%s"\n' \
+    "$AURORA_IDS_ROOT_UUID" "$AURORA_IMAGE_ROOT_UUID" > "$rules/61-aurora-image-root.rules"
+  udevadm control --reload 2>/dev/null || true
+  udevadm trigger --action=change "$root_device" 2>/dev/null || true
+  udevadm settle --timeout=60 2>/dev/null || true
+  omarchy_mac_encrypt_say "root=UUID=$AURORA_IMAGE_ROOT_UUID names this installation's root until the boot entries are rebuilt"
+}
+
+aurora_install_ids() {
+  local mnt=/run/aurora-root/ids-read file boot_device root_device
+  if [[ -n ${AURORA_IDS_ESP_DIR:-} ]]; then
+    # Tests: the EFI partition's files, already in a directory.
+    file=$AURORA_IDS_ESP_DIR/$AURORA_INSTALL_IDS
+    [[ -e $file || -L $file ]] || return 0
+    aurora_read_install_ids "$file"
+  else
+    # An EFI partition that cannot be read has no IDs for this step; the
+    # shared-ID check and the conversion then stop on the image's IDs.
+    { mkdir -p "$mnt" && mount -o ro -t vfat "$ESP_DEVICE" "$mnt"; } 2>/dev/null || return 0
+    file=$mnt/$AURORA_INSTALL_IDS
+    if [[ ! -e $file && ! -L $file ]]; then
+      umount "$mnt"
+      return 0
+    fi
+    aurora_read_install_ids "$file"
+    umount "$mnt" || aurora_ids_fail 'could not unmount the EFI partition'
+  fi
+  if [[ $AURORA_IDS_ESP_SERIAL != "${ESP_UUID^^}" ]]; then
+    # The installer names the serial it formatted this EFI partition with. A
+    # file that names another was left by an earlier installation that used
+    # the same partition; its partition UUIDs are not this installation's.
+    omarchy_mac_encrypt_say "$AURORA_INSTALL_IDS was written for another EFI partition ($AURORA_IDS_ESP_SERIAL, this one is ${ESP_UUID^^}); leaving the IDs as they are"
+    return 0
+  fi
+  AURORA_ROOT_PARTUUID=$AURORA_IDS_ROOT_PARTUUID
+  if [[ $BOOT_UUID == "$AURORA_IDS_BOOT_UUID" && $AURORA_ROOT_UUID == "$AURORA_IDS_ROOT_UUID" ]]; then
+    # An initramfs rebuilt after the first boot already knows them.
+    return 0
+  fi
+  if [[ $BOOT_UUID != "$AURORA_IMAGE_BOOT_UUID" || $AURORA_ROOT_UUID != "$AURORA_IMAGE_ROOT_UUID" ]]; then
+    # A reinstall that keeps the EFI partition can leave the file of an
+    # earlier image behind. This image keeps its own IDs, as before.
+    omarchy_mac_encrypt_say "$AURORA_INSTALL_IDS names another image's IDs; leaving this image's IDs as they are"
+    AURORA_ROOT_PARTUUID=""
+    return 0
+  fi
+  boot_device=$(aurora_ids_partition "$AURORA_IDS_BOOT_PARTUUID" Boot)
+  root_device=$(aurora_ids_partition "$AURORA_IDS_ROOT_PARTUUID" Root)
+  # Reject a foreign Boot before touching Root. Keep the image Boot UUID
+  # through the long Btrfs conversion and publish the marker-based handoff
+  # before changing ext4. A retry still checks ext4 even with applied IDs.
+  aurora_ids_check_boot_uuid "$boot_device" >/dev/null
+  aurora_splash_message "$AURORA_SETUP_MESSAGE"
+  aurora_ids_rewrite "$boot_device" "$root_device"
+  aurora_ids_new_boot_uuid "$boot_device"
+  udevadm trigger --action=change "$boot_device" "$root_device" 2>/dev/null || true
+  udevadm settle --timeout=60 2>/dev/null || true
+  BOOT_UUID=$AURORA_IDS_BOOT_UUID
+  AURORA_ROOT_UUID=$AURORA_IDS_ROOT_UUID
+  aurora_ids_alias_root "$root_device"
+  aurora_splash_clear
+}
+
+# The root this installation's partition UUID names, never another copy that
+# a filesystem UUID or label on the command line could also match.
+eval "$(declare -f omarchy_mac_encrypt_resolve_root | sed '1s/^omarchy_mac_encrypt_resolve_root/aurora_vendor_resolve_root/')"
+omarchy_mac_encrypt_resolve_root() {
+  if [[ -n $AURORA_ROOT_PARTUUID ]]; then
+    ROOT_DEV=$(omarchy_mac_encrypt_find_by_partuuid "$AURORA_ROOT_PARTUUID") ||
+      omarchy_mac_encrypt_fail "this installation's root partition $AURORA_ROOT_PARTUUID is missing"
+    return 0
+  fi
+  aurora_vendor_resolve_root
+}
+# END Aurora per-install IDs
+
+aurora_root_main() {
+  if aurora_esp_handoff; then
+    aurora_install_ids
+    aurora_refuse_shared_ids "$(lsblk -ndo PKNAME "$ESP_DEVICE")" "$ESP_UUID"
+    omarchy_mac_encrypt_main "$@"
+  else
+    aurora_main_without_handoff
+  fi
+}
+
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
-  omarchy_mac_encrypt_main "$@"
+  aurora_root_main "$@"
 fi
