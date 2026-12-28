@@ -11,6 +11,7 @@ HELPER = '/usr/libexec/aurora/aurora-control-helper'
 NOTCH = '/sys/class/drm/card*-eDP-*/notch'
 PRIVACY = '/sys/module/capture_privacy/parameters'
 NEXT_START = '/var/lib/aurora/control/privacy'
+START = '/run/aurora-control/start'
 DESKTOP = ('/usr/share/wayland-sessions/*.desktop', '/usr/share/xsessions/*.desktop',
            '/etc/systemd/system/display-manager.service')
 
@@ -113,7 +114,8 @@ def read(path):
 
 def later(name, active):
     """Say so when the next start shows less than this one."""
-    return ' Off after the next restart.' if active and read(f'{NEXT_START}-{name}') == 'off' else ''
+    ends = active and read(f'{NEXT_START}-{name}') == 'off' and name not in (read(START) or '').split()
+    return ' Off after the next restart.' if ends else ''
 
 
 def privacy(value, choice=None):

@@ -55,7 +55,9 @@ is back with the picture. `privacy strict on` ends it instead.
 A camera with a light of its own shows no indicator on the screen: the light is
 its indicator. `privacy camera on` shows both. Microphones are always shown.
 The kernel only takes these two up, too, so `camera auto` and `strict off` ask
-for an administrator password and wait for the next restart.
+for an administrator password and wait for the next restart. If the kernel itself
+starts with one of them, as those up to 7.4.0-aurora25 do with `strict`, they name
+the kernel option to add instead.
 
 A running kernel only lets its protection be raised, so that no program can hide
 the indicator. `privacy off` keeps that rule: it asks for an administrator
