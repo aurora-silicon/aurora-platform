@@ -6,11 +6,12 @@ import os
 import subprocess
 import sys
 
-VERSION = '1.2'
+VERSION = '1.3'
 HELPER = '/usr/libexec/aurora/aurora-control-helper'
 NOTCH = '/sys/class/drm/card*-eDP-*/notch'
 PRIVACY = '/sys/module/capture_privacy/parameters'
 NEXT_START = '/var/lib/aurora/control/privacy'
+START = '/run/aurora-control/start'
 DESKTOP = ('/usr/share/wayland-sessions/*.desktop', '/usr/share/xsessions/*.desktop',
            '/etc/systemd/system/display-manager.service')
 
@@ -20,6 +21,8 @@ HELP = """\
 Usage: aurora-control notch on|off|status
        aurora-control privacy on|off|status
        aurora-control privacy style NAME|list
+       aurora-control privacy camera on|auto
+       aurora-control privacy strict on|off
 
   notch on      use the whole screen, including the area beside the notch
   notch off     keep the desktop below the notch
@@ -30,8 +33,14 @@ Usage: aurora-control notch on|off|status
   privacy off     stop showing it; needs an administrator and a restart
   privacy status  show the current setting
   privacy style   choose how it looks; 'list' names the styles
+  privacy camera  on: also show it for a camera that has a light of its own
+                  auto: leave that to the light
+  privacy strict  on: a recording ends when the screen goes dark
+                  off: it goes on, and the indicator returns with the picture
 
-Changes are kept after a restart, and all but 'privacy off' are immediate.
+Changes are kept after a restart. They are immediate, except those that show
+less: 'privacy off', 'camera auto' and 'strict off' need an administrator and
+a restart.
 
   --help        show this help
   --version     show the version
@@ -103,11 +112,17 @@ def read(path):
         return None
 
 
-def privacy(value, style=None):
+def later(name, active):
+    """Say so when the next start shows less than this one."""
+    ends = active and read(f'{NEXT_START}-{name}') == 'off' and name not in (read(START) or '').split()
+    return ' Off after the next restart.' if ends else ''
+
+
+def privacy(value, choice=None):
     mode = read(f'{PRIVACY}/mode')
     if mode is None:
         return fail('This system has no on-screen privacy indicator.', NO_HARDWARE)
-    if style == 'list':
+    if choice == 'list':
         current = read(f'{PRIVACY}/style')
         for name, text in STYLES.items():
             print(f"{'*' if name == current else ' '} {name:8} {text}")
@@ -115,7 +130,8 @@ def privacy(value, style=None):
     if value == 'off':
         print(PRIVACY_WARNING, flush=True)
     if value != 'status':
-        code = as_root(f'privacy-{value}', *([style] if style else []))
+        code = as_root(*(['privacy-style', choice] if value == 'style' else
+                         [f'privacy-{value}' + (f'-{choice}' if choice else '')]))
         if code != OK:
             return code
         mode = read(f'{PRIVACY}/mode')
@@ -125,13 +141,21 @@ def privacy(value, style=None):
         print('Your desktop may show an icon of its own.')
     elif read(NEXT_START) == 'off':
         print('It is off after the next restart.')
+    camera = read(f'{PRIVACY}/camera') == 'on'
+    strict = read(f'{PRIVACY}/panel_off') == 'revoke'
+    if state == 'on':
+        if camera:
+            print(f"Camera with a light: shown on the screen too.{later('camera', camera)}")
+        if strict:
+            print(f"Strict: recordings end when the screen goes dark.{later('strict', strict)}")
     return OK
 
 
 # setting: (function, the arguments it takes)
 SETTINGS = {
     'notch': (notch, [['on'], ['off'], ['status']]),
-    'privacy': (privacy, [['on'], ['off'], ['status'], *(['style', s] for s in ('list', *STYLES))]),
+    'privacy': (privacy, [['on'], ['off'], ['status'], *(['style', s] for s in ('list', *STYLES)),
+                          ['camera', 'on'], ['camera', 'auto'], ['strict', 'on'], ['strict', 'off']]),
 }
 
 

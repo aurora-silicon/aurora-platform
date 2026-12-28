@@ -54,4 +54,50 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/aurora/aurora-control-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">privacy-off</annotate>
   </action>
+  <!-- Both only show more or record less. -->
+  <action id="org.aurorasilicon.control.privacy-camera-on">
+    <description>Show the on-screen indicator for a camera with a light too</description>
+    <message>Authentication is required to change the privacy indicator</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/aurora/aurora-control-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">privacy-camera-on</annotate>
+  </action>
+  <action id="org.aurorasilicon.control.privacy-strict-on">
+    <description>End recordings when the screen goes dark</description>
+    <message>Authentication is required to change the privacy indicator</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/aurora/aurora-control-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">privacy-strict-on</annotate>
+  </action>
+  <!-- Taking them back shows less, so it asks every time, like privacy-off. -->
+  <action id="org.aurorasilicon.control.privacy-camera-auto">
+    <description>Stop showing the on-screen indicator for a camera with a light</description>
+    <message>Authentication is required to stop showing on the screen when the camera is in use</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/aurora/aurora-control-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">privacy-camera-auto</annotate>
+  </action>
+  <action id="org.aurorasilicon.control.privacy-strict-off">
+    <description>Let recordings go on when the screen goes dark</description>
+    <message>Authentication is required to let recordings go on while the screen is dark</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/aurora/aurora-control-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">privacy-strict-off</annotate>
+  </action>
 </policyconfig>

@@ -206,6 +206,8 @@ class PrivacyTest(FakeMac):
         self.cli.NEXT_START = str(self.next_start)
         self.system = self.root / 'system'
         self.helper.ROOT = str(self.system)
+        self.start = self.root / 'run/start'
+        self.cli.START = self.helper.START = str(self.start)
         self.ran = []
         self.broken = []  # exit codes of the next commands that set the start option
         self.gone = self.system / 'nothing'  # disappears when a command fails
@@ -239,6 +241,76 @@ class PrivacyTest(FakeMac):
         self.assertIn('* dot', self.privacy('style', 'list')[1])
         self.assertEqual(self.privacy('style', 'none')[0], 2)
         self.assertEqual(self.privacy('style')[0], 2)
+
+    def test_camera_and_strict(self):
+        for name, parameter, value, back in (('camera', 'camera', 'on', 'auto'),
+                                             ('strict', 'panel_off', 'revoke', 'off')):
+            with self.subTest(name):
+                file, choice = self.kernel / parameter, self.root / f'state/privacy-{name}'
+                before = 'auto' if name == 'camera' else 'continue'
+                file.write_text(before + '\n')
+                self.start.unlink(missing_ok=True)
+                code, out, _ = self.privacy(name, 'on')
+                self.assertEqual(code, 0)
+                self.assertEqual(out.count('\n'), 2)
+                self.assertNotIn('restart', out)
+                self.assertEqual((self.commands[-1][2], file.read_text(), choice.read_text()),
+                                 (f'privacy-{name}-on', value + '\n', 'on\n'))
+                # Taking it back never touches the running kernel.
+                code, out, _ = self.privacy(name, back)
+                self.assertEqual(code, 0)
+                self.assertIn('Takes effect after a restart.', out)
+                self.assertIn('Off after the next restart.', out)
+                self.assertEqual((self.commands[-1][2], file.read_text(), choice.read_text()),
+                                 (f'privacy-{name}-{back}', value + '\n', 'off\n'))
+                self.assertEqual(self.privacy(name)[0], 2)
+                self.assertEqual(self.privacy(name, 'none')[0], 2)
+                # At a start: only 'off' leaves it off, a damaged choice does not.
+                for text, after in (('off\n', before), ('on\n', value), ('x\n', value)):
+                    file.write_text(before + '\n')
+                    choice.write_text(text)
+                    self.assertEqual(self.run_main(self.helper, 'restore')[0], 0)
+                    self.assertEqual(file.read_text(), after + '\n')
+                choice.unlink()
+                file.write_text(before + '\n')
+                self.run_main(self.helper, 'restore')
+                self.assertEqual(file.read_text(), before + '\n')
+                file.unlink()
+                self.assertEqual(self.privacy(name, 'on')[0], 3)
+                self.assertFalse(choice.exists())
+
+    def test_a_kernel_that_starts_with_it(self):
+        """Neither the program nor 'restore' may promise that the next start is without it."""
+        for name, parameter, value, back in (('camera', 'camera', 'on', 'auto'),
+                                             ('strict', 'panel_off', 'revoke', 'off')):
+            for first in ((), ('on',)):
+                with self.subTest(name, first=first):
+                    self.start.unlink(missing_ok=True)
+                    choice = self.root / f'state/privacy-{name}'
+                    choice.unlink(missing_ok=True)
+                    (self.kernel / parameter).write_text(value + '\n')
+                    for word in first:
+                        self.assertEqual(self.privacy(name, word)[0], 0)
+                    for _ in range(2):  # the second time after a restart
+                        code, out, err = self.privacy(name, back)
+                        self.assertEqual(code, 1)
+                        self.assertIn(f"Add the kernel option 'capture_privacy.{parameter}=", err)
+                        self.assertNotIn('Takes effect', out)
+                        self.assertNotIn('next restart', self.privacy('status')[1])
+                        self.start.unlink()
+                        self.run_main(self.helper, 'restore')
+
+    def test_restore_twice_in_one_start(self):
+        """Plasma's login runs it again: what 'restore' turned on isn't the kernel's."""
+        (self.kernel / 'panel_off').write_text('continue\n')
+        self.next_start.parent.mkdir()
+        (self.root / 'state/privacy-strict').write_text('on\n')
+        for _ in range(2):
+            self.run_main(self.helper, 'restore')
+        self.assertEqual((self.kernel / 'panel_off').read_text(), 'revoke\n')
+        code, out, _ = self.privacy('strict', 'off')
+        self.assertEqual(code, 0)
+        self.assertIn('Off after the next restart.', out)
 
     def test_off_never_changes_the_running_kernel(self):
         self.there('usr/bin/grubby')
@@ -507,6 +579,10 @@ class InstallTest(unittest.TestCase):
                   for a in ET.parse(CONTROL / 'org.aurorasilicon.control.policy').findall('action')}
         free = ['auth_admin', 'auth_admin', 'yes']
         self.assertEqual(rights, {'notch': free, 'privacy-on': free, 'privacy-style': free,
+                                  'privacy-camera-on': ['auth_admin', 'auth_admin', 'yes'],
+                                  'privacy-strict-on': ['auth_admin', 'auth_admin', 'yes'],
+                                  'privacy-camera-auto': ['auth_admin'] * 3,
+                                  'privacy-strict-off': ['auth_admin'] * 3,
                                   'privacy-off': ['auth_admin'] * 3})
 
     def test_the_plasma_drop_in_runs_after_the_one_that_hides_the_notch(self):

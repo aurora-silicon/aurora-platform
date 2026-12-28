@@ -6,6 +6,10 @@
   aurora-control-helper privacy-on              apply and save
   aurora-control-helper privacy-style NAME      apply and save
   aurora-control-helper privacy-off             set for the next start
+  aurora-control-helper privacy-camera-on       apply and save
+  aurora-control-helper privacy-camera-auto     save for the next start
+  aurora-control-helper privacy-strict-on       apply and save
+  aurora-control-helper privacy-strict-off      save for the next start
 Each first argument has a polkit action of its own; privacy-off always asks
 for an administrator.
   aurora-control-helper restore                 apply the saved choices, at boot
@@ -28,6 +32,10 @@ LOCK = '/run/aurora-control.lock'
 LOCK_WAIT = 120  # seconds; a boot loader update can take one minute
 VALUES = {'on': 'shown', 'off': 'hidden'}
 STYLES = ('auto', 'dot', 'outline')
+# choice: (kernel parameter, value when on, value when off, the argument that takes it back).
+# The kernel only raises these.
+RAISES = {'camera': ('camera', 'on', 'auto', 'auto'), 'strict': ('panel_off', 'revoke', 'continue', 'off')}
+START = '/run/aurora-control/start'  # the choices that the kernel itself started with
 OPTION = 'capture_privacy.mode=0'
 ROOT = ''  # for the tests
 GRUB_FILE = '/etc/default/grub.d/60-aurora-control.cfg'
@@ -214,6 +222,42 @@ def privacy_on():
     return raise_mode() or code or save('privacy', 'on')
 
 
+def privacy_raise(name, on):
+    parameter, value, back, _ = RAISES[name]
+    active = current(os.path.join(PRIVACY, parameter))
+    if not active:
+        return fail('This system has no on-screen privacy indicator, or an older one.', NO_HARDWARE)
+    by_kernel = name in kernel_started_with()
+    if on:
+        return (OK if active == value else set_privacy(parameter, value)) or save(f'privacy-{name}', 'on')
+    code = save(f'privacy-{name}', 'off')
+    if code != OK or active != value:
+        return code
+    if by_kernel:
+        option = f'capture_privacy.{parameter}={back}'
+        return fail(f"This kernel starts with it on. Add the kernel option '{option}' yourself, "
+                    'then restart.', FAILED)
+    print('Takes effect after a restart.')
+    return OK
+
+
+def kernel_started_with():
+    """Noted once after each start, before this program's first change."""
+    try:
+        with open(START, encoding='ascii') as file:
+            return file.read().split()
+    except FileNotFoundError:
+        names = [name for name, (parameter, value, _, _) in RAISES.items()
+                 if current(os.path.join(PRIVACY, parameter)) == value]
+    except OSError:
+        return []
+    with contextlib.suppress(OSError):
+        os.makedirs(os.path.dirname(START), exist_ok=True)
+        with open(START, 'x', encoding='ascii') as file:
+            file.write(' '.join(names) + '\n')
+    return names
+
+
 def saved(name):
     """The saved choice, None if there is none, '' if it cannot be read."""
     try:
@@ -228,6 +272,7 @@ def saved(name):
 def restore():
     code = OK
     if os.path.isdir(PRIVACY):  # not with a kernel that has no indicator
+        kernel_started_with()
         privacy = saved('privacy')
         if privacy not in (None, 'off'):  # a damaged choice must not hide the indicator
             code = raise_mode()
@@ -236,6 +281,11 @@ def restore():
         style = saved('privacy-style')
         if style in STYLES:
             code = set_privacy('style', style) or code
+        for name, (parameter, value, _, _) in RAISES.items():
+            # as above: a damaged choice shows more, not less
+            if saved(f'privacy-{name}') not in (None, 'off') \
+                    and current(os.path.join(PRIVACY, parameter)) not in ('', value):
+                code = set_privacy(parameter, value) or code
     return restore_notch() or code
 
 
@@ -304,6 +354,9 @@ def change(args):
         return privacy_off()
     if len(args) == 2 and args[0] == 'privacy-style' and args[1] in STYLES:
         return set_privacy('style', args[1]) or save('privacy-style', args[1])
+    for name, (*_, back) in RAISES.items():
+        if args in ([f'privacy-{name}-on'], [f'privacy-{name}-{back}']):
+            return privacy_raise(name, args[0].endswith('-on'))
     return fail('Wrong arguments.', USAGE)
 
 

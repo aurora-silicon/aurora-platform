@@ -46,10 +46,18 @@ The kernel draws it (`Documentation/ABI/testing/sysfs-module-capture-privacy`).
 `style` and `on` write its parameters and are applied again before the login
 screen.
 
-Aurora's kernels start with the indicator off, because desktops show an icon of
-their own. After `privacy on` it is turned on again at every start. The kernel
-then refuses the camera and the microphone while the screen is dark, because it
-could not show the indicator.
+Older Aurora kernels, up to 7.4.0-aurora25, start with the indicator off, newer
+ones with it on. After `privacy on` it is on at every start of either. While the
+screen is dark, the kernel refuses to start the first recording, because it could
+not show the indicator. A recording that already runs goes on, and the indicator
+is back with the picture. `privacy strict on` ends it instead.
+
+A camera with a light of its own shows no indicator on the screen: the light is
+its indicator. `privacy camera on` shows both. Microphones are always shown.
+The kernel only takes these two up, too, so `camera auto` and `strict off` ask
+for an administrator password and wait for the next restart. If the kernel itself
+starts with one of them, as those up to 7.4.0-aurora25 do with `strict`, they name
+the kernel option to add instead.
 
 A running kernel only lets its protection be raised, so that no program can hide
 the indicator. `privacy off` keeps that rule: it asks for an administrator

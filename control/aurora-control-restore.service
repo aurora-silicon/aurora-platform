@@ -9,6 +9,9 @@ Before=display-manager.service greetd.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# Holds what the kernel itself started with, for 'privacy strict off' and 'camera auto'.
+RuntimeDirectory=aurora-control
+RuntimeDirectoryPreserve=yes
 ExecStart=/usr/libexec/aurora/aurora-control-helper restore
 NoNewPrivileges=yes
 PrivateTmp=yes
