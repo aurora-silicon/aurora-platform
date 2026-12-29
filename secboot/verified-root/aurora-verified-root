@@ -290,9 +290,31 @@ def load_slot(sysobj, slot):
         raise Refusal(f'slot {slot} is not sealed ({p} missing).')
     try:
         with open(p, 'r') as f:
-            return json.load(f)
+            data = json.load(f)
     except (OSError, ValueError) as e:
         raise Refusal(f'cannot read slot {slot} manifest {p}: {e}.')
+    if not isinstance(data, dict):
+        raise Refusal(f'slot {slot} manifest {p} is malformed (expected JSON object).')
+    if 'slot' in data and data['slot'] != slot:
+        raise Refusal(f'slot {slot} manifest {p} declares mismatched slot {data["slot"]!r}.')
+    roothash = data.get('roothash')
+    if not isinstance(roothash, str) or not HASH_RE.fullmatch(roothash):
+        raise Refusal(f'slot {slot} manifest {p} has invalid roothash {roothash!r}.')
+    left, right = roothash_to_partuuids(roothash)
+    if data.get('data_partuuid') != left or data.get('hash_partuuid') != right:
+        raise Refusal(f'slot {slot} partition UUIDs do not match roothash {roothash}.')
+    sectors = data.get('sectors')
+    if not isinstance(sectors, int) or isinstance(sectors, bool) or sectors <= 0 or sectors % 8 != 0:
+        raise Refusal(f'slot {slot} manifest {p} has invalid sector count {sectors!r}.')
+    for key in ('image', 'tree'):
+        val = data.get(key)
+        if not isinstance(val, str) or not val:
+            raise Refusal(f'slot {slot} manifest {p} is missing {key} path.')
+    if data.get('state_uuid') is not None:
+        if not isinstance(data['state_uuid'], str):
+            raise Refusal(f'slot {slot} manifest {p} has invalid state_uuid.')
+        data['state_uuid'] = validate_uuid(data['state_uuid'], 'state UUID')
+    return data
 
 
 def _resolve_etc_dir(sysobj, args):
@@ -429,13 +451,15 @@ def cmd_verify(sysobj, args):
     for slot in slots:
         m = load_slot(sysobj, slot)
         roothash = m['roothash']
-        left, right = roothash_to_partuuids(roothash)
-        if m.get('data_partuuid') != left or m.get('hash_partuuid') != right:
-            raise Refusal(f'slot {slot} partition UUIDs do not match roothash {roothash}.')
         image = args.image or m['image']
         tree = args.tree or m['tree']
-        if not os.path.isfile(image) or not os.path.isfile(tree):
+        if not os.path.isfile(image) or os.path.islink(image) or not os.path.isfile(tree):
             raise Refusal(f'slot {slot} image ({image}) or tree ({tree}) is missing.')
+        img_size = os.path.getsize(image)
+        if img_size == 0 or img_size % 4096 != 0 or img_size // 512 != m['sectors']:
+            raise Refusal(
+                f'slot {slot} image ({image}) size ({img_size} bytes) does not match manifest sectors ({m["sectors"]}).'
+            )
         run_tool([verity, 'verify', '--', image, tree, roothash], f'veritysetup verify (slot {slot})', sysobj=sysobj)
         print(f'slot {slot}: verified ({roothash})')
     if args.uki:
@@ -474,8 +498,13 @@ def cmd_stage(sysobj, args):
         raise Refusal('candidate and fallback slots must have distinct root hashes.')
     verity = find_veritysetup(sysobj, args.veritysetup)
     for slot, m in ((candidate, cand_m), (fallback, fall_m)):
-        if not os.path.isfile(m['image']) or not os.path.isfile(m['tree']):
+        if not os.path.isfile(m['image']) or os.path.islink(m['image']) or not os.path.isfile(m['tree']):
             raise Refusal(f'slot {slot} image or verity tree is missing.')
+        img_size = os.path.getsize(m['image'])
+        if img_size == 0 or img_size % 4096 != 0 or img_size // 512 != m['sectors']:
+            raise Refusal(
+                f'slot {slot} image ({m["image"]}) size ({img_size} bytes) does not match manifest sectors ({m["sectors"]}).'
+            )
         run_tool([verity, 'verify', '--', m['image'], m['tree'], m['roothash']],
                  f'veritysetup verify (slot {slot})', sysobj=sysobj)
 

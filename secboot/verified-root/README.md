@@ -103,10 +103,11 @@ root=/dev/mapper/root ro lockdown=integrity module.sig_enforce=1 sysctl.kernel.k
    - Reads both `state.uuid` and `require-authenticated-state` strictly from the signed initramfs policy,
      rejects duplicate `UUID=<state.uuid>` block devices, verifies `blkid` `TYPE=crypto_LUKS`,
      `UUID == state.uuid`, and `cryptsetup isLuks --type luks2` before unlock, runs the `dm-snapshot`
-     authenticated-state preflight when required, verifies the active DM UUID matches
-     `CRYPT-LUKS2-<expected_uuid_hex>-*`, and verifies `/sysroot/var` has a single non-overmounted
-     `rw,nosuid,nodev` mount with a real directory `/sysroot/var/home` and `/sysroot/home -> var/home`
-     before `initrd-switch-root.service`.
+     authenticated-state preflight when required (reclaiming scratch `brd` RAM afterwards), verifies the
+     active DM UUID matches `CRYPT-LUKS2-<expected_uuid_hex>-*`, and verifies before
+     `initrd-switch-root.service` that `/sysroot` is a single non-overmounted read-only mount from the
+     verified `root` DM device (`ro=1`) and `/sysroot/var` is a single non-overmounted `rw,nosuid,nodev`
+     mount from `persistent` with a real directory `/sysroot/var/home` and `/sysroot/home -> var/home`.
 5. **Health-gated confirmation (`aurora-verified-root-commit.service`)**:
    - Enabled via `90-aurora-verified-root.preset`, ordered `After=default.target multi-user.target boot-complete.target systemd-boot-check-no-failures.service local-fs.target`
      (using `Wants=` rather than `Requires=` so a failed boot check does not cancel the service, and ordering

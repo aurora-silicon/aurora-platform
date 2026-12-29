@@ -60,12 +60,39 @@ install() {
     done
 
     # Embed the signed policy and slot expectations inside the initramfs.
-    local rel
-    for rel in policy.json expected-root expected-A expected-B candidate-slot fallback-slot \
-               expected-kernel state.uuid require-authenticated-state \
-               trial/armed trial/spent trial/good; do
-        if [[ -f $dracutsysrootdir$etc/$rel && ! -L $dracutsysrootdir$etc/$rel ]]; then
-            inst_simple "$dracutsysrootdir$etc/$rel" "/etc/aurora/verified-root/$rel" || return 1
+    # Fail explicitly if required files for the selected mode are missing or symlinks.
+    local ab_mode=0
+    if [[ -e $dracutsysrootdir$etc/policy.json || -e $dracutsysrootdir$etc/expected-A || -e $dracutsysrootdir$etc/expected-B ]]; then
+        ab_mode=1
+    fi
+
+    local -a required_files=() optional_files=()
+    if [[ $ab_mode -eq 1 ]]; then
+        required_files=(policy.json expected-A expected-B candidate-slot fallback-slot state.uuid \
+                        trial/armed trial/spent trial/good)
+        optional_files=(expected-root expected-kernel require-authenticated-state)
+    else
+        required_files=(expected-root state.uuid)
+        optional_files=(expected-kernel require-authenticated-state)
+    fi
+
+    local rel src
+    for rel in "${required_files[@]}"; do
+        src="$dracutsysrootdir$etc/$rel"
+        if [[ -L $src || ! -f $src ]]; then
+            derror "aurora-verified-root: required policy file missing or symlink: $etc/$rel"
+            return 1
+        fi
+        inst_simple "$src" "/etc/aurora/verified-root/$rel" || return 1
+    done
+    for rel in "${optional_files[@]}"; do
+        src="$dracutsysrootdir$etc/$rel"
+        if [[ -L $src ]]; then
+            derror "aurora-verified-root: refusing symlink for policy file: $etc/$rel"
+            return 1
+        fi
+        if [[ -f $src ]]; then
+            inst_simple "$src" "/etc/aurora/verified-root/$rel" || return 1
         fi
     done
 
@@ -93,7 +120,7 @@ install() {
     fi
 
     # When A/B dual-slot trial policy is staged, install the A/B selector service.
-    if [[ -f $dracutsysrootdir$etc/expected-A && -f $dracutsysrootdir$etc/expected-B ]]; then
+    if [[ $ab_mode -eq 1 ]]; then
         inst_simple "$moddir/aurora-verified-root-select.service" \
             "$systemdsystemunitdir/aurora-verified-root-select.service" || return 1
         ln_r "$systemdsystemunitdir/aurora-verified-root-select.service" \

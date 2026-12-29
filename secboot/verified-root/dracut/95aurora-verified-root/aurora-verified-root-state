@@ -20,17 +20,31 @@ _aurora_vr_resolve_sys_bin() {
     printf '/usr/sbin/%s\n' "$name"
 }
 
+_aurora_vr_resolve_candidates() {
+    local prefix=$1 fallback=$2 p
+    shift 2
+    for p in "$@"; do
+        if [[ -x $prefix$p ]]; then
+            printf '%s\n' "$prefix$p"
+            return 0
+        fi
+    done
+    printf '%s\n' "$prefix$fallback"
+}
+
 ETC_DIR=/etc/aurora/verified-root
 PROC_DIR=/proc
 SYS_DIR=/sys
 RUN_DIR=/run/aurora-verified-root
 DEV_DIR=/dev
 SYSROOT=/sysroot
+BIN_ROOT=""
 DMSETUP=$(_aurora_vr_resolve_sys_bin dmsetup)
 CRYPTSETUP=$(_aurora_vr_resolve_sys_bin cryptsetup)
 BLKID=$(_aurora_vr_resolve_sys_bin blkid)
 MODPROBE=$(_aurora_vr_resolve_sys_bin modprobe)
-SYSTEMD_CRYPTSETUP=/usr/lib/systemd/systemd-cryptsetup
+SYSTEMD_CRYPTSETUP=$(_aurora_vr_resolve_candidates "" /usr/lib/systemd/systemd-cryptsetup \
+    /usr/lib/systemd/systemd-cryptsetup /lib/systemd/systemd-cryptsetup /usr/bin/systemd-cryptsetup)
 ALLOW_REGULAR=0
 STATE_DEV_OVERRIDE=""
 RAM_DEV_OVERRIDE=""
@@ -43,11 +57,17 @@ if _aurora_vr_test_mode; then
     RUN_DIR=${AURORA_VR_RUN:-$RUN_DIR}
     DEV_DIR=${AURORA_VR_DEV:-$DEV_DIR}
     SYSROOT=${AURORA_VR_SYSROOT:-$SYSROOT}
+    BIN_ROOT=${AURORA_VR_BIN_ROOT:-}
     DMSETUP=${AURORA_VR_DMSETUP:-$DMSETUP}
     CRYPTSETUP=${AURORA_VR_CRYPTSETUP:-$CRYPTSETUP}
     BLKID=${AURORA_VR_BLKID:-$BLKID}
     MODPROBE=${AURORA_VR_MODPROBE:-$MODPROBE}
-    SYSTEMD_CRYPTSETUP=${AURORA_VR_SYSTEMD_CRYPTSETUP:-$SYSTEMD_CRYPTSETUP}
+    if [[ -n ${AURORA_VR_SYSTEMD_CRYPTSETUP:-} ]]; then
+        SYSTEMD_CRYPTSETUP=$AURORA_VR_SYSTEMD_CRYPTSETUP
+    elif [[ -n $BIN_ROOT ]]; then
+        SYSTEMD_CRYPTSETUP=$(_aurora_vr_resolve_candidates "$BIN_ROOT" /usr/lib/systemd/systemd-cryptsetup \
+            /usr/lib/systemd/systemd-cryptsetup /lib/systemd/systemd-cryptsetup /usr/bin/systemd-cryptsetup)
+    fi
     ALLOW_REGULAR=${AURORA_VR_ALLOW_REGULAR:-0}
     STATE_DEV_OVERRIDE=${AURORA_VR_STATE_DEV:-}
     RAM_DEV_OVERRIDE=${AURORA_VR_RAM_DEV:-}
@@ -96,17 +116,31 @@ verify_authenticated_snapshot() {
     fi
     want_kib=$(( (min_cow_sectors + 1) / 2 ))
 
+    local loaded_brd=0 created_scan=0
+    _cleanup_snapshot_resources() {
+        if [[ $created_scan -eq 1 ]]; then
+            "$DMSETUP" remove --retry state-scan || true
+            created_scan=0
+        fi
+        if [[ $loaded_brd -eq 1 ]]; then
+            "$MODPROBE" -r brd || true
+            loaded_brd=0
+        fi
+    }
+
     ram_dev=${RAM_DEV_OVERRIDE:-$DEV_DIR/ram0}
     if [[ ! -e $ram_dev && -z $RAM_DEV_OVERRIDE ]]; then
         if ! "$MODPROBE" brd rd_nr=1 "rd_size=$want_kib"; then
             printf 'STATE refused %s state-cow-modprobe\n' "$slot" >&2
             return 1
         fi
+        loaded_brd=1
         if command -v udevadm >/dev/null 2>&1; then
             udevadm settle --timeout=10 || true
         fi
     fi
     if [[ ! -b $ram_dev && ! ( $ALLOW_REGULAR == 1 && -e $ram_dev ) ]]; then
+        _cleanup_snapshot_resources
         printf 'STATE refused %s state-cow-missing\n' "$slot" >&2
         return 1
     fi
@@ -120,32 +154,39 @@ verify_authenticated_snapshot() {
         ram_size_path="$SYS_DIR/block/$ram_base/size"
     fi
     if [[ -z $ram_size_path ]]; then
+        _cleanup_snapshot_resources
         printf 'STATE refused %s state-cow-size-unknown\n' "$slot" >&2
         return 1
     fi
     ram_sectors=$(< "$ram_size_path")
     if [[ ! $ram_sectors =~ ^[0-9]+$ ]] || (( ram_sectors < min_cow_sectors )); then
+        _cleanup_snapshot_resources
         printf 'STATE refused %s state-cow-size\n' "$slot" >&2
         return 1
     fi
 
     # Redirect preflight writes to scratch RAM so dm-integrity journal is never mutated on disk.
-    "$DMSETUP" create state-scan --table "0 $sectors snapshot $state_dev $ram_real N 8"
+    if ! "$DMSETUP" create state-scan --table "0 $sectors snapshot $state_dev $ram_real N 8"; then
+        _cleanup_snapshot_resources
+        printf 'STATE refused %s state-scan-create\n' "$slot" >&2
+        return 1
+    fi
+    created_scan=1
     local rc=0
     if [[ $mode == keyfile ]]; then
         if ! "$CRYPTSETUP" open --readonly --type luks2 --key-file "$key_file" "$DEV_DIR/mapper/state-scan" persistent; then
-            "$DMSETUP" remove --retry state-scan || true
+            _cleanup_snapshot_resources
             printf 'STATE refused %s state-unlock\n' "$slot" >&2
             return 1
         fi
     else
         if [[ ! -x $SYSTEMD_CRYPTSETUP ]]; then
-            "$DMSETUP" remove --retry state-scan || true
+            _cleanup_snapshot_resources
             printf 'STATE refused %s missing-systemd-cryptsetup\n' "$slot" >&2
             return 1
         fi
         if ! "$SYSTEMD_CRYPTSETUP" attach persistent "$DEV_DIR/mapper/state-scan" none luks,readonly; then
-            "$DMSETUP" remove --retry state-scan || true
+            _cleanup_snapshot_resources
             printf 'STATE refused %s state-unlock\n' "$slot" >&2
             return 1
         fi
@@ -168,7 +209,7 @@ verify_authenticated_snapshot() {
         "$CRYPTSETUP" close persistent || true
     fi
     "$DMSETUP" status state-scan | grep -Eq "^0 $sectors snapshot [0-9]+/[0-9]+ " || rc=1
-    "$DMSETUP" remove --retry state-scan || true
+    _cleanup_snapshot_resources
     [[ $rc == 0 ]]
 }
 
@@ -283,6 +324,33 @@ case "${1:-}" in
         fi
         ;;
     mounted)
+        # Verify ${SYSROOT%/} itself is mounted read-only from the active dm-verity root
+        # device (single non-overmounted mountinfo entry) before switch-root.
+        root_dm_name=$(grep -l '^root$' "$SYS_DIR"/block/dm-*/dm/name 2>/dev/null | head -n 1 || true)
+        [[ -n $root_dm_name ]]
+        root_dm_dir=${root_dm_name%/dm/name}
+        [[ -r $root_dm_dir/ro && -r $root_dm_dir/dev ]]
+        grep -qx 1 "$root_dm_dir/ro"
+        root_dev=$(< "$root_dm_dir/dev")
+        sysroot_mp=${SYSROOT%/}
+        [[ -n $sysroot_mp ]] || sysroot_mp=/
+        [[ ! -L $sysroot_mp ]]
+        root_mount_opts=$(awk -v dev="$root_dev" -v mp="$sysroot_mp" '
+            $5 == mp {
+                count++
+                last_dev = $3
+                last_root = $4
+                last_opts = $6
+            }
+            END {
+                if (count == 1 && last_dev == dev && last_root == "/") {
+                    print last_opts
+                }
+            }
+        ' "$PROC_DIR/self/mountinfo")
+        [[ -n $root_mount_opts ]]
+        [[ ,$root_mount_opts, == *,ro,* ]]
+
         if ! verify_persistent_dm_uuid; then
             printf 'STATE refused %s state-uuid\n' "$slot" >&2
             exit 1

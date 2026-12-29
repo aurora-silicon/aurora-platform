@@ -21,17 +21,31 @@ _aurora_vr_resolve_sys_bin() {
     printf '/usr/sbin/%s\n' "$name"
 }
 
+_aurora_vr_resolve_candidates() {
+    local prefix=$1 fallback=$2 p
+    shift 2
+    for p in "$@"; do
+        if [[ -x $prefix$p ]]; then
+            printf '%s\n' "$prefix$p"
+            return 0
+        fi
+    done
+    printf '%s\n' "$prefix$fallback"
+}
+
 ETC_DIR=/etc/aurora/verified-root
 PROC_DIR=/proc
 SYS_DIR=/sys
 RUN_DIR=/run/aurora-verified-root
 DEV_DIR=/dev
 SYSROOT=/sysroot
+BIN_ROOT=""
 INITRD_RELEASE=/etc/initrd-release
 VERITYSETUP=$(_aurora_vr_resolve_sys_bin veritysetup)
 DMSETUP=$(_aurora_vr_resolve_sys_bin dmsetup)
 UDEVADM=$(_aurora_vr_resolve_sys_bin udevadm)
-SYSTEMD_VERITYSETUP=/usr/lib/systemd/systemd-veritysetup
+SYSTEMD_VERITYSETUP=$(_aurora_vr_resolve_candidates "" /usr/lib/systemd/systemd-veritysetup \
+    /usr/lib/systemd/systemd-veritysetup /lib/systemd/systemd-veritysetup)
 SYSTEMD_RUN_DIR=/run/systemd/system
 SELECT_BIN=/usr/libexec/aurora/aurora-verified-root-select
 ALLOW_REGULAR=0
@@ -49,11 +63,17 @@ if _aurora_vr_test_mode; then
     RUN_DIR=${AURORA_VR_RUN:-$RUN_DIR}
     DEV_DIR=${AURORA_VR_DEV:-$DEV_DIR}
     SYSROOT=${AURORA_VR_SYSROOT:-$SYSROOT}
+    BIN_ROOT=${AURORA_VR_BIN_ROOT:-}
     INITRD_RELEASE=${AURORA_VR_INITRD_RELEASE:-$INITRD_RELEASE}
     VERITYSETUP=${AURORA_VR_VERITYSETUP:-$VERITYSETUP}
     DMSETUP=${AURORA_VR_DMSETUP:-$DMSETUP}
     UDEVADM=${AURORA_VR_UDEVADM:-$UDEVADM}
-    SYSTEMD_VERITYSETUP=${AURORA_VR_SYSTEMD_VERITYSETUP:-$SYSTEMD_VERITYSETUP}
+    if [[ -n ${AURORA_VR_SYSTEMD_VERITYSETUP:-} ]]; then
+        SYSTEMD_VERITYSETUP=$AURORA_VR_SYSTEMD_VERITYSETUP
+    elif [[ -n $BIN_ROOT ]]; then
+        SYSTEMD_VERITYSETUP=$(_aurora_vr_resolve_candidates "$BIN_ROOT" /usr/lib/systemd/systemd-veritysetup \
+            /usr/lib/systemd/systemd-veritysetup /lib/systemd/systemd-veritysetup)
+    fi
     SYSTEMD_RUN_DIR=${AURORA_VR_SYSTEMD_RUN_DIR:-$SYSTEMD_RUN_DIR}
     SELECT_BIN=${AURORA_VR_SELECT_BIN:-$SELECT_BIN}
     ALLOW_REGULAR=${AURORA_VR_ALLOW_REGULAR:-0}
@@ -260,20 +280,26 @@ wait_for_boot_devices() {
 read_slot_spec() {
     local spec_file=$1
     local uuid_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    [[ -f $spec_file && ! -L $spec_file ]]
     read -r slot hash left right sectors <"$spec_file"
     [[ $slot =~ ^[AB]$ && $hash =~ ^[a-f0-9]{64}$ ]]
     [[ $left =~ $uuid_re && $right =~ $uuid_re ]]
+    local data_link tree_link
+    data_link=${DATA_DEV_OVERRIDE:-$DEV_DIR/disk/by-partuuid/$left}
+    tree_link=${TREE_DEV_OVERRIDE:-$DEV_DIR/disk/by-partuuid/$right}
+    [[ -e $data_link && -e $tree_link ]]
+    # Resolve symlinks once so verify_whole_root and systemd-veritysetup attach
+    # operate on the exact same underlying device nodes (closing hotplug TOCTOU).
+    data=$(readlink -f "$data_link")
+    tree=$(readlink -f "$tree_link")
+    [[ -n $data && -n $tree ]]
+    [[ -b $data || -n $DATA_DEV_OVERRIDE || ( $ALLOW_REGULAR == 1 && -e $data ) ]]
+    [[ -b $tree || -n $TREE_DEV_OVERRIDE || ( $ALLOW_REGULAR == 1 && -e $tree ) ]]
     if [[ -z ${sectors:-} ]]; then
-        local data_real
-        data_real=$(readlink -f "$DEV_DIR/disk/by-partuuid/$left")
-        sectors=$(< "$SYS_DIR/class/block/${data_real##*/}/size")
+        sectors=$(< "$SYS_DIR/class/block/${data##*/}/size")
     fi
     [[ $sectors =~ ^[0-9]+$ && $sectors -gt 0 && $((sectors % 8)) -eq 0 ]]
     blocks=$((sectors / 8))
-    data=${DATA_DEV_OVERRIDE:-$DEV_DIR/disk/by-partuuid/$left}
-    tree=${TREE_DEV_OVERRIDE:-$DEV_DIR/disk/by-partuuid/$right}
-    [[ -b $data || -n $DATA_DEV_OVERRIDE || ( $ALLOW_REGULAR == 1 && -e $data ) ]]
-    [[ -b $tree || -n $TREE_DEV_OVERRIDE || ( $ALLOW_REGULAR == 1 && -e $tree ) ]]
 }
 
 activate_direct_slot() {
