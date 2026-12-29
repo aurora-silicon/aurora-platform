@@ -932,6 +932,71 @@ class UnitTests(unittest.TestCase):
         # An account that a failed desktop setup left has a group of its own.
         self.assertEqual(choose('alice', unfinished='alice').stdout, 'alice')
 
+    def test_text_wizard_adds_networkmanager_group_when_present(self):
+        script = (ROOT / 'libexec/aurora-firstboot').read_text()
+        setup_fn = script[script.index('setup_text() {'):script.index('# BEGIN authorized_key')]
+
+        for has_nm, expected_usermod, expected_nix in (
+            (True, '--append --groups wheel,networkmanager alice', 'extraGroups = [ "wheel" "networkmanager" ];'),
+            (False, '--append --groups wheel alice', 'extraGroups = [ "wheel" ];'),
+        ):
+            with self.subTest(networkmanager_group=has_nm), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                state = root / 'state'
+                state.mkdir()
+                (state / 'pending').write_text('')
+                (state / 'owner').write_text('alice\naurora\n')
+                nixos_dir = root / 'etc-nixos'
+                nixos_dir.mkdir()
+                (nixos_dir / 'owner.nix').write_text('{ ... }: {}\n')
+                (root / 'NIXOS').write_text('')
+                var_lib = root / 'var-lib-aurora'
+                var_lib.mkdir()
+                for name in ('passwd', 'shadow', 'group'):
+                    (root / name).write_text('')
+                usermod_log = root / 'usermod-args'
+                local_setup = (setup_fn
+                               .replace('/etc/hostname', str(root / 'hostname'))
+                               .replace('/proc/sys/kernel/hostname', str(root / 'kernel-hostname'))
+                               .replace('/etc/NIXOS', str(root / 'NIXOS'))
+                               .replace('/etc/nixos', str(nixos_dir))
+                               .replace('/var/lib/aurora', str(var_lib))
+                               .replace('/etc/gshadow', str(root / 'no-gshadow'))
+                               .replace('/etc/passwd', str(root / 'passwd'))
+                               .replace('/etc/shadow', str(root / 'shadow'))
+                               .replace('/etc/group', str(root / 'group'))
+                               .replace('"$(dirname -- "${BASH_SOURCE[0]}")/aurora-install-report"', 'true'))
+                nm_case = 'group:networkmanager) echo "networkmanager:x:57:" ;;' if has_nm else ''
+                subprocess.run(['bash', '-c', f"""
+                    set -euo pipefail
+                    state={state}
+                    recovery_key={state}/recovery-key
+                    nixos_hooks_off='aurora.firstboot.passwordHooks = false;'
+                    phase=declined
+                    prepare() {{ :; }}
+                    read_journal() {{ :; }}
+                    disk_rekeyed() {{ return 1; }}
+                    id() {{ if [[ ${{1:-}} == -u ]]; then echo 1000; else return 0; fi; }}
+                    getent() {{
+                      case $1:$2 in
+                        shadow:alice) echo 'alice:$y$hash:20812:0:99999:7:::' ;;
+                        {nm_case}
+                        *) return 2 ;;
+                      esac
+                    }}
+                    usermod() {{ printf '%s\\n' "$*" > {usermod_log}; }}
+                    chpasswd() {{ cat >/dev/null; }}
+                    label() {{ :; }}
+                    allow_wheel() {{ :; }}
+                    install_authorized_key() {{ :; }}
+                    fail() {{ printf 'FAIL: %s\\n' "$*" >&2; exit 1; }}
+                    {local_setup}
+                    setup_text
+                """], input='secret\nsecret\n', capture_output=True, text=True, check=True)
+                self.assertEqual(usermod_log.read_text().strip(), expected_usermod)
+                owner_nix = (nixos_dir / 'owner.nix').read_text()
+                self.assertIn(expected_nix, owner_nix)
+
 
 if __name__ == '__main__':
     unittest.main()
