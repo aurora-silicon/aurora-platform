@@ -23,6 +23,12 @@ clocks:
             enable it (1) so light work packs onto efficiency/medium cores when
             an energy model is present; Balanced on AC and Performance keep the
             boot baseline unless overridden in config.
+  wifi_ps   802.11 Wi-Fi power save (via iw) for verified Apple silicon drivers
+            (brcmfmac, apple_centauri, apple_centauri_t6050).  Off on AC,
+            desktops, and Performance; on in Power Saver and Balanced on
+            battery.  Respects explicit per-connection NetworkManager
+            802-11-wireless.powersave overrides and reconciles on link
+            activation, netdev hotplug/reprobe, and resume from sleep.
   platform  every kernel platform-profile handler (/sys/class/platform-profile)
             follows the profile: low-power, balanced, performance.  Only
             while the profile daemon does not drive the class itself:
@@ -66,6 +72,7 @@ import errno
 import json
 import os
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -253,6 +260,345 @@ CLUSTER_VALUES = ('online', 'offline')
 CLUSTER_DEFAULT_VALUES = {'power-saver': 'offline'}
 LOGIN1_IFACE = 'org.freedesktop.login1.Manager'
 LOGIN1_PATH = '/org/freedesktop/login1'
+NM_DEVICE_IFACE = 'org.freedesktop.NetworkManager.Device'
+# NM_DEVICE_STATE_IP_CONFIG (70) and NM_DEVICE_STATE_ACTIVATED (100).
+NM_DEVICE_ACTIVE_STATES = (70, 100)
+
+WIFI_NET_SYSFS = '/sys/class/net'
+WIFI_PS_VALUES = ('on', 'off')
+WIFI_PS_DEFAULT_DRIVERS = ('brcmfmac', 'apple_centauri', 'apple_centauri_t6050')
+WIFI_PS_DEFAULT_VALUES = {
+    'power-saver': 'on',
+    'balanced': 'off',
+    'balanced.battery': 'on',
+    'performance': 'off',
+}
+WIFI_PS_BASELINE_PREFIX = 'wifi_ps:'
+
+
+def wifi_iface_driver(iface, net_root=WIFI_NET_SYSFS):
+    """Return the bound driver basename for a wireless netdev, or None."""
+    driver_link = os.path.join(net_root, iface, 'device', 'driver')
+    if not os.path.islink(driver_link):
+        return None
+    try:
+        return os.path.basename(os.path.realpath(driver_link))
+    except OSError:
+        return None
+
+
+def wifi_iface_is_managed(iface):
+    """Whether iw reports @iface as a managed (station) wireless interface."""
+    try:
+        out = subprocess.run(['iw', 'dev', iface, 'info'],
+                             capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if out.returncode != 0:
+        return False
+    for line in out.stdout.splitlines():
+        if line.strip() == 'type managed':
+            return True
+    return False
+
+
+def wifi_get_powersave(iface):
+    """Return current 802.11 power_save ('on' or 'off') for @iface, or None."""
+    try:
+        out = subprocess.run(['iw', 'dev', iface, 'get', 'power_save'],
+                             capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    for line in out.stdout.splitlines():
+        low = line.strip().lower()
+        if low == 'power save: on':
+            return 'on'
+        if low == 'power save: off':
+            return 'off'
+    return None
+
+
+def wifi_set_powersave(iface, state):
+    """Set 802.11 power_save ('on' or 'off') on @iface via iw."""
+    if state not in WIFI_PS_VALUES:
+        return False
+    try:
+        out = subprocess.run(['iw', 'dev', iface, 'set', 'power_save', state],
+                             capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return out.returncode == 0
+
+
+def nm_profile_allows_auto(iface):
+    """Whether NetworkManager leaves 802-11-wireless.powersave at default (0).
+
+    Returns True when automatic management is allowed (missing nmcli binary,
+    inactive NetworkManager, disconnected interface, or default/0 powersave),
+    False for an explicit per-connection override (1=ignore, 2=disable,
+    3=enable), and None on transient lookup errors/timeouts so callers fail
+    closed and schedule a bounded retry.
+    """
+    env = dict(os.environ, LC_ALL='C')
+    try:
+        out = subprocess.run(['nmcli', '-g', 'GENERAL.CON-UUID', 'dev', 'show', iface],
+                             capture_output=True, text=True, timeout=2, env=env)
+    except FileNotFoundError:
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        err = (out.stderr or '').lower()
+        if out.returncode == 8 or 'not running' in err or 'not found' in err or 'no such' in err:
+            return True
+        return None
+    uuid = out.stdout.strip()
+    if not uuid or uuid == '--':
+        return True
+    try:
+        out = subprocess.run(['nmcli', '-g', '802-11-wireless.powersave',
+                              'con', 'show', 'uuid', uuid],
+                             capture_output=True, text=True, timeout=2, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    val = out.stdout.strip().lower()
+    return val in ('', '0', 'default') or val.startswith('0 ')
+
+
+class WifiPowersaveLeg:
+    """Manage 802.11 Wi-Fi power save across profiles and AC/battery state.
+
+    Discovers managed station interfaces dynamically so interfaces that probe
+    late at boot or reprobe across deep sleep are picked up automatically.
+    """
+
+    def __init__(self, values, drivers=WIFI_PS_DEFAULT_DRIVERS,
+                 net_root=WIFI_NET_SYSFS, iw_available=None,
+                 is_managed=wifi_iface_is_managed,
+                 get_ps=wifi_get_powersave, set_ps=wifi_set_powersave,
+                 nm_allows=nm_profile_allows_auto, on_baseline=None):
+        self.name = 'wifi_ps'
+        self.path = None
+        self.values = dict(values)
+        self.drivers = None if drivers is None else frozenset(drivers)
+        self.net_root = net_root
+        self.interfaces = []
+        self._iw_available = iw_available
+        self._is_managed = is_managed
+        self._get_ps = get_ps
+        self._set_ps = set_ps
+        self._nm_allows = nm_allows
+        self._on_baseline = on_baseline
+        self.baseline = None
+        self.applied = None
+        self._baselines = {}
+        self._baselines_dirty = False
+        self._last_key = None
+        self._needs_retry = False
+        self._started = False
+
+    def _discover_interfaces(self):
+        out = []
+        try:
+            names = sorted(os.listdir(self.net_root))
+        except OSError:
+            return out
+        for iface in names:
+            if not os.path.isdir(os.path.join(self.net_root, iface, 'wireless')):
+                continue
+            if iface.startswith(('awdl', 'p2p')):
+                continue
+            if self.drivers is not None:
+                drv = wifi_iface_driver(iface, self.net_root)
+                if drv not in self.drivers:
+                    continue
+            if not self._is_managed(iface):
+                continue
+            out.append(iface)
+        return out
+
+    def _summarize(self, states):
+        if not states:
+            return None
+        unique = set(states.values())
+        if len(unique) == 1:
+            return next(iter(unique))
+        return ','.join('%s=%s' % (k, states[k]) for k in sorted(states))
+
+    def start(self, saved=None):
+        available = self._iw_available() if callable(self._iw_available) else (
+            self._iw_available if self._iw_available is not None else bool(shutil.which('iw'))
+        )
+        if not available:
+            log('wifi_ps: iw not found; disabling Wi-Fi power-save leg')
+            return False
+        saved_map = saved if isinstance(saved, dict) else {}
+        self._baselines = {
+            k: v for k, v in saved_map.items()
+            if k.startswith(WIFI_PS_BASELINE_PREFIX) and v in WIFI_PS_VALUES
+        }
+        cur_states = {}
+        for iface in self._discover_interfaces():
+            cur = self._get_ps(iface)
+            if cur not in WIFI_PS_VALUES:
+                continue
+            key = WIFI_PS_BASELINE_PREFIX + iface
+            if key not in self._baselines:
+                self._baselines[key] = cur
+                self._baselines_dirty = True
+            cur_states[iface] = cur
+        base_states = {
+            k[len(WIFI_PS_BASELINE_PREFIX):]: v for k, v in self._baselines.items()
+        }
+        self.baseline = self._summarize(base_states)
+        self.applied = self._summarize(cur_states)
+        self._last_key = None
+        self._started = True
+        return True
+
+    def baselines(self):
+        return dict(self._baselines)
+
+    def consume_baselines_dirty(self):
+        dirty, self._baselines_dirty = self._baselines_dirty, False
+        return dirty
+
+    @property
+    def uses_source(self):
+        return any('.' in k for k in self.values)
+
+    def want(self, profile, source=None):
+        if source in SOURCES:
+            scoped = '%s.%s' % (profile, source)
+            if scoped in self.values:
+                return self.values[scoped]
+        if profile in self.values:
+            return self.values[profile]
+        return None
+
+    def apply(self, profile, source=None, reconcile=False):
+        if not self._started:
+            return False
+        key_tuple = (profile, source)
+        if not reconcile and key_tuple == self._last_key and self.applied is not None:
+            return False
+        target = self.want(profile, source)
+        self.interfaces = self._discover_interfaces()
+        if not self.interfaces:
+            self._needs_retry = False
+            self._last_key = key_tuple
+            self.applied = None
+            return False
+        changed = False
+        states = {}
+        saw_override = False
+        all_ok = True
+        for iface in self.interfaces:
+            allows = self._nm_allows(iface)
+            if allows is False:
+                saw_override = True
+                continue
+            if allows is None:
+                all_ok = False
+                continue
+            cur = self._get_ps(iface)
+            if cur not in WIFI_PS_VALUES:
+                all_ok = False
+                continue
+            bkey = WIFI_PS_BASELINE_PREFIX + iface
+            if bkey not in self._baselines:
+                self._baselines[bkey] = cur
+                self._baselines_dirty = True
+                # Persist newly discovered hotplug baselines before writing so
+                # a crash mid-apply cannot lose the pre-change boot state.
+                if self._on_baseline is not None:
+                    self._on_baseline()
+            iface_target = target if target is not None else self._baselines.get(bkey)
+            if iface_target not in WIFI_PS_VALUES:
+                states[iface] = cur
+                continue
+            if cur != iface_target:
+                if self._set_ps(iface, iface_target):
+                    states[iface] = iface_target
+                    changed = True
+                else:
+                    log('wifi_ps: cannot set power_save %s on %s' % (iface_target, iface))
+                    states[iface] = cur
+                    all_ok = False
+            else:
+                states[iface] = cur
+        self._needs_retry = not all_ok
+        self._last_key = key_tuple if all_ok else None
+        if states:
+            self.applied = self._summarize(states)
+        elif saw_override:
+            self.applied = 'override'
+        else:
+            self.applied = None
+        return changed
+
+    def end(self):
+        failed = {}
+        if self._started:
+            for iface in self._discover_interfaces():
+                bkey = WIFI_PS_BASELINE_PREFIX + iface
+                base = self._baselines.get(bkey)
+                if base not in WIFI_PS_VALUES:
+                    continue
+                allows = self._nm_allows(iface)
+                if allows is False:
+                    continue
+                # Keep the baseline for a restart if restoring safely is
+                # impossible because NetworkManager or iw did not respond.
+                cur = self._get_ps(iface) if allows else None
+                if cur not in WIFI_PS_VALUES or (cur != base and not self._set_ps(iface, base)):
+                    failed[bkey] = base
+        self.applied = None
+        self._last_key = None
+        self._started = False
+        return failed
+
+
+def wifi_ps_leg(conf):
+    raw = conf.get('wifi_ps', '').lower()
+    if raw in ('off', 'no', '0', 'false'):
+        return None
+    values = dict(WIFI_PS_DEFAULT_VALUES)
+    for profile in PROFILES:
+        key = 'wifi_ps.%s' % profile
+        if key in conf:
+            v = conf[key].lower()
+            if v in WIFI_PS_VALUES:
+                values[profile] = v
+                for src in SOURCES:
+                    values.pop('%s.%s' % (profile, src), None)
+            else:
+                log('%s=%r invalid (expected on or off); ignoring' % (key, conf[key]))
+        for src in SOURCES:
+            skey = 'wifi_ps.%s.%s' % (profile, src)
+            if skey in conf:
+                v = conf[skey].lower()
+                if v in WIFI_PS_VALUES:
+                    values['%s.%s' % (profile, src)] = v
+                else:
+                    log('%s=%r invalid (expected on or off); ignoring' % (skey, conf[skey]))
+    drivers = WIFI_PS_DEFAULT_DRIVERS
+    if 'wifi_ps.drivers' in conf:
+        tokens = [t.strip() for t in conf['wifi_ps.drivers'].replace(',', ' ').split() if t.strip()]
+        if any(t.lower() in ('*', 'all') for t in tokens):
+            drivers = None
+        else:
+            drivers = tuple(tokens)
+    kwargs = {'drivers': drivers, 'net_root': conf.get('_net_root', WIFI_NET_SYSFS)}
+    for opt in ('iw_available', 'is_managed', 'get_ps', 'set_ps', 'nm_allows'):
+        ckey = '_wifi_' + opt
+        if ckey in conf:
+            kwargs[opt] = conf[ckey]
+    return WifiPowersaveLeg(values, **kwargs)
 
 
 def parse_cpulist(text):
@@ -695,6 +1041,9 @@ def legs_from_config(conf, legs=LEGS):
         out.append(Leg(name, path, values, capped_keys=capped))
     if conf.get('platform', '').lower() not in ('off', 'no', '0', 'false'):
         out.extend(platform_legs(conf.get('_platform_root', PLATFORM_PROFILE)))
+    wifi = wifi_ps_leg(conf)
+    if wifi is not None:
+        out.append(wifi)
     out.extend(cluster_legs(conf))
     return out
 
@@ -823,7 +1172,7 @@ def daemon_drives_class():
     return False
 
 
-def apply_legs(legs, profile, class_driven, source=None):
+def apply_legs(legs, profile, class_driven, source=None, reconcile_wifi=False):
     """Apply the profile (and power source, when relevant) to each leg; the
     platform legs let go while the profile daemon drives the class.  Returns
     the names of the legs written."""
@@ -831,8 +1180,12 @@ def apply_legs(legs, profile, class_driven, source=None):
     for leg in legs:
         if class_driven and leg.name.startswith('platform:'):
             leg.let_go()
-        elif profile in PROFILES and leg.apply(profile, source):
-            changed.append(leg.name)
+        elif profile in PROFILES:
+            if isinstance(leg, WifiPowersaveLeg):
+                if leg.apply(profile, source, reconcile=reconcile_wifi):
+                    changed.append(leg.name)
+            elif leg.apply(profile, source):
+                changed.append(leg.name)
     return changed
 
 
@@ -849,7 +1202,7 @@ def set_profile(profile):
     return False
 
 
-def monitor(watch_sleep=False):
+def monitor(watch_sleep=False, watch_network=False):
     """busctl printing a line for each profile change and each time a profile
     daemon starts or stops, so a daemon that starts after us is noticed."""
     args = ['busctl', '--system', 'monitor', '--json=short']
@@ -861,10 +1214,30 @@ def monitor(watch_sleep=False):
     if watch_sleep:
         args.append("--match=type='signal',sender='org.freedesktop.login1',interface='%s',member='PrepareForSleep',path='%s'"
                     % (LOGIN1_IFACE, LOGIN1_PATH))
+    if watch_network:
+        args.append("--match=type='signal',sender='org.freedesktop.NetworkManager',"
+                    "interface='%s',member='StateChanged'"
+                    % NM_DEVICE_IFACE)
     try:
         return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
     except OSError:
         return None
+
+
+def nm_device_activated(line):
+    """Whether a busctl --json=short line is a NetworkManager device entering
+    IP_CONFIG or ACTIVATED, when NM may have written its default Wi-Fi PS."""
+    try:
+        msg = json.loads(line)
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return False
+    if not isinstance(msg, dict):
+        return False
+    if msg.get('type') != 'signal' or msg.get('interface') != NM_DEVICE_IFACE or msg.get('member') != 'StateChanged':
+        return False
+    payload = msg.get('payload')
+    data = payload.get('data') if isinstance(payload, dict) else None
+    return isinstance(data, list) and bool(data) and data[0] in NM_DEVICE_ACTIVE_STATES
 
 
 def sleep_event_state(line):
@@ -907,17 +1280,30 @@ def is_power_supply_event(data):
     return b'\0SUBSYSTEM=power_supply\0' in data + b'\0'
 
 
-def drain_power_supply_events(sock):
-    """Read every queued uevent; True when one of them is a power supply's."""
-    found = False
+def is_net_event(data):
+    """Whether a kernel uevent reports a network interface appearing or renaming."""
+    padded = data + b'\0'
+    return (b'\0SUBSYSTEM=net\0' in padded and
+            (b'\0ACTION=add\0' in padded or b'\0ACTION=move\0' in padded))
+
+
+def drain_uevents(sock):
+    """Read every queued uevent; return (power_supply_changed, net_changed)."""
+    power = net = False
     while True:
         try:
             data = sock.recv(16384)
         except BlockingIOError:
-            return found
-        except OSError:     # ENOBUFS: events were dropped; read the source again
-            return True
-        found = found or is_power_supply_event(data)
+            return power, net
+        except OSError:     # ENOBUFS: events were dropped; re-check both
+            return True, True
+        power = power or is_power_supply_event(data)
+        net = net or is_net_event(data)
+
+
+def drain_power_supply_events(sock):
+    """Read every queued uevent; True when one of them is a power supply's."""
+    return drain_uevents(sock)[0]
 
 
 def load_baselines(path=BASELINES):
@@ -973,7 +1359,10 @@ def main():
     conf = load_config()
     saved = load_baselines()
     legs = [leg for leg in legs_from_config(conf)
-            if leg.start(saved if isinstance(leg, ClusterLeg) else saved.get(leg.path))]
+            if leg.start(saved if isinstance(leg, (ClusterLeg, WifiPowersaveLeg)) else saved.get(leg.path))]
+    for leg in legs:
+        if isinstance(leg, WifiPowersaveLeg):
+            leg.consume_baselines_dirty()
     active = set()
     for leg in legs:
         active.update(leg.baselines())
@@ -1007,21 +1396,33 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     c_legs = [leg for leg in legs if isinstance(leg, ClusterLeg)]
+    w_legs = [leg for leg in legs if isinstance(leg, WifiPowersaveLeg)]
     has_clusters = bool(c_legs)
-    mon = monitor(watch_sleep=has_clusters)
+    has_wifi = bool(w_legs)
+    for leg in w_legs:
+        leg._on_baseline = lambda: save_baselines(legs, saved=unrestored)
+    mon = monitor(watch_sleep=has_clusters or has_wifi, watch_network=has_wifi)
     source = power_source()
     # Follow power-supply uevents on battery-equipped machines whenever Low Power
-    # Mode scheduling or any leg distinguishes battery from adapter power.
+    # Mode scheduling or any leg distinguishes battery from adapter power, and
+    # net uevents whenever Wi-Fi power save is managed (for hotplug / deep sleep).
     follow_source = mode in ('battery', 'adapter') or (
         source is not None and any(leg.uses_source for leg in legs)
     )
-    events = uevents() if follow_source else None
+    events = uevents() if (follow_source or has_wifi) else None
     profile = active_profile()
     driven = daemon_drives_class()
     said_driven = False
     last_state = None
     sleeping = False
     resumed = has_clusters  # reconcile any already-offlined cluster on startup
+    wifi_reconcile = has_wifi
+    # Delayed one-shot reconcile catches late NM dispatcher / udev hooks or
+    # transient iw failures without periodic polling.
+    WIFI_RECONCILE_DELAY = 2.0
+    WIFI_MAX_RETRIES = 3
+    wifi_reconcile_at = None
+    wifi_retry_count = 0
     while True:
         target = sched.update(source, profile)
         if target and set_profile(target):
@@ -1044,7 +1445,17 @@ def main():
                 for leg in c_legs
             ):
                 inhibitor.acquire()
-            changed = apply_legs(legs, profile, driven, source)
+            changed = apply_legs(legs, profile, driven, source, reconcile_wifi=wifi_reconcile)
+            if profile in PROFILES:
+                wifi_reconcile = False
+            if any(leg.consume_baselines_dirty() for leg in w_legs):
+                save_baselines(legs, saved=unrestored)
+            if any(leg._needs_retry for leg in w_legs):
+                if wifi_reconcile_at is None and wifi_retry_count < WIFI_MAX_RETRIES:
+                    wifi_retry_count += 1
+                    wifi_reconcile_at = time.monotonic() + WIFI_RECONCILE_DELAY * wifi_retry_count
+            else:
+                wifi_retry_count = 0
             if resumed:
                 for leg in c_legs:
                     if leg.reconcile_after_resume() and leg.name not in changed:
@@ -1058,19 +1469,29 @@ def main():
         state = {'profile': profile, 'source': source, 'low_power_mode': mode,
                  'legs': {leg.name: leg.applied for leg in legs},
                  'restore': sched.previous}
+        if w_legs and profile in PROFILES:
+            state['wifi_ps_interfaces'] = w_legs[0].interfaces
         if state != last_state and write_status(state):
             last_state = state
-        # Wait for a profile change on D-Bus or a power supply uevent. Only
-        # when busctl, or the uevent socket a mode needs, is missing are the
-        # two read on a timer.
+        # Wait for a profile change on D-Bus or a kernel uevent. Only when
+        # busctl, or the uevent socket a mode needs, is missing are the two
+        # read on a timer.
         watched = [f for f in (mon.stdout if mon else None, events) if f is not None]
-        polling = mon is None or (follow_source and events is None)
+        polling = mon is None or ((follow_source or has_wifi) and events is None)
         timeout = SOURCE_PERIOD if polling else None
+        if wifi_reconcile_at is not None:
+            rem = max(0.0, wifi_reconcile_at - time.monotonic())
+            timeout = rem if timeout is None else min(timeout, rem)
         ready, _, _ = select.select(watched, [], [], timeout)
         if not ready:
+            if wifi_reconcile_at is not None and time.monotonic() >= wifi_reconcile_at:
+                wifi_reconcile_at = None
+                wifi_reconcile = has_wifi
             profile = active_profile()
             driven = daemon_drives_class()
             source = power_source()
+            if polling and has_wifi:
+                wifi_reconcile = True
             continue
         if mon and mon.stdout in ready:
             line = mon.stdout.readline()
@@ -1078,21 +1499,42 @@ def main():
                 mon.wait()
                 # Rate limit: while the bus is down a new busctl exits at once.
                 time.sleep(1)
-                mon = monitor(watch_sleep=has_clusters)
+                mon = monitor(watch_sleep=has_clusters or has_wifi, watch_network=has_wifi)
                 sleeping = False
                 resumed = has_clusters
+                wifi_reconcile = has_wifi
+                wifi_retry_count = 0
             else:
                 sleep_state = sleep_event_state(line)
                 if sleep_state is True:
                     sleeping = True
                 elif sleep_state is False:
                     sleeping = False
-                    resumed = True
+                    resumed = has_clusters
+                    wifi_reconcile = has_wifi
+                    wifi_retry_count = 0
+                    if has_wifi:
+                        wifi_reconcile_at = time.monotonic() + WIFI_RECONCILE_DELAY
                     source = power_source()
+                elif has_wifi and nm_device_activated(line):
+                    wifi_reconcile = True
+                    wifi_retry_count = 0
+                    wifi_reconcile_at = time.monotonic() + WIFI_RECONCILE_DELAY
+                else:
+                    wifi_retry_count = 0
             profile = active_profile()
             driven = daemon_drives_class()
-        if events in ready and drain_power_supply_events(events):
-            source = power_source()
+        if events in ready:
+            power_changed, net_changed = drain_uevents(events)
+            if power_changed:
+                source = power_source()
+                wifi_retry_count = 0
+                if has_wifi:
+                    wifi_reconcile_at = time.monotonic() + WIFI_RECONCILE_DELAY
+            if net_changed and has_wifi:
+                wifi_reconcile = True
+                wifi_retry_count = 0
+                wifi_reconcile_at = time.monotonic() + WIFI_RECONCILE_DELAY
 
 
 if __name__ == '__main__':
