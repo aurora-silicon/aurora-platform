@@ -1487,7 +1487,11 @@ setup_text() {
   local uid
   uid=$(id -u "$username")
   (( uid >= 1000 && uid < 60000 )) || fail 'Owner account has an unexpected user ID'
-  usermod --append --groups wheel "$username"
+  local owner_groups=(wheel)
+  ! getent group networkmanager >/dev/null || owner_groups+=(networkmanager)
+  local group_list
+  group_list=$(IFS=,; printf '%s' "${owner_groups[*]}")
+  usermod --append --groups "$group_list" "$username"
   if (( seal )); then
     seal_result=''
     seal_disk "$username" "$password"
@@ -1516,13 +1520,15 @@ setup_text() {
     local hooks=''
     ! disk_rekeyed || hooks="
   $nixos_hooks_off"
+    local extra_groups
+    printf -v extra_groups ' "%s"' "${owner_groups[@]}"
     cat > /etc/nixos/owner.nix.new <<EOF
 # Aurora image machine configuration
 { ... }: {
   networking.hostName = "$hostname";$hooks
   users.users."$username" = {
     isNormalUser = true;
-    extraGroups = [ "wheel" ];
+    extraGroups = [${extra_groups} ];
     hashedPasswordFile = "/var/lib/aurora/owner-password.hash";
   };
 }
