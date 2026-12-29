@@ -378,10 +378,10 @@ def cmd_seal(sysobj, args):
     with tempfile.TemporaryDirectory(prefix='aurora-vr-seal-') as work:
         hash_file = os.path.join(work, f'{slot}.hash')
         run_tool([verity, 'format', '--hash=sha256', '--data-block-size=4096', '--hash-block-size=4096',
-                  f'--root-hash-file={hash_file}', image, tree], 'veritysetup format', sysobj=sysobj)
+                  f'--root-hash-file={hash_file}', '--', image, tree], 'veritysetup format', sysobj=sysobj)
         with open(hash_file, 'r') as f:
             roothash = f.read().strip().lower()
-        run_tool([verity, 'verify', image, tree, roothash], 'veritysetup verify', sysobj=sysobj)
+        run_tool([verity, 'verify', '--', image, tree, roothash], 'veritysetup verify', sysobj=sysobj)
     left, right = roothash_to_partuuids(roothash)
     if args.gpt:
         build_gpt_image(sysobj, image, tree, args.gpt, left, right)
@@ -436,7 +436,7 @@ def cmd_verify(sysobj, args):
         tree = args.tree or m['tree']
         if not os.path.isfile(image) or not os.path.isfile(tree):
             raise Refusal(f'slot {slot} image ({image}) or tree ({tree}) is missing.')
-        run_tool([verity, 'verify', image, tree, roothash], f'veritysetup verify (slot {slot})', sysobj=sysobj)
+        run_tool([verity, 'verify', '--', image, tree, roothash], f'veritysetup verify (slot {slot})', sysobj=sysobj)
         print(f'slot {slot}: verified ({roothash})')
     if args.uki:
         secboot = find_aurora_secboot(sysobj, args.aurora_secboot)
@@ -476,7 +476,7 @@ def cmd_stage(sysobj, args):
     for slot, m in ((candidate, cand_m), (fallback, fall_m)):
         if not os.path.isfile(m['image']) or not os.path.isfile(m['tree']):
             raise Refusal(f'slot {slot} image or verity tree is missing.')
-        run_tool([verity, 'verify', m['image'], m['tree'], m['roothash']],
+        run_tool([verity, 'verify', '--', m['image'], m['tree'], m['roothash']],
                  f'veritysetup verify (slot {slot})', sysobj=sysobj)
 
     etc = _resolve_etc_dir(sysobj, args)
@@ -760,21 +760,29 @@ def check_runtime_health(sysobj, require_auth_state=False, expected_roothash=Non
             )
 
     mountinfo = sysobj.read('/proc/self/mountinfo', '')
-    root_ok = False
-    var_ok = False
+    root_entries = []
+    var_entries = []
     for line in mountinfo.splitlines():
         fields = line.split()
         if len(fields) < 6:
             continue
-        opts = set(fields[5].split(','))
-        if fields[2] == root_dev and fields[3] == '/' and fields[4] == '/' and 'ro' in opts:
-            root_ok = True
-        if (fields[2] == state_dev and fields[3] == '/' and fields[4] == '/var'
-                and {'rw', 'nosuid', 'nodev'}.issubset(opts)):
-            var_ok = True
-    if not root_ok:
+        if fields[4] == '/':
+            root_entries.append((fields[2], fields[3], set(fields[5].split(','))))
+        elif fields[4] == '/var':
+            var_entries.append((fields[2], fields[3], set(fields[5].split(','))))
+    if len(root_entries) != 1:
+        if len(root_entries) > 1:
+            raise Refusal('/ has duplicate stacked mounts in /proc/self/mountinfo.')
         raise Refusal('/ is not mounted read-only from the verified dm-verity root.')
-    if not var_ok:
+    r_dev, r_root, r_opts = root_entries[-1]
+    if not (r_dev == root_dev and r_root == '/' and 'ro' in r_opts):
+        raise Refusal('/ is not mounted read-only from the verified dm-verity root.')
+    if len(var_entries) != 1:
+        if len(var_entries) > 1:
+            raise Refusal('/var has duplicate stacked mounts in /proc/self/mountinfo.')
+        raise Refusal('/var is not mounted rw,nosuid,nodev from the LUKS2 persistent mapping.')
+    v_dev, v_root, v_opts = var_entries[-1]
+    if not (v_dev == state_dev and v_root == '/' and {'rw', 'nosuid', 'nodev'}.issubset(v_opts)):
         raise Refusal('/var is not mounted rw,nosuid,nodev from the LUKS2 persistent mapping.')
 
     if require_auth_state:
@@ -789,10 +797,13 @@ def check_runtime_health(sysobj, require_auth_state=False, expected_roothash=Non
         if not re.search(r'(?m)^\s*sector size:\s+4096\b', st):
             raise Refusal('persistent volume does not use 4096-byte sectors.')
 
+    var_dir = sysobj.path('/var')
     var_home = sysobj.path('/var/home')
     home = sysobj.path('/home')
-    if not os.path.isdir(var_home):
-        raise Refusal('/var/home is missing.')
+    if os.path.islink(var_dir):
+        raise Refusal('/var must not be a symlink.')
+    if os.path.islink(var_home) or not os.path.isdir(var_home):
+        raise Refusal('/var/home must be a directory (not a symlink).')
     if not os.path.islink(home) or os.readlink(home) != 'var/home':
         raise Refusal('/home must be a symlink to var/home.')
 

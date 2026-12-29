@@ -172,16 +172,35 @@ verify_authenticated_snapshot() {
     [[ $rc == 0 ]]
 }
 
+verify_unique_state_uuid_device() {
+    local real_dev=$1
+    local -a matches=("$real_dev")
+    local blkid_line rp item seen
+    while IFS= read -r blkid_line; do
+        [[ -n $blkid_line && -e $blkid_line ]] || continue
+        rp=$(readlink -f "$blkid_line") || continue
+        [[ -n $rp && -e $rp ]] || continue
+        seen=0
+        for item in "${matches[@]}"; do
+            if [[ $item == "$rp" ]]; then
+                seen=1
+                break
+            fi
+        done
+        if [[ $seen -eq 0 ]]; then
+            matches+=("$rp")
+        fi
+    done < <("$BLKID" -t "UUID=$expected_uuid" -o device 2>/dev/null || true)
+    [[ ${#matches[@]} -eq 1 ]]
+}
+
 slot=$(< "$RUN_DIR/checked-root")
 [[ $slot =~ ^[AB]$ ]]
 
-uuid_file=""
-if [[ -f $ETC_DIR/state.uuid && ! -L $ETC_DIR/state.uuid ]]; then
-    uuid_file="$ETC_DIR/state.uuid"
-elif [[ -f $SYSROOT/etc/aurora/verified-root/state.uuid && ! -L $SYSROOT/etc/aurora/verified-root/state.uuid ]]; then
-    uuid_file="$SYSROOT/etc/aurora/verified-root/state.uuid"
-fi
-[[ -n $uuid_file ]]
+# Trust boundary: state.uuid and require-authenticated-state must both come
+# strictly from initrd $ETC_DIR (signed UKI), never from $SYSROOT.
+uuid_file="$ETC_DIR/state.uuid"
+[[ -f $uuid_file && ! -L $uuid_file ]]
 expected_uuid=$(< "$uuid_file")
 [[ $expected_uuid =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
 expected_uuid=${expected_uuid,,}
@@ -207,6 +226,10 @@ case "${1:-}" in
             exit 1
         fi
         real_dev=$(readlink -f "$state_dev")
+        if ! verify_unique_state_uuid_device "$real_dev"; then
+            printf 'STATE refused %s duplicate-state-uuid\n' "$slot" >&2
+            exit 1
+        fi
         actual_type=$("$BLKID" -s TYPE -o value "$real_dev")
         actual_uuid=$("$BLKID" -s UUID -o value "$real_dev")
         if [[ $actual_type != crypto_LUKS || ${actual_uuid,,} != "${expected_uuid,,}" ]]; then
@@ -272,10 +295,22 @@ case "${1:-}" in
             [[ $(< "$RUN_DIR/authenticated-state") == "$slot" ]]
         fi
         dev=$(< "$dm_dir/dev")
-        mount_opts=$(awk -v dev="$dev" -v mp="$SYSROOT/var" '$3 == dev && $4 == "/" && $5 == mp { print $6; exit }' "$PROC_DIR/self/mountinfo")
+        mount_opts=$(awk -v dev="$dev" -v mp="${SYSROOT%/}/var" '
+            $5 == mp {
+                count++
+                last_dev = $3
+                last_root = $4
+                last_opts = $6
+            }
+            END {
+                if (count == 1 && last_dev == dev && last_root == "/") {
+                    print last_opts
+                }
+            }
+        ' "$PROC_DIR/self/mountinfo")
         [[ -n $mount_opts ]]
         [[ ,$mount_opts, == *,rw,* && ,$mount_opts, == *,nosuid,* && ,$mount_opts, == *,nodev,* ]]
-        [[ -L $SYSROOT/home && $(readlink "$SYSROOT/home") == var/home && -d $SYSROOT/var/home ]]
+        [[ ! -L $SYSROOT/var && -L $SYSROOT/home && $(readlink "$SYSROOT/home") == var/home && ! -L $SYSROOT/var/home && -d $SYSROOT/var/home ]]
         printf '%s\n' "$slot" >"$RUN_DIR/checked-state"
         chmod 0600 "$RUN_DIR/checked-state"
         printf 'STATE mounted %s luks2\n' "$slot"

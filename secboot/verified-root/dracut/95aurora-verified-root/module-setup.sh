@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Fedora dracut module for Aurora verified read-only A/B dm-verity root
 # and authenticated writable LUKS2 /var & /var/home state.
+# shellcheck disable=SC2154
 
 check() {
     local etc=${AURORA_VERIFIED_ROOT_ETC:-/etc/aurora/verified-root}
@@ -17,7 +18,7 @@ install() {
     local etc=${AURORA_VERIFIED_ROOT_ETC:-/etc/aurora/verified-root}
     local binary path
 
-    for binary in bash awk veritysetup dmsetup cryptsetup blkid modprobe udevadm chmod cmp cp dd head od grep readlink cat mkdir rm sync systemctl mountpoint; do
+    for binary in bash awk veritysetup dmsetup cryptsetup blkid modprobe udevadm chmod cmp cp dd head ln od grep readlink cat mkdir rm sleep sync systemctl mountpoint; do
         if path=$(command -v "$binary"); then
             inst_binary "$path" || return 1
         else

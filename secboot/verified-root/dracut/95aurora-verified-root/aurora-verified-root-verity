@@ -36,6 +36,9 @@ SYSTEMD_RUN_DIR=/run/systemd/system
 SELECT_BIN=/usr/libexec/aurora/aurora-verified-root-select
 ALLOW_REGULAR=0
 SKIP_UDEV_SETTLE=0
+WAIT_TIMEOUT=60
+WAIT_INTERVAL=0.25
+TRIAL_WAIT_TIMEOUT=5
 DATA_DEV_OVERRIDE=""
 TREE_DEV_OVERRIDE=""
 
@@ -55,37 +58,53 @@ if _aurora_vr_test_mode; then
     SELECT_BIN=${AURORA_VR_SELECT_BIN:-$SELECT_BIN}
     ALLOW_REGULAR=${AURORA_VR_ALLOW_REGULAR:-0}
     SKIP_UDEV_SETTLE=${AURORA_VR_SKIP_UDEV_SETTLE:-0}
+    WAIT_TIMEOUT=${AURORA_VR_WAIT_TIMEOUT:-$WAIT_TIMEOUT}
+    WAIT_INTERVAL=${AURORA_VR_WAIT_INTERVAL:-$WAIT_INTERVAL}
+    TRIAL_WAIT_TIMEOUT=${AURORA_VR_TRIAL_WAIT_TIMEOUT:-$TRIAL_WAIT_TIMEOUT}
     DATA_DEV_OVERRIDE=${AURORA_VR_DATA_DEV:-}
     TREE_DEV_OVERRIDE=${AURORA_VR_TREE_DEV:-}
 fi
 
+_copy_run_file() {
+    local src=$1 dest=$2
+    [[ ! -d $dest ]] || return 1
+    cp -T -- "$src" "$dest" || return 1
+    chmod 0600 "$dest" || return 1
+}
+
 persist_handoff_metadata() {
-    local old_umask
-    old_umask=$(umask)
-    umask 077
-    mkdir -p "$RUN_DIR"
-    chmod 0700 "$RUN_DIR"
+    local old_umask rc=0
+    old_umask=$(umask) || return 1
+    umask 077 || return 1
+    {
+        mkdir -p "$RUN_DIR" &&
+        chmod 0700 "$RUN_DIR"
+    } || rc=1
     local rel
-    for rel in policy.json candidate-slot fallback-slot expected-A expected-B expected-root \
-               expected-kernel state.uuid; do
-        if [[ -f $ETC_DIR/$rel && ! -L $ETC_DIR/$rel ]]; then
-            cp "$ETC_DIR/$rel" "$RUN_DIR/$rel"
-            chmod 0600 "$RUN_DIR/$rel"
+    if [[ $rc -eq 0 ]]; then
+        for rel in policy.json candidate-slot fallback-slot expected-A expected-B expected-root \
+                   expected-kernel state.uuid; do
+            if [[ -f $ETC_DIR/$rel && ! -L $ETC_DIR/$rel ]]; then
+                _copy_run_file "$ETC_DIR/$rel" "$RUN_DIR/$rel" || { rc=1; break; }
+            fi
+        done
+    fi
+    if [[ $rc -eq 0 ]]; then
+        if [[ -f $ETC_DIR/require-authenticated-state && ! -L $ETC_DIR/require-authenticated-state ]]; then
+            _copy_run_file "$ETC_DIR/require-authenticated-state" "$RUN_DIR/require-authenticated-state" || rc=1
+        else
+            rm -f "$RUN_DIR/require-authenticated-state" || rc=1
         fi
-    done
-    if [[ -f $ETC_DIR/require-authenticated-state && ! -L $ETC_DIR/require-authenticated-state ]]; then
-        cp "$ETC_DIR/require-authenticated-state" "$RUN_DIR/require-authenticated-state"
-        chmod 0600 "$RUN_DIR/require-authenticated-state"
-    else
-        rm -f "$RUN_DIR/require-authenticated-state"
     fi
-    if [[ -f $ETC_DIR/trial/spent && ! -L $ETC_DIR/trial/spent ]]; then
-        mkdir -p "$RUN_DIR/trial"
-        chmod 0700 "$RUN_DIR/trial"
-        cp "$ETC_DIR/trial/spent" "$RUN_DIR/trial/spent"
-        chmod 0600 "$RUN_DIR/trial/spent"
+    if [[ $rc -eq 0 && -f $ETC_DIR/trial/spent && ! -L $ETC_DIR/trial/spent ]]; then
+        {
+            mkdir -p "$RUN_DIR/trial" &&
+            chmod 0700 "$RUN_DIR/trial" &&
+            _copy_run_file "$ETC_DIR/trial/spent" "$RUN_DIR/trial/spent"
+        } || rc=1
     fi
-    umask "$old_umask"
+    umask "$old_umask" || rc=1
+    return "$rc"
 }
 
 _verify_record_readback() {
@@ -129,11 +148,13 @@ verify_cmdline_roothash() {
 verify_whole_root() {
     local slot=$1 data=$2 tree=$3 hash=$4 rc reason
     local old_umask
-    old_umask=$(umask)
-    umask 077
-    mkdir -p "$RUN_DIR"
-    chmod 0700 "$RUN_DIR"
-    if "$VERITYSETUP" verify "$data" "$tree" "$hash" >"$RUN_DIR/verity-check" 2>&1; then
+    old_umask=$(umask) || exit 1
+    umask 077 || exit 1
+    if ! mkdir -p "$RUN_DIR" || ! chmod 0700 "$RUN_DIR"; then
+        umask "$old_umask"
+        exit 1
+    fi
+    if "$VERITYSETUP" verify -- "$data" "$tree" "$hash" >"$RUN_DIR/verity-check" 2>&1; then
         umask "$old_umask"
         return 0
     else
@@ -152,6 +173,88 @@ verify_whole_root() {
     fi
     printf 'VERITY refused %s %s\n' "$slot" "$reason"
     return 1
+}
+
+_collect_expected_partuuids() {
+    local spec_file=$1
+    local uuid_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    local slot hash left right sectors
+    [[ -f $spec_file && ! -L $spec_file ]] || return 0
+    read -r slot hash left right sectors <"$spec_file" || return 0
+    [[ $slot =~ ^[AB]$ && $hash =~ ^[a-f0-9]{64}$ ]] || return 0
+    [[ $left =~ $uuid_re && $right =~ $uuid_re ]] || return 0
+    [[ -z $DATA_DEV_OVERRIDE ]] && expected_links+=("$DEV_DIR/disk/by-partuuid/$left")
+    [[ -z $TREE_DEV_OVERRIDE ]] && expected_links+=("$DEV_DIR/disk/by-partuuid/$right")
+    return 0
+}
+
+_trial_device_ready() {
+    if [[ -n ${TRIAL_DEV_OVERRIDE:-} ]]; then
+        [[ -e $TRIAL_DEV_OVERRIDE ]]
+        return $?
+    fi
+    if [[ -e ${DEV_TRIAL:-$DEV_DIR/disk/by-partlabel/aurora-trial} ]]; then
+        return 0
+    fi
+    local blkid_bin=${BLKID:-$(_aurora_vr_resolve_sys_bin blkid)}
+    if [[ -x $blkid_bin ]] && "$blkid_bin" -t PARTLABEL=aurora-trial -o device >/dev/null 2>&1; then
+        return 0
+    fi
+    local node
+    for node in "$SYS_DIR"/block/vd* "$SYS_DIR"/block/nvme*; do
+        [[ -r $node/serial && $(< "$node/serial") == aurora-trial ]] || continue
+        [[ -e $DEV_DIR/${node##*/} ]] && return 0
+    done
+    return 1
+}
+
+wait_for_boot_devices() {
+    local wait_trial=$1
+    shift
+    local -a expected_links=()
+    local spec link all_ready waited=0
+    for spec in "$@"; do
+        _collect_expected_partuuids "$spec"
+    done
+
+    local timeout=$WAIT_TIMEOUT trial_timeout=$TRIAL_WAIT_TIMEOUT
+    [[ $timeout =~ ^[0-9]+$ ]] || timeout=60
+    [[ $trial_timeout =~ ^[0-9]+$ ]] || trial_timeout=5
+    local deadline=$((SECONDS + timeout))
+
+    if [[ ${#expected_links[@]} -gt 0 ]]; then
+        while :; do
+            all_ready=1
+            for link in "${expected_links[@]}"; do
+                if [[ ! -b $link && ! ( $ALLOW_REGULAR == 1 && -e $link ) ]]; then
+                    all_ready=0
+                    break
+                fi
+            done
+            if [[ $all_ready -eq 1 || $SECONDS -ge $deadline ]]; then
+                break
+            fi
+            waited=1
+            sleep "$WAIT_INTERVAL"
+        done
+    fi
+
+    if [[ $waited -eq 1 && $SKIP_UDEV_SETTLE != 1 && -x $UDEVADM ]]; then
+        "$UDEVADM" settle --timeout=10 || true
+    fi
+
+    if [[ $wait_trial == yes ]]; then
+        local trial_deadline=$((SECONDS + trial_timeout))
+        if (( trial_deadline > deadline )); then
+            trial_deadline=$deadline
+        fi
+        while ! _trial_device_ready; do
+            if (( SECONDS >= trial_deadline )); then
+                break
+            fi
+            sleep "$WAIT_INTERVAL"
+        done
+    fi
 }
 
 read_slot_spec() {
@@ -205,6 +308,7 @@ activate_direct_slot() {
     if [[ $is_trial == no && -f $RUN_DIR/confirmed-device ]]; then
         local dev_path
         dev_path=$(< "$RUN_DIR/confirmed-device")
+        [[ -b $dev_path || $ALLOW_REGULAR == 1 ]]
         cmp -s -n 4096 "$ETC_DIR/trial/good" "$dev_path"
         dd if="$ETC_DIR/trial/spent" of="$dev_path" bs=4096 count=1 conv=notrunc,fsync status=none
         _verify_record_readback "$ETC_DIR/trial/spent" "$dev_path"
@@ -306,6 +410,10 @@ case "${1:-verify}" in
     precheck)
         check_boot_preconditions
         [[ ! -e $DEV_DIR/mapper/root ]]
+        if [[ $SKIP_UDEV_SETTLE != 1 && -x $UDEVADM ]]; then
+            "$UDEVADM" settle --timeout=30 || true
+        fi
+        wait_for_boot_devices no "$ETC_DIR/expected-root"
         read_slot_spec "$ETC_DIR/expected-root"
         verify_cmdline_roothash "$hash"
         persist_handoff_metadata
@@ -320,11 +428,16 @@ case "${1:-verify}" in
         local_trial=no
         # shellcheck source=aurora-verified-root-select
         source "$SELECT_BIN"
-        if select_slot; then
+        wait_for_boot_devices yes "$ETC_DIR/expected-A" "$ETC_DIR/expected-B"
+        SELECT_OUTCOME=""
+        select_slot
+        if [[ $SELECT_OUTCOME == candidate ]]; then
             if [[ -f $RUN_DIR/trial-device ]]; then local_trial=yes; fi
             activate_direct_slot "$(< "$RUN_DIR/candidate-slot")" "$local_trial"
-        else
+        elif [[ $SELECT_OUTCOME == fallback ]]; then
             activate_direct_slot "$(< "$RUN_DIR/fallback-slot")" no
+        else
+            exit 1
         fi
         ;;
     verify)

@@ -73,6 +73,9 @@ root=/dev/mapper/root ro lockdown=integrity module.sig_enforce=1 sysctl.kernel.k
    - Ordered after `systemd-udevd.service`, `systemd-udev-trigger.service`, and `systemd-udev-settle.service`,
      and **before** `dracut-initqueue.service` and `initrd-root-device.target` so `/dev/mapper/root` is
      created without deadlocking `dracut-initqueue`.
+   - After `udevadm settle`, waits in a bounded loop (up to 60s for the expected `/dev/disk/by-partuuid/*`
+     links of both slots, plus a short bounded grace window for `PARTLABEL=aurora-trial`) so late-enumerating
+     internal disks do not fail selection prematurely.
    - Persists the signed initramfs policy, slot expectations, `state.uuid`, `require-authenticated-state`,
      and `trial/spent` into root-owned tmpfs under `/run/aurora-verified-root/` (`0700` directory, `0600`
      files) so post-switch-root tools never trust `/etc/aurora/verified-root/` on the root filesystem.
@@ -97,10 +100,13 @@ root=/dev/mapper/root ro lockdown=integrity module.sig_enforce=1 sysctl.kernel.k
      `dmsetup table root` format (rejecting `ignore_corruption`, `ignore_zero_blocks`, `check_at_most_once`,
      and any unknown optional parameters).
 4. **LUKS2 state verification (`aurora-verified-root-state`)**:
-   - Verifies `blkid` `TYPE=crypto_LUKS`, `UUID == state.uuid`, and `cryptsetup isLuks --type luks2` before
-     unlock, runs the `dm-snapshot` authenticated-state preflight when required, verifies the active DM UUID
-     matches `CRYPT-LUKS2-<expected_uuid_hex>-*`, and verifies `/sysroot/var` mount options (`rw,nosuid,nodev`)
-     and `/sysroot/home -> var/home` before `initrd-switch-root.service`.
+   - Reads both `state.uuid` and `require-authenticated-state` strictly from the signed initramfs policy,
+     rejects duplicate `UUID=<state.uuid>` block devices, verifies `blkid` `TYPE=crypto_LUKS`,
+     `UUID == state.uuid`, and `cryptsetup isLuks --type luks2` before unlock, runs the `dm-snapshot`
+     authenticated-state preflight when required, verifies the active DM UUID matches
+     `CRYPT-LUKS2-<expected_uuid_hex>-*`, and verifies `/sysroot/var` has a single non-overmounted
+     `rw,nosuid,nodev` mount with a real directory `/sysroot/var/home` and `/sysroot/home -> var/home`
+     before `initrd-switch-root.service`.
 5. **Health-gated confirmation (`aurora-verified-root-commit.service`)**:
    - Enabled via `90-aurora-verified-root.preset`, ordered `After=default.target multi-user.target boot-complete.target systemd-boot-check-no-failures.service local-fs.target`
      (using `Wants=` rather than `Requires=` so a failed boot check does not cancel the service, and ordering
