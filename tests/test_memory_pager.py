@@ -223,7 +223,7 @@ class MemoryPagerTests(unittest.TestCase):
                 res = subprocess.run(
                     [str(binary), 'apply-tuning', '--root', str(mock),
                      '--config', str(PAGER_DIR / 'pager.conf')],
-                    capture_output=True, text=True, check=True,
+                    capture_output=True, text=True, check=True, timeout=5,
                 )
                 self.assertEqual(res.stderr, '')
                 self.assertIn('mglru=yes', res.stdout)
@@ -241,6 +241,16 @@ class MemoryPagerTests(unittest.TestCase):
                     mode_path.write_text(mode)
                     check_tuning(expected)
 
+            mode_path.unlink()
+            target = tdir / 'other-mode'
+            target.write_text('full\n')
+            mode_path.symlink_to(target)
+            with self.subTest(mode='symlink'):
+                check_tuning('y')
+            mode_path.unlink()
+            os.mkfifo(mode_path)
+            with self.subTest(mode='fifo'):
+                check_tuning('y')
             mode_path.unlink()
             mode_path.mkdir()  # The attribute exists but read() fails.
             check_tuning('y')

@@ -956,6 +956,43 @@ static void test_policy_hysteresis_and_oom_safe_swapoff(void)
 	assert(act.kind == ACTION_NONE);
 }
 
+/* Deliver "full" separately, then interrupt before the suffix or EOF. */
+static int mode_error;
+static int mode_reads;
+
+static ssize_t short_mode_read(int fd, void *buf, size_t count)
+{
+	if (++mode_reads == 2) {
+		errno = mode_error;
+		return -1;
+	}
+	return read(fd, buf, count < 4 ? count : 4);
+}
+
+static void test_ptmon_short_reads(void)
+{
+	static const struct {
+		const char *input;
+		int error;
+		bool full;
+	} cases[] = {
+		{ "full\n", EINTR, true },
+		{ "fuller\n", EINTR, false },
+		{ "full\n", EIO, false },
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		int fds[2];
+		assert(pipe(fds) == 0);
+		size_t len = strlen(cases[i].input);
+		assert(write(fds[1], cases[i].input, len) == (ssize_t)len);
+		close(fds[1]);
+		mode_error = cases[i].error;
+		mode_reads = 0;
+		assert(pager_read_ptmon_full(fds[0], short_mode_read) == cases[i].full);
+		close(fds[0]);
+	}
+}
+
 static void test_tuning_wkdm_fallback_zram_and_mglru(void)
 {
 	char tmp[PAGER_PATH_MAX];
@@ -1515,6 +1552,7 @@ int main(void)
 	RUN_TEST(test_policy_growth_and_psi_zswap);
 	RUN_TEST(test_policy_grow_cooldown_and_critical_bypass);
 	RUN_TEST(test_policy_hysteresis_and_oom_safe_swapoff);
+	RUN_TEST(test_ptmon_short_reads);
 	RUN_TEST(test_tuning_wkdm_fallback_zram_and_mglru);
 	RUN_TEST(test_orphan_cleanup_and_adoption);
 	RUN_TEST(test_encrypted_swap_listed_as_dm_node);

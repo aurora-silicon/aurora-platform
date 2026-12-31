@@ -42,6 +42,30 @@ static bool path_exists(const char *path)
 	return stat(path, &st) == 0;
 }
 
+bool pager_read_ptmon_full(int fd, ssize_t (*read_fn)(int, void *, size_t))
+{
+	char mode[32];
+
+	/* Require EOF before accepting "full". A short read may hide a suffix. */
+	size_t len = 0;
+	while (len < sizeof(mode)) {
+		ssize_t r = read_fn(fd, mode + len, sizeof(mode) - len);
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r < 0)
+			return false;
+		if (r == 0)
+			break;
+		len += (size_t)r;
+	}
+	if (len == sizeof(mode))
+		return false;
+	while (len > 0 && (mode[len - 1] == '\n' || mode[len - 1] == '\r' ||
+			   mode[len - 1] == ' ' || mode[len - 1] == '\t'))
+		len--;
+	return len == 4 && !memcmp(mode, "full", 4);
+}
+
 /*
  * With full GL2 page-table mediation, MGLRU's bulk aging walks can issue
  * a monitor call for each PTE update. Keep the core LRU enabled without
@@ -50,21 +74,17 @@ static bool path_exists(const char *path)
 static const char *mglru_enable_value(const struct pager_paths *paths)
 {
 	char path[PAGER_PATH_MAX + 96];
-	char mode[32];
 
-	snprintf(path, sizeof(path), "%s/kernel/apple_gl2_ptmon/mode", paths->sys_root);
-	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	int n = snprintf(path, sizeof(path), "%s/kernel/apple_gl2_ptmon/mode", paths->sys_root);
+	if (n < 0 || (size_t)n >= sizeof(path))
+		return "y";
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
 	if (fd < 0)
 		return "y";
-	ssize_t len = read(fd, mode, sizeof(mode));
+
+	bool full = pager_read_ptmon_full(fd, read);
 	close(fd);
-	/* A full buffer may hide more than padding after "full". */
-	if (len <= 0 || len == (ssize_t)sizeof(mode))
-		return "y";
-	while (len > 0 && (mode[len - 1] == '\n' || mode[len - 1] == '\r' ||
-			   mode[len - 1] == ' ' || mode[len - 1] == '\t'))
-		len--;
-	return len == 4 && !memcmp(mode, "full", 4) ? "1" : "y";
+	return full ? "1" : "y";
 }
 
 static unsigned int choose_max_pool_pct(const struct pager_config *cfg,
