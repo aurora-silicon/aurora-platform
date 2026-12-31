@@ -2,7 +2,6 @@
 Description=Confirm healthy Aurora verified root boot and commit A/B trial
 Documentation=file:/usr/share/doc/aurora-verified-root/README.md
 DefaultDependencies=no
-Wants=boot-complete.target systemd-boot-check-no-failures.service
 After=default.target multi-user.target boot-complete.target systemd-boot-check-no-failures.service local-fs.target
 Conflicts=shutdown.target
 Before=shutdown.target

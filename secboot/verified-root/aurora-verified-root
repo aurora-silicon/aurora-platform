@@ -154,7 +154,7 @@ def validate_slot(slot):
 
 
 def validate_uuid(val, what='UUID'):
-    if not val or not UUID_RE.fullmatch(val.strip()):
+    if not isinstance(val, str) or not UUID_RE.fullmatch(val.strip()):
         raise Refusal(f'invalid {what}: {val!r}.')
     return val.strip().lower()
 

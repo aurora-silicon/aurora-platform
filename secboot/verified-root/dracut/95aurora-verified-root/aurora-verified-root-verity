@@ -298,7 +298,11 @@ read_slot_spec() {
     if [[ -z ${sectors:-} ]]; then
         sectors=$(< "$SYS_DIR/class/block/${data##*/}/size")
     fi
-    [[ $sectors =~ ^[0-9]+$ && $sectors -gt 0 && $((sectors % 8)) -eq 0 ]]
+    # Parse decimal once for both arithmetic and comparisons with sysfs and dmsetup.
+    # Bound the input before Bash can wrap a large value to a positive size.
+    [[ $sectors =~ ^[0-9]{1,19}$ ]]
+    sectors=$((10#$sectors))
+    (( sectors > 0 && sectors % 8 == 0 ))
     blocks=$((sectors / 8))
 }
 
@@ -306,6 +310,7 @@ activate_direct_slot() {
     local target_slot=$1 is_trial=$2
     local slot hash left right sectors blocks data tree
     read_slot_spec "$ETC_DIR/expected-$target_slot"
+    [[ $slot == "$target_slot" ]]
     printf 'VERITY direct %s secure-boot=1\n' "$slot"
     if verify_whole_root "$slot" "$data" "$tree" "$hash"; then
         "$SYSTEMD_VERITYSETUP" attach root "$data" "$tree" "$hash"
@@ -318,7 +323,8 @@ activate_direct_slot() {
         if [[ $is_trial == yes ]]; then
             mkdir -p "$SYSTEMD_RUN_DIR/aurora-verified-root-commit.service.d" \
                      "$SYSTEMD_RUN_DIR/multi-user.target.wants"
-            printf '[Unit]\nFailureAction=reboot-force\n' \
+            printf '%s\n' '[Unit]' 'Wants=boot-complete.target systemd-boot-check-no-failures.service' \
+                'FailureAction=reboot-force' \
                 >"$SYSTEMD_RUN_DIR/aurora-verified-root-commit.service.d/trial.conf"
             ln -sfn /usr/lib/systemd/system/aurora-verified-root-commit.service \
                 "$SYSTEMD_RUN_DIR/multi-user.target.wants/aurora-verified-root-commit.service"

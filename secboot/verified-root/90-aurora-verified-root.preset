@@ -1,1 +1,1 @@
-enable aurora-verified-root-commit.service
+disable aurora-verified-root-commit.service

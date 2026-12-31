@@ -836,6 +836,19 @@ class VerifiedRootCliTests(unittest.TestCase):
         self.assertIn('cannot determine staged candidate roothash', result.stderr)
         self.assertNotIn('Traceback', result.stderr)
 
+    def test_commit_refuses_non_string_state_uuid(self):
+        fx = VerifiedRootFixture(self.tmp)
+        policy = fx.root / 'run/aurora-verified-root/policy.json'
+        policy.write_text(json.dumps({
+            'candidate_slot': 'B',
+            'slots': {'B': {'roothash': HASH_B, 'sectors': 16}},
+            'state_uuid': 123,
+        }))
+        result = fx.run('commit', '--dry-run')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('invalid LUKS2 state UUID', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
     def test_stage_and_verify_refuse_corrupt_or_mismatched_slot_manifests(self):
         fx = VerifiedRootFixture(self.tmp)
         img_a = self.make_slot_image(fx, 'slot-a.img', b'SLOT_A')
@@ -1171,6 +1184,33 @@ class DracutModuleAndHooksTests(unittest.TestCase):
             self.assertNotEqual(r_single_miss.returncode, 0)
             self.assertIn('error|aurora-verified-root: required policy file missing or symlink', r_single_miss.stdout)
 
+    def test_direct_slot_refuses_mislabeled_spec_before_attach(self):
+        etc, run, dev, trial_dev, sd_run, env = self.setup_dracut_env()
+        trial_dev.write_bytes((etc / 'trial/armed').read_bytes())
+        (etc / 'expected-B').write_text((etc / 'expected-A').read_text())
+        result = subprocess.run(['bash', str(DRACUT_MOD / 'aurora-verified-root-verity'), 'select'],
+                                capture_output=True, text=True, env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((dev / 'mapper/root').exists())
+        self.assertEqual((run / 'selected-slot').read_text().strip(), 'B')
+        self.assertNotIn('veritysetup verify', self.fx.log.read_text())
+        self.assertFalse((sd_run / 'multi-user.target.wants/aurora-verified-root-commit.service').is_symlink())
+
+    def test_sector_count_is_decimal_in_mapping_check(self):
+        etc, run, dev, _, _, env = self.setup_dracut_env()
+        (dev / 'mapper/root').touch()
+        (run / 'selected-slot').write_text('B\n')
+        spec = etc / 'expected-B'
+        fields = spec.read_text().split()[:4]
+        env['VR_DM_TABLE_ROOT'] = f'0 16 verity 1 254:1 254:2 4096 4096 2 1 sha256 {HASH_B} -'
+        for sectors, valid in (('016', True), ('08', False), ('000', False), ('18446744073709551632', False)):
+            with self.subTest(sectors=sectors):
+                spec.write_text(' '.join([*fields, sectors]) + '\n')
+                result = subprocess.run(['bash', str(DRACUT_MOD / 'aurora-verified-root-verity'), 'verify'],
+                                        capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+                self.assertNotIn('value too great for base', result.stderr)
+
     def test_verity_select_trial_consume_fallback_retire_and_handoff(self):
         etc, run, dev, trial_dev, sd_run, env = self.setup_dracut_env()
         verity_script = str(DRACUT_MOD / 'aurora-verified-root-verity')
@@ -1188,8 +1228,11 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         self.assertIn('VERITY direct B secure-boot=1', r.stdout)
         self.assertEqual(trial_dev.read_bytes(), (etc / 'trial/spent').read_bytes())
         self.assertEqual((run / 'selected-slot').read_text().strip(), 'B')
-        self.assertTrue((sd_run / 'aurora-verified-root-commit.service.d/trial.conf').is_file())
-        self.assertTrue((sd_run / 'multi-user.target.wants/aurora-verified-root-commit.service').is_symlink())
+        trial_conf = (sd_run / 'aurora-verified-root-commit.service.d/trial.conf').read_text()
+        self.assertIn('Wants=boot-complete.target systemd-boot-check-no-failures.service', trial_conf)
+        self.assertIn('FailureAction=reboot-force', trial_conf)
+        commit_link = sd_run / 'multi-user.target.wants/aurora-verified-root-commit.service'
+        self.assertEqual(os.readlink(commit_link), '/usr/lib/systemd/system/aurora-verified-root-commit.service')
         # Verify signed handoff persisted to /run with strict 0700/0600 permissions
         self.assertEqual(stat.S_IMODE(run.stat().st_mode), 0o700)
         for fname in ('policy.json', 'candidate-slot', 'fallback-slot', 'expected-A',
@@ -1265,7 +1308,7 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         self.assertFalse((run / 'good').exists())
         self.assertFalse((run / 'confirmed-device').exists())
         self.assertFalse((sd_run / 'aurora-verified-root-commit.service.d/trial.conf').exists())
-        self.assertFalse((sd_run / 'multi-user.target.wants/aurora-verified-root-commit.service').exists())
+        self.assertFalse(commit_link.is_symlink())
 
         # 4. Confirmed (good) B damaged -> retires good -> spent and activates A
         (dev / 'mapper/root').unlink()
@@ -1727,7 +1770,7 @@ class DracutModuleAndHooksTests(unittest.TestCase):
     def test_units_preset_and_make_install_verified_root(self):
         unit = (VR_DIR / 'aurora-verified-root-commit.service').read_text()
         self.assertNotIn('Requires=boot-complete.target', unit)
-        self.assertIn('Wants=boot-complete.target systemd-boot-check-no-failures.service', unit)
+        self.assertNotIn('Wants=', unit)
         self.assertIn(
             'After=default.target multi-user.target boot-complete.target systemd-boot-check-no-failures.service local-fs.target',
             unit,
@@ -1748,7 +1791,7 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         self.assertIn('TimeoutStartSec=infinity', unlock_conf)
 
         preset = (VR_DIR / '90-aurora-verified-root.preset').read_text()
-        self.assertEqual(preset.strip(), 'enable aurora-verified-root-commit.service')
+        self.assertEqual(preset.strip(), 'disable aurora-verified-root-commit.service')
 
         for p in VR_DIR.rglob('*'):
             if p.is_file():

@@ -109,9 +109,12 @@ root=/dev/mapper/root ro lockdown=integrity module.sig_enforce=1 sysctl.kernel.k
      verified `root` DM device (`ro=1`) and `/sysroot/var` is a single non-overmounted `rw,nosuid,nodev`
      mount from `persistent` with a real directory `/sysroot/var/home` and `/sysroot/home -> var/home`.
 5. **Health-gated confirmation (`aurora-verified-root-commit.service`)**:
-   - Enabled via `90-aurora-verified-root.preset`, ordered `After=default.target multi-user.target boot-complete.target systemd-boot-check-no-failures.service local-fs.target`
-     (using `Wants=` rather than `Requires=` so a failed boot check does not cancel the service, and ordering
-     explicitly after `multi-user.target` to avoid an ordering cycle with `systemd-boot-check-no-failures.service`).
+   - The preset leaves the service disabled. Only a successfully attached trial gets the runtime
+     `multi-user.target.wants` link and a drop-in that pulls in both boot checks with `Wants=`.
+     The checks run before confirmation. Even if a check fails, the service can still run its
+     `ExecStartPre` checks and trigger fallback. Standard boots pull in neither check through this unit.
+   - Rebuild the trial initramfs and signed UKI when upgrading from an earlier prototype so the
+     trial boot uses the matching drop-in.
    - `ExecStartPre` checks that both `systemd-boot-check-no-failures.service` and `boot-complete.target` are
      active before running `aurora-verified-root commit`; any failure puts `aurora-verified-root-commit.service`
      into the `failed` state so `FailureAction=reboot-force` fires and reboots into the fallback slot via `spent`.
