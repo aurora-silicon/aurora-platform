@@ -5,7 +5,7 @@
  *
  * No chip, board, or model gating: every knob is selected strictly from
  * live kernel capabilities (/proc/crypto, /sys/module/zswap, /sys/kernel/mm,
- * /proc/swaps, and MemTotal).
+ * /sys/kernel/apple_gl2_ptmon/mode, /proc/swaps, and MemTotal).
  */
 #define _GNU_SOURCE
 #include "pager.h"
@@ -58,6 +58,9 @@ static const char *mglru_enable_value(const struct pager_paths *paths)
 		return "y";
 	ssize_t len = read(fd, mode, sizeof(mode));
 	close(fd);
+	/* A full buffer may hide more than padding after "full". */
+	if (len <= 0 || len == (ssize_t)sizeof(mode))
+		return "y";
 	while (len > 0 && (mode[len - 1] == '\n' || mode[len - 1] == '\r' ||
 			   mode[len - 1] == ' ' || mode[len - 1] == '\t'))
 		len--;

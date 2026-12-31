@@ -234,7 +234,9 @@ class MemoryPagerTests(unittest.TestCase):
             check_tuning('y')  # No PTMon driver.
             mode_path.parent.mkdir()
             for mode, expected in [('off\n', 'y'), ('regs\n', 'y'), ('full\n', '1'),
-                                   ('full', '1'), ('fuller\n', 'y'), ('', 'y')]:
+                                   ('full', '1'), ('fuller\n', 'y'), ('', 'y'),
+                                   ('full'.ljust(31), '1'), ('full'.ljust(32), 'y'),
+                                   ('full'.ljust(32) + 'other\n', 'y')]:
                 with self.subTest(mode=mode):
                     mode_path.write_text(mode)
                     check_tuning(expected)
