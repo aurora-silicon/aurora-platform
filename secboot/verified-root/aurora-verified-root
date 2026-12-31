@@ -394,6 +394,8 @@ def cmd_seal(sysobj, args):
     sectors = img_size // 512
     verity = find_veritysetup(sysobj, args.veritysetup)
     tree = args.tree or sysobj.path(f'{STATE_DIR}/{slot}.tree')
+    if os.path.islink(tree):
+        raise Refusal(f'verity tree ({tree}) must not be a symlink.')
     tree_dir = os.path.dirname(tree)
     if tree_dir:
         os.makedirs(tree_dir, exist_ok=True)
@@ -441,6 +443,14 @@ def cmd_seal(sysobj, args):
     return 0
 
 
+def _check_slot_files(slot, image, tree):
+    for name, path in (('image', image), ('verity tree', tree)):
+        if os.path.islink(path):
+            raise Refusal(f'slot {slot} {name} ({path}) must not be a symlink.')
+        if not os.path.isfile(path):
+            raise Refusal(f'slot {slot} {name} ({path}) is missing or not a regular file.')
+
+
 def cmd_verify(sysobj, args):
     slots = ['A', 'B'] if args.all else [validate_slot(args.slot)] if args.slot else []
     if not slots and not args.uki:
@@ -453,8 +463,7 @@ def cmd_verify(sysobj, args):
         roothash = m['roothash']
         image = args.image or m['image']
         tree = args.tree or m['tree']
-        if not os.path.isfile(image) or os.path.islink(image) or not os.path.isfile(tree):
-            raise Refusal(f'slot {slot} image ({image}) or tree ({tree}) is missing.')
+        _check_slot_files(slot, image, tree)
         img_size = os.path.getsize(image)
         if img_size == 0 or img_size % 4096 != 0 or img_size // 512 != m['sectors']:
             raise Refusal(
@@ -498,8 +507,7 @@ def cmd_stage(sysobj, args):
         raise Refusal('candidate and fallback slots must have distinct root hashes.')
     verity = find_veritysetup(sysobj, args.veritysetup)
     for slot, m in ((candidate, cand_m), (fallback, fall_m)):
-        if not os.path.isfile(m['image']) or os.path.islink(m['image']) or not os.path.isfile(m['tree']):
-            raise Refusal(f'slot {slot} image or verity tree is missing.')
+        _check_slot_files(slot, m['image'], m['tree'])
         img_size = os.path.getsize(m['image'])
         if img_size == 0 or img_size % 4096 != 0 or img_size // 512 != m['sectors']:
             raise Refusal(
@@ -677,7 +685,7 @@ def _expected_candidate_spec(sysobj, policy, base_dir=RUN_DIR):
                         sec_val = int(parts[4])
                         if sec_val > 0 and sec_val % 8 == 0:
                             sectors = sec_val
-    if cand not in ('A', 'B') or not roothash or not HASH_RE.fullmatch(roothash):
+    if cand not in ('A', 'B') or not isinstance(roothash, str) or not HASH_RE.fullmatch(roothash):
         raise Refusal(
             f'cannot determine staged candidate roothash from verified initramfs handoff under {base_dir}.'
         )

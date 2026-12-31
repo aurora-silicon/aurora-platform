@@ -794,6 +794,48 @@ class VerifiedRootCliTests(unittest.TestCase):
         self.assertEqual(r_bad.returncode, 1)
         self.assertIn('malformed', r_bad.stderr)
 
+    def test_seal_verify_and_stage_refuse_symlinked_trees(self):
+        fx = VerifiedRootFixture(self.tmp)
+        img_a = self.make_slot_image(fx, 'slot-a.img', b'SLOT_A')
+        img_b = self.make_slot_image(fx, 'slot-b.img', b'SLOT_B')
+        tree = fx.root / 'B.tree'
+        self.assertEqual(fx.run('seal', str(img_a), '--slot', 'A', '--state-uuid', STATE_UUID).returncode, 0)
+        self.assertEqual(fx.run('seal', str(img_b), '--slot', 'B', '--tree', str(tree)).returncode, 0)
+
+        # Keep the valid tree behind a symlink so verification would otherwise pass.
+        target = tree.rename(fx.base / 'original.tree')
+        tree.symlink_to(target)
+        for cmd in (
+            ('verify', '--slot', 'B'),
+            ('stage', '--candidate', 'B', '--kver', KVER, '--no-uki', '--no-arm'),
+            ('seal', str(img_b), '--slot', 'B', '--tree', str(tree)),
+        ):
+            with self.subTest(command=cmd[0]):
+                fx.log.write_text('')
+                result = fx.run(*cmd)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('symlink', result.stderr)
+                self.assertEqual(fx.log.read_text(), '')
+
+        # A dangling output link must not create its target.
+        target.unlink()
+        result = fx.run('seal', str(img_b), '--slot', 'B', '--tree', str(tree))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('symlink', result.stderr)
+        self.assertFalse(target.exists())
+
+    def test_commit_refuses_non_string_candidate_roothash(self):
+        fx = VerifiedRootFixture(self.tmp)
+        policy = fx.root / 'run/aurora-verified-root/policy.json'
+        policy.write_text(json.dumps({
+            'candidate_slot': 'B',
+            'slots': {'B': {'roothash': 123, 'sectors': 16}},
+        }))
+        result = fx.run('commit', '--dry-run')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('cannot determine staged candidate roothash', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
     def test_stage_and_verify_refuse_corrupt_or_mismatched_slot_manifests(self):
         fx = VerifiedRootFixture(self.tmp)
         img_a = self.make_slot_image(fx, 'slot-a.img', b'SLOT_A')
