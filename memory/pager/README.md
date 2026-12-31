@@ -52,10 +52,15 @@ pressure management to Aurora Linux:
     in `zswap_mode = auto` whenever any `/dev/zram*` swap is still active.
   - Tunes VM knobs for 16 KiB compressed-memory workloads (`vm.page-cluster=0`,
     `vm.watermark_boost_factor=0`, `vm.watermark_scale_factor=200` for proactive
-    `kswapd` headroom, MGLRU `/sys/kernel/mm/lru_gen/enabled=y` with
+    `kswapd` headroom, MGLRU with
     `min_ttl_ms=0` to prevent premature MGLRU `kswapd` OOM while swap and
     reclaimable anon remain, and `vm.swappiness=180` when compressed swap is
     active).
+  - Writes `1` to `/sys/kernel/mm/lru_gen/enabled` when
+    `/sys/kernel/apple_gl2_ptmon/mode` reports `full`. This keeps core MGLRU
+    enabled while avoiding bulk aging walks that can enter the monitor for each
+    page-table update. Other modes, missing attributes and read errors keep
+    the previous `y` setting.
 - **Self-protected and tiny.** Single pure-C11 binary linked only against libc
   and libpthread, protected with `mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)`
   and `OOMScoreAdjust=-1000` (`< 3 MiB` RSS).

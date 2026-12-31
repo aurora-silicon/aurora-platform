@@ -42,6 +42,28 @@ static bool path_exists(const char *path)
 	return stat(path, &st) == 0;
 }
 
+/*
+ * With full GL2 page-table mediation, MGLRU's bulk aging walks can issue
+ * a monitor call for each PTE update. Keep the core LRU enabled without
+ * requesting these walks. Other modes retain the kernel's usual selection.
+ */
+static const char *mglru_enable_value(const struct pager_paths *paths)
+{
+	char path[PAGER_PATH_MAX + 96];
+	char mode[32];
+
+	snprintf(path, sizeof(path), "%s/kernel/apple_gl2_ptmon/mode", paths->sys_root);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return "y";
+	ssize_t len = read(fd, mode, sizeof(mode));
+	close(fd);
+	while (len > 0 && (mode[len - 1] == '\n' || mode[len - 1] == '\r' ||
+			   mode[len - 1] == ' ' || mode[len - 1] == '\t'))
+		len--;
+	return len == 4 && !memcmp(mode, "full", 4) ? "1" : "y";
+}
+
 static unsigned int choose_max_pool_pct(const struct pager_config *cfg,
 					uint64_t mem_total_bytes,
 					bool high_density_zswap)
@@ -230,7 +252,7 @@ int pager_apply_tuning(const struct pager_paths *paths,
 		 * while free disk swap and reclaimable inactive anon remain.
 		 */
 		snprintf(p, sizeof(p), "%s/kernel/mm/lru_gen/enabled", paths->sys_root);
-		if (path_exists(p) && write_sysfs_str(p, "y") == 0) {
+		if (path_exists(p) && write_sysfs_str(p, mglru_enable_value(paths)) == 0) {
 			report->mglru_enabled = true;
 			tuned_any = true;
 
