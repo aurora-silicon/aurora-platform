@@ -3,9 +3,17 @@
 `aurora-pagerd` brings macOS-style dynamic paging (`dynamic_pager`) and memory
 pressure management to Aurora Linux:
 
-- **Zero disk swapfiles at idle or normal boot.** Swapfiles are created only
-  when compressed RAM or available memory actually approaches pressure limits,
-  and are reclaimed automatically once pressure stays normal.
+- **Baseline swapfile ready at startup in disk-swap mode.** Pre-creates and
+  activates one baseline swapfile (`swapfile0`, sized to `min(RAM, 8 GiB)` up
+  to `max_swap` and available disk headroom) at startup in disk-swap mode so
+  rapid allocations never hit a zero-swap OOM cliff before PSI triggers fire
+  (and non-backingless `zswap` immediately has a backing swap slot). Watches
+  `/proc/swaps` (`EPOLLPRI`) to recover immediately if external `swapoff -a`
+  removes it; if baseline creation fails (for example, missing `cryptsetup` or
+  an unwritable swap directory), activates fallback `/dev/zram1+` with `zswap`
+  disabled. Additional stepped swapfiles (`swapfile1+`) grow under pressure and
+  are reclaimed automatically back down to `swapfile0` once pressure stays
+  normal.
 - **Event-driven PSI monitoring (`epoll()`).** Registers kernel `some` and
   `full` triggers on `/proc/pressure/memory` (`EPOLLPRI`) alongside `/proc/meminfo`,
   `/proc/swaps`, and `/sys/kernel/debug/zswap/*` with zero busy-loop polling.
@@ -36,7 +44,8 @@ pressure management to Aurora Linux:
   and guarantees `MemAvailable >= file_used + max(512 MiB, 15% RAM)` before
   running `swapoff()` asynchronously (in a 64 KiB stack-bounded worker thread)
   and unlinking the highest-index swapfile (LIFO priority order) to return SSD
-  space.
+  space, keeping the last active swapfile (`swapfile0`) in disk-swap mode so
+  the system never drops to zero swap.
 - **Progressive enhancement across kernels.**
   - The service requests the optional `apple-wkdm`, `zstd`, `lz4`, `loop`, and
     `zram` modules before probing `/proc/crypto`. It tries registered
@@ -47,21 +56,28 @@ pressure management to Aurora Linux:
   - Configures `/sys/module/zswap/parameters/*` (`compressor=wkdm`/`zstd`/`lz4`,
     `shrinker_enabled=Y`, RAM-adaptive `max_pool_percent` — `50%` on `<= 10 GiB`,
     `35%` on larger systems).
-  - **Tight-disk and RAM-backed safety.** Refuses to create swapfiles on
-    RAM-backed filesystems (`tmpfs`/`ramfs`). When disk headroom above the
-    free-space reserve (or a RAM-backed `swap_dir`) cannot match baseline zram
-    capacity (`min(RAM, 8 GiB)`), `aurora-pagerd` activates a fallback
-    non-`zram0` device (`/dev/zram1+`) and keeps `zswap` disabled so opting in
-    never reduces total swap below stock zram or to zero.
+  - **Tight-disk, read-only, and RAM-backed safety.** Refuses to create
+    swapfiles on RAM-backed (`tmpfs`/`ramfs`) or read-only filesystems. When
+    disk headroom above the free-space reserve (or a read-only/RAM-backed
+    `swap_dir`) cannot match baseline zram capacity (`min(RAM, 8 GiB)`) at
+    startup or after `swapoff -a` leaves the system with zero swap,
+    `aurora-pagerd` activates a fallback non-`zram0` device (`/dev/zram1+`) and
+    keeps `zswap` disabled so the system never drops below stock zram or to
+    zero swap.
   - Prevents `zswap -> zram0` double-compression and `Write-error on swap-device`
     both at boot and at runtime: installs
     `/usr/lib/systemd/zram-generator.conf.d/90-aurora-pagerd.conf`
     (`host-memory-limit = 0`, `zram-size = 0`) so `zram-generator` does not
-    generate `dev-zram0.swap` on Fedora/Asahi/Arch, sets
-    `Conflicts=dev-zram0.swap systemd-zram-setup@zram0.service` in
-    `aurora-pagerd.service` so `systemd-zram-setup@zram0.service` cannot
-    silently reactivate `/dev/zram0` at runtime, and skips enabling `zswap`
-    in `zswap_mode = auto` whenever any `/dev/zram*` swap is still active.
+    generate `dev-zram0.swap` on Fedora/Asahi/Arch (note that this drop-in also
+    overrides a user's own `/etc/systemd/zram-generator.conf`; mask it via
+    `ln -s /dev/null /etc/systemd/zram-generator.conf.d/90-aurora-pagerd.conf`
+    to restore `zram-generator`), sets
+    `Conflicts=dev-zram0.swap systemd-zram-setup@zram0.service` and
+    `OnFailure=aurora-pagerd-zram-fallback.service` in `aurora-pagerd.service`,
+    ships `aurora-pagerd-zram-fallback.service` so disabling the pager or a
+    startup failure still activates fallback zram with `zswap` off on the next
+    boot, and skips enabling `zswap` in `zswap_mode = auto` whenever any
+    `/dev/zram*` swap is still active.
   - Tunes VM knobs for 16 KiB compressed-memory workloads (`vm.page-cluster=0`,
     `vm.watermark_boost_factor=0`, `vm.watermark_scale_factor=200` for proactive
     `kswapd` headroom, MGLRU `/sys/kernel/mm/lru_gen/enabled=y` with
@@ -79,6 +95,7 @@ aurora-pagerd daemon [--config /etc/aurora/pager.conf] [--dry-run] [--once]
 aurora-pagerd status [--json]
 aurora-pagerd check [--json]
 aurora-pagerd apply-tuning
+aurora-pagerd ensure-fallback [--dry-run]
 ```
 
 Runtime status is published atomically at `/run/aurora-pagerd/status.json` and

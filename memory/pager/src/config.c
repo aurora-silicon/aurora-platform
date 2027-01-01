@@ -7,6 +7,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -367,6 +368,89 @@ int pager_config_load(struct pager_config *cfg, const char *path)
 	return 0;
 }
 
+void pager_unescape_proc_path(char *s)
+{
+	if (!s)
+		return;
+	char *dst = s;
+	for (const char *src = s; *src != '\0'; ) {
+		if (src[0] == '\\' &&
+		    src[1] >= '0' && src[1] <= '7' &&
+		    src[2] >= '0' && src[2] <= '7' &&
+		    src[3] >= '0' && src[3] <= '7') {
+			unsigned int val = (unsigned int)((src[1] - '0') * 64 +
+							  (src[2] - '0') * 8 +
+							  (src[3] - '0'));
+			if (val > 0 && val <= 0xFF) {
+				*dst++ = (char)val;
+				src += 4;
+				continue;
+			}
+		}
+		*dst++ = *src++;
+	}
+	*dst = '\0';
+}
+
+bool pager_resolve_swap_dir(const char *swap_dir, char *out, size_t out_sz)
+{
+	if (!swap_dir || swap_dir[0] != '/' || !out || out_sz < 2)
+		return false;
+
+	char in[PAGER_PATH_MAX];
+	size_t in_len = strlen(swap_dir);
+	if (in_len >= sizeof(in))
+		return false;
+	memcpy(in, swap_dir, in_len + 1);
+	while (in_len > 1 && in[in_len - 1] == '/')
+		in[--in_len] = '\0';
+
+	char resolved[PATH_MAX];
+	if (realpath(in, resolved)) {
+		size_t rlen = strlen(resolved);
+		if (rlen >= out_sz)
+			return false;
+		memcpy(out, resolved, rlen + 1);
+		return true;
+	}
+
+	/*
+	 * If swap_dir does not exist yet, resolve the deepest existing ancestor
+	 * and append the remaining path suffix so symlinks anywhere above
+	 * swap_dir canonicalize consistently before directory creation.
+	 */
+	char probe[PAGER_PATH_MAX];
+	memcpy(probe, in, in_len + 1);
+	while (strlen(probe) > 1) {
+		char *slash = strrchr(probe, '/');
+		if (!slash)
+			break;
+		size_t prefix_len = (slash == probe) ? 1 : (size_t)(slash - probe);
+		probe[prefix_len] = '\0';
+		if (realpath(probe, resolved)) {
+			const char *suffix = in + ((prefix_len == 1) ? 0 : prefix_len);
+			size_t rlen = strlen(resolved);
+			while (rlen > 1 && resolved[rlen - 1] == '/')
+				resolved[--rlen] = '\0';
+			if (rlen == 1 && resolved[0] == '/' && suffix[0] == '/')
+				suffix++;
+			size_t slen = strlen(suffix);
+			if (rlen + slen >= out_sz)
+				return false;
+			memcpy(out, resolved, rlen);
+			memcpy(out + rlen, suffix, slen + 1);
+			return true;
+		}
+		if (prefix_len == 1)
+			break;
+	}
+
+	if (in_len >= out_sz)
+		return false;
+	memcpy(out, in, in_len + 1);
+	return false;
+}
+
 uint64_t pager_compute_max_swap_bytes(const struct pager_config *cfg,
 				      uint64_t mem_total_bytes)
 {
@@ -440,7 +524,7 @@ uint64_t pager_compute_disk_swap_budget_bytes(const struct pager_config *cfg,
 	uint64_t max_swap = pager_compute_max_swap_bytes(cfg, m->mem.mem_total_bytes);
 	if (!m->disk.available)
 		return max_swap;
-	if (pager_fs_is_ram_backed(m->disk.fs_kind))
+	if (pager_fs_is_ram_backed(m->disk.fs_kind) || m->disk.read_only)
 		return 0;
 
 	uint64_t floor_bytes = pager_compute_disk_floor_bytes(cfg, m->disk.total_bytes);
@@ -480,4 +564,69 @@ bool pager_needs_zram_fallback(const struct pager_config *cfg,
 	if (zram_size_out)
 		*zram_size_out = baseline;
 	return true;
+}
+
+size_t pager_min_managed_files(const struct pager_metrics *m)
+{
+	if (!m)
+		return 1;
+	if (m->swaps.has_zram || m->swaps.external_swap_free_bytes > 0)
+		return 0;
+	if (m->zswap.enabled && m->zswap.backingless)
+		return 0;
+	return 1;
+}
+
+bool pager_needs_baseline_swapfile(const struct pager_config *cfg,
+				   const struct pager_metrics *m,
+				   size_t file_count)
+{
+	if (!cfg || !m || file_count > 0 || cfg->max_files == 0)
+		return false;
+	if (m->swaps.has_zram || m->mem.swap_total_bytes > 0)
+		return false;
+	if (m->zswap.enabled && m->zswap.backingless)
+		return false;
+	if (m->disk.available &&
+	    (pager_fs_is_ram_backed(m->disk.fs_kind) || m->disk.read_only))
+		return false;
+	return true;
+}
+
+uint64_t pager_compute_initial_swapfile_bytes(const struct pager_config *cfg,
+					      const struct pager_metrics *m)
+{
+	if (!cfg || !m || cfg->max_files == 0)
+		return 0;
+	if (m->disk.available &&
+	    (pager_fs_is_ram_backed(m->disk.fs_kind) || m->disk.read_only))
+		return 0;
+
+	uint64_t ps = m->page_size ? m->page_size : 4096ULL;
+	uint64_t max_swap = pager_compute_max_swap_bytes(cfg, m->mem.mem_total_bytes);
+	uint64_t chunk0 = pager_compute_chunk_bytes(cfg, 0, ps);
+	/*
+	 * Size baseline swapfile0 to match stock zram capacity (min(RAM, 8 GiB),
+	 * or initial_chunk_mib if configured larger), clamped by max_swap and
+	 * disk headroom above the free-space reserve so rapid allocations do
+	 * not outrun a small 1 GiB file before swapfile1 can be created.
+	 */
+	uint64_t ram_target = pager_compute_zram_baseline_bytes(
+		m->mem.mem_total_bytes, ps);
+	uint64_t want = (ram_target > chunk0) ? ram_target : chunk0;
+	if (want > max_swap)
+		want = max_swap;
+
+	uint64_t min_chunk = cfg->min_chunk_mib * PAGER_MIB;
+	if (m->disk.available) {
+		uint64_t floor_bytes = pager_compute_disk_floor_bytes(cfg, m->disk.total_bytes);
+		uint64_t budget = (m->disk.avail_bytes > floor_bytes) ?
+				  (m->disk.avail_bytes - floor_bytes) : 0;
+		if (want > budget)
+			want = budget;
+	}
+	want = (want / ps) * ps;
+	if (want < min_chunk)
+		return 0;
+	return want;
 }

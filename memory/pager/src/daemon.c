@@ -33,6 +33,7 @@ enum epoll_tag {
 	TAG_SIGNAL = 4,
 	TAG_STATUS_SOCK = 5,
 	TAG_SHRINK_DONE = 6,
+	TAG_SWAPS_WATCH = 7,
 };
 
 struct shrink_job {
@@ -209,12 +210,14 @@ static void arm_timer_sec(int tfd, uint64_t interval_sec)
 
 static uint64_t choose_timer_interval(enum pager_pressure p,
 				      size_t file_count,
+				      bool has_zram,
+				      bool needs_baseline,
 				      uint64_t watchdog_half_sec)
 {
 	uint64_t sec = 15;
-	if (p == PRESSURE_WARN || p == PRESSURE_CRITICAL)
+	if (p == PRESSURE_WARN || p == PRESSURE_CRITICAL || needs_baseline)
 		sec = 1;
-	else if (file_count > 0)
+	else if (file_count > 1 || (file_count == 1 && has_zram))
 		sec = 5;
 
 	if (watchdog_half_sec > 0 && sec > watchdog_half_sec)
@@ -330,6 +333,33 @@ int pager_daemon_run(const struct pager_paths *paths,
 	struct pager_fs_ops fs_ops;
 	pager_fs_ops_default(&fs_ops);
 	fs_ops.dev_root = paths->dev_root;
+	fs_ops.sys_root = paths->sys_root;
+
+	/*
+	 * Acquire a single-instance flock before orphan cleanup, swapfile
+	 * management, or status socket binding so a second daemon cannot run
+	 * side by side with an active instance.
+	 */
+	int lock_fd = -1;
+	if (!run_once) {
+		lock_fd = pager_acquire_instance_lock(cfg.run_dir);
+		if (lock_fd < 0) {
+			if (lock_fd == -EAGAIN) {
+				fprintf(stderr,
+					"aurora-pagerd: another instance is already running (lock held in %s)\n",
+					cfg.run_dir);
+			} else {
+				fprintf(stderr,
+					"aurora-pagerd: failed to acquire instance lock in %s: %s\n",
+					cfg.run_dir, strerror(-lock_fd));
+			}
+			return 1;
+		}
+	}
+
+	/* Canonicalize swap_dir and inspect backing encryption before metrics/adoption. */
+	struct pager_enc_info enc;
+	(void)pager_refresh_swap_target(paths, &cfg, &enc);
 
 	bool mlocked = false;
 	if (!run_once)
@@ -341,12 +371,10 @@ int pager_daemon_run(const struct pager_paths *paths,
 	if (rc < 0) {
 		fprintf(stderr, "aurora-pagerd: failed to read initial memory metrics: %s\n",
 			strerror(-rc));
+		if (lock_fd >= 0)
+			close(lock_fd);
 		return 1;
 	}
-
-	/* Detect encryption on backing filesystem before any swapfile work. */
-	struct pager_enc_info enc;
-	(void)pager_detect_encryption(paths, cfg.swap_dir, &enc);
 
 	enum pager_fs_kind fs_kind = metrics.disk.fs_kind;
 	if (!dry_run) {
@@ -364,7 +392,8 @@ int pager_daemon_run(const struct pager_paths *paths,
 	}
 
 	struct pager_managed_file files[PAGER_MAX_SWAPFILES];
-	size_t file_count = pager_adopt_active_swapfiles(cfg.swap_dir, &metrics.swaps,
+	size_t file_count = pager_adopt_active_swapfiles(paths, cfg.swap_dir,
+							 &metrics.swaps,
 							 start_sec, files,
 							 PAGER_MAX_SWAPFILES);
 	uint64_t init_managed_total = 0;
@@ -382,22 +411,10 @@ int pager_daemon_run(const struct pager_paths *paths,
 	if (!dry_run &&
 	    pager_needs_zram_fallback(&cfg, &metrics, init_managed_total,
 				      &zram_fallback_bytes)) {
-		if (metrics.zswap.enabled) {
-			char zp[PAGER_PATH_MAX + 96];
-			snprintf(zp, sizeof(zp), "%s/module/zswap/parameters/enabled",
-				 paths->sys_root);
-			int zfd = open(zp, O_WRONLY | O_CLOEXEC);
-			if (zfd >= 0) {
-				ssize_t zw = write(zfd, "N", 1);
-				(void)zw;
-				close(zfd);
-			}
-		}
 		char zdev[PAGER_PATH_MAX + 32];
-		int zrc = pager_setup_zram_fallback(paths, &fs_ops,
-						    zram_fallback_bytes,
-						    metrics.page_size,
-						    zdev, sizeof(zdev));
+		int zrc = pager_activate_zram_fallback(paths, &fs_ops, &metrics,
+						       zram_fallback_bytes,
+						       zdev, sizeof(zdev));
 		if (zrc == 0) {
 			zram_fallback_active = true;
 			uint64_t budget_mib =
@@ -410,7 +427,7 @@ int pager_daemon_run(const struct pager_paths *paths,
 				(unsigned long long)budget_mib,
 				pager_fs_kind_str(metrics.disk.fs_kind),
 				(unsigned long long)(zram_fallback_bytes / PAGER_MIB),
-				zdev);
+				zdev[0] ? zdev : "zram");
 			(void)pager_collect_metrics(paths, &cfg, start_sec,
 						    false, false, &metrics);
 		} else {
@@ -445,6 +462,55 @@ int pager_daemon_run(const struct pager_paths *paths,
 
 	uint64_t total_grows = 0;
 	uint64_t total_shrinks = 0;
+
+	/*
+	 * In disk-swap mode, pre-create and activate the baseline swapfile0 at
+	 * startup so rapid memory allocations never hit a zero-swap OOM cliff
+	 * before PSI triggers fire (and non-backingless zswap has a swap slot
+	 * immediately). Skipped when zram fallback or other swap is active.
+	 */
+	if (!dry_run && !run_once && !zram_fallback_active) {
+		/* Re-resolve swap_dir and re-check backing encryption immediately before creation. */
+		(void)pager_refresh_swap_target(paths, &cfg, &enc);
+		char zdev[PAGER_PATH_MAX + 32];
+		int base_err = 0;
+		int brc = pager_ensure_baseline_or_zram_fallback(
+			paths, &fs_ops, &cfg, &enc, &metrics, &fs_kind,
+			&zram_fallback_active, start_sec, files, &file_count,
+			zdev, sizeof(zdev), &base_err);
+		if (brc == 1 && file_count > 0) {
+			(void)pager_refresh_swap_target(paths, &cfg, &enc);
+			const struct pager_managed_file *f0 = &files[file_count - 1];
+			policy.last_grow_sec = start_sec;
+			total_grows++;
+			fprintf(stderr,
+				"aurora-pagerd: activated baseline swapfile%d (%llu MiB, prio=%d, %s)\n",
+				f0->index,
+				(unsigned long long)(f0->size_bytes / PAGER_MIB),
+				f0->priority,
+				f0->encrypted_ephemeral ? "ephemeral-dmcrypt" : "direct");
+			if (pager_collect_metrics(paths, &cfg, start_sec,
+						  false, false, &metrics) == 0) {
+				pager_sync_managed_files(&fs_ops, files, &file_count,
+							 &metrics.swaps, -1, dry_run);
+			}
+		} else if (brc == 2) {
+			fprintf(stderr,
+				"aurora-pagerd: baseline swapfile0 failed (%s); activated fallback %s and disabled zswap\n",
+				strerror(-base_err), zdev[0] ? zdev : "zram");
+			(void)pager_collect_metrics(paths, &cfg, start_sec,
+						    false, false, &metrics);
+			(void)pager_apply_tuning(paths, &cfg, &metrics, &tuning);
+			(void)pager_collect_metrics(paths, &cfg, start_sec,
+						    false, false, &metrics);
+		} else if (brc < 0) {
+			policy.last_grow_fail_sec = start_sec;
+			fprintf(stderr,
+				"aurora-pagerd: warning: failed to activate baseline swapfile0 (%s) and zram fallback\n",
+				strerror(-brc));
+		}
+	}
+
 	struct pager_runtime_status rstatus;
 	char status_json[8192];
 	int status_json_len = 0;
@@ -469,6 +535,8 @@ int pager_daemon_run(const struct pager_paths *paths,
 	int epfd = epoll_create1(EPOLL_CLOEXEC);
 	if (epfd < 0) {
 		fprintf(stderr, "aurora-pagerd: epoll_create1: %s\n", strerror(errno));
+		if (lock_fd >= 0)
+			close(lock_fd);
 		return 1;
 	}
 
@@ -490,6 +558,10 @@ int pager_daemon_run(const struct pager_paths *paths,
 	int psi_full_fd = open_psi_trigger(paths, "full",
 					   cfg.psi_full_stall_us,
 					   cfg.psi_full_window_us);
+	char swaps_watch_path[PAGER_PATH_MAX + 32];
+	snprintf(swaps_watch_path, sizeof(swaps_watch_path), "%s/swaps",
+		 paths->proc_root);
+	int swaps_fd = open(swaps_watch_path, O_RDONLY | O_CLOEXEC);
 
 	struct epoll_event ev;
 	if (sigfd >= 0) {
@@ -528,9 +600,20 @@ int pager_daemon_run(const struct pager_paths *paths,
 			psi_full_fd = -1;
 		}
 	}
+	if (swaps_fd >= 0) {
+		ev.events = EPOLLPRI;
+		ev.data.u32 = TAG_SWAPS_WATCH;
+		if (epoll_ctl(epfd, EPOLL_CTL_ADD, swaps_fd, &ev) < 0) {
+			close(swaps_fd);
+			swaps_fd = -1;
+		}
+	}
 
 	uint64_t wd_half = get_watchdog_half_sec();
-	uint64_t cur_interval = choose_timer_interval(policy.pressure, file_count, wd_half);
+	bool needs_baseline = pager_needs_baseline_swapfile(&cfg, &metrics, file_count);
+	uint64_t cur_interval = choose_timer_interval(policy.pressure, file_count,
+						      metrics.swaps.has_zram,
+						      needs_baseline, wd_half);
 	arm_timer_sec(tfd, cur_interval);
 
 	char ready_msg[256];
@@ -583,6 +666,14 @@ int pager_daemon_run(const struct pager_paths *paths,
 					psi_full_fd = -1;
 				} else if (mask & EPOLLPRI) {
 					psi_full_trig = true;
+					need_eval = true;
+				}
+			} else if (tag == TAG_SWAPS_WATCH) {
+				if (mask & EPOLLHUP) {
+					epoll_ctl(epfd, EPOLL_CTL_DEL, swaps_fd, NULL);
+					close(swaps_fd);
+					swaps_fd = -1;
+				} else if (mask & (EPOLLPRI | EPOLLERR)) {
 					need_eval = true;
 				}
 			} else if (tag == TAG_TIMER) {
@@ -649,6 +740,7 @@ int pager_daemon_run(const struct pager_paths *paths,
 			snprintf(fresh.run_dir, sizeof(fresh.run_dir), "%s", cfg.run_dir);
 			if (pager_config_load(&fresh, paths->conf_path) == 0)
 				cfg = fresh;
+			(void)pager_refresh_swap_target(paths, &cfg, &enc);
 			if (!dry_run)
 				(void)pager_apply_tuning(paths, &cfg, &metrics, &tuning);
 		}
@@ -661,7 +753,14 @@ int pager_daemon_run(const struct pager_paths *paths,
 					  psi_full_trig, &metrics) < 0)
 			continue;
 
-		pager_sync_managed_files(&fs_ops, files, &file_count, &metrics.swaps, dry_run);
+		size_t prev_file_count = file_count;
+		pager_sync_managed_files(&fs_ops, files, &file_count, &metrics.swaps,
+					 shrink.active ? shrink.file.index : -1,
+					 dry_run);
+		if (file_count < prev_file_count)
+			(void)pager_read_disk(cfg.swap_dir, &metrics.disk);
+		if (zram_fallback_active && !metrics.swaps.has_zram)
+			zram_fallback_active = false;
 
 		enum pager_pressure prev_p = policy.pressure;
 		struct pager_action act;
@@ -669,8 +768,15 @@ int pager_daemon_run(const struct pager_paths *paths,
 				      shrink.active, &act);
 
 		if (act.kind == ACTION_GROW && !dry_run) {
+			int grow_err = 0;
 			int drc = pager_ensure_swap_dir(&fs_ops, cfg.swap_dir, &fs_kind);
 			if (drc == 0) {
+				/*
+				 * Re-resolve canonical swap_dir and re-detect backing
+				 * encryption right before creating the swapfile so
+				 * runtime config or mount changes are always honored.
+				 */
+				(void)pager_refresh_swap_target(paths, &cfg, &enc);
 				struct pager_managed_file created;
 				int crc = pager_create_and_activate_swapfile(
 					&fs_ops, &cfg, &enc, fs_kind,
@@ -687,23 +793,50 @@ int pager_daemon_run(const struct pager_paths *paths,
 						created.priority,
 						created.encrypted_ephemeral ? "ephemeral-dmcrypt" : "direct",
 						act.reason);
-					(void)pager_collect_metrics(paths, &cfg, now,
-								    false, false, &metrics);
-					pager_sync_managed_files(&fs_ops, files, &file_count,
-								 &metrics.swaps, dry_run);
+					if (pager_collect_metrics(paths, &cfg, now,
+								  false, false, &metrics) == 0) {
+						pager_sync_managed_files(&fs_ops, files, &file_count,
+									 &metrics.swaps, -1, dry_run);
+					}
 				} else {
+					grow_err = (crc < 0) ? crc : -ENOSPC;
 					policy.last_grow_fail_sec = now;
 					fprintf(stderr,
 						"aurora-pagerd: failed to create swapfile%d (%llu MiB): %s\n",
 						act.target_index,
 						(unsigned long long)(act.size_bytes / PAGER_MIB),
-						strerror(-crc));
+						strerror(-grow_err));
 				}
 			} else {
+				grow_err = drc;
 				policy.last_grow_fail_sec = now;
 				fprintf(stderr,
 					"aurora-pagerd: failed to prepare %s: %s\n",
 					cfg.swap_dir, strerror(-drc));
+			}
+
+			/*
+			 * If creating the first swapfile failed while the system has
+			 * zero active swap, fall back to zram with zswap disabled so
+			 * we never leave the host without swap.
+			 */
+			if (grow_err < 0 && file_count == 0 && !metrics.swaps.has_zram &&
+			    metrics.mem.swap_total_bytes == 0) {
+				char zdev[PAGER_PATH_MAX + 32];
+				if (pager_activate_zram_fallback(paths, &fs_ops, &metrics, 0,
+								 zdev, sizeof(zdev)) == 0) {
+					zram_fallback_active = true;
+					fprintf(stderr,
+						"aurora-pagerd: swapfile%d failed (%s) with zero active swap; "
+						"activated fallback %s and disabled zswap\n",
+						act.target_index, strerror(-grow_err),
+						zdev[0] ? zdev : "zram");
+					(void)pager_collect_metrics(paths, &cfg, now,
+								    false, false, &metrics);
+					(void)pager_apply_tuning(paths, &cfg, &metrics, &tuning);
+					(void)pager_collect_metrics(paths, &cfg, now,
+								    false, false, &metrics);
+				}
 			}
 		} else if (act.kind == ACTION_SHRINK && !dry_run && !shrink.active &&
 			   file_count > 0) {
@@ -721,6 +854,31 @@ int pager_daemon_run(const struct pager_paths *paths,
 					"aurora-pagerd: failed to spawn shrink worker: %s\n",
 					strerror(-src));
 			}
+		} else if (!dry_run && !zram_fallback_active && file_count == 0 &&
+			   !metrics.swaps.has_zram && metrics.mem.swap_total_bytes == 0 &&
+			   !(metrics.zswap.enabled && metrics.zswap.backingless) &&
+			   (policy.disk_guardrail_hit ||
+			    pager_needs_zram_fallback(&cfg, &metrics, 0, NULL)) &&
+			   (policy.last_grow_fail_sec < 0 ||
+			    now - policy.last_grow_fail_sec >= (int64_t)cfg.grow_cooldown_sec)) {
+			char zdev[PAGER_PATH_MAX + 32];
+			int zrc = pager_activate_zram_fallback(paths, &fs_ops, &metrics, 0,
+							       zdev, sizeof(zdev));
+			if (zrc == 0) {
+				zram_fallback_active = true;
+				fprintf(stderr,
+					"aurora-pagerd: swapfile unavailable (%s) with zero active swap; "
+					"activated fallback %s and disabled zswap\n",
+					metrics.disk.read_only ? "read-only filesystem" : "disk guardrail",
+					zdev[0] ? zdev : "zram");
+				(void)pager_collect_metrics(paths, &cfg, now,
+							    false, false, &metrics);
+				(void)pager_apply_tuning(paths, &cfg, &metrics, &tuning);
+				(void)pager_collect_metrics(paths, &cfg, now,
+							    false, false, &metrics);
+			} else {
+				policy.last_grow_fail_sec = now;
+			}
 		}
 
 		build_runtime_status(&rstatus, paths, &cfg, &policy, &enc, &tuning,
@@ -731,8 +889,13 @@ int pager_daemon_run(const struct pager_paths *paths,
 							   sizeof(status_json));
 		(void)pager_write_status_file(cfg.run_dir, &rstatus);
 
+		bool next_needs_baseline =
+			pager_needs_baseline_swapfile(&cfg, &metrics, file_count);
 		uint64_t next_interval = choose_timer_interval(policy.pressure,
-							       file_count, wd_half);
+							       file_count,
+							       metrics.swaps.has_zram,
+							       next_needs_baseline,
+							       wd_half);
 		if (next_interval != cur_interval) {
 			cur_interval = next_interval;
 			arm_timer_sec(tfd, cur_interval);
@@ -764,6 +927,8 @@ int pager_daemon_run(const struct pager_paths *paths,
 		close(psi_some_fd);
 	if (psi_full_fd >= 0)
 		close(psi_full_fd);
+	if (swaps_fd >= 0)
+		close(swaps_fd);
 	if (evfd >= 0)
 		close(evfd);
 	if (tfd >= 0)
@@ -771,5 +936,7 @@ int pager_daemon_run(const struct pager_paths *paths,
 	if (sigfd >= 0)
 		close(sigfd);
 	close(epfd);
+	if (lock_fd >= 0)
+		close(lock_fd);
 	return 0;
 }

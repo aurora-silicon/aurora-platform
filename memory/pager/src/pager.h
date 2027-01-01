@@ -192,6 +192,7 @@ struct pager_swap_entry {
 struct pager_swaps_snapshot {
 	struct pager_swap_entry entries[32];
 	size_t count;
+	bool read_failed;
 	bool has_zram;
 	uint64_t zram_total_bytes;
 	uint64_t zram_used_bytes;
@@ -200,6 +201,7 @@ struct pager_swaps_snapshot {
 
 struct pager_disk_metrics {
 	bool available;
+	bool read_only;
 	enum pager_fs_kind fs_kind;
 	uint64_t total_bytes;
 	uint64_t free_bytes;
@@ -317,6 +319,7 @@ struct pager_runtime_status {
 struct pager_fs_ops {
 	void *ctx;
 	const char *dev_root;
+	const char *sys_root;
 	int (*do_swapon)(void *ctx, const char *path, int flags);
 	int (*do_swapoff)(void *ctx, const char *path);
 	int (*do_set_nocow)(void *ctx, int fd);
@@ -327,6 +330,8 @@ struct pager_fs_ops {
 			       char *active_out, size_t active_sz);
 	int (*do_unwrap_dmcrypt)(void *ctx, const char *dm_name,
 				 const char *loop_path);
+	int (*do_statfs_kind)(void *ctx, const char *path,
+			      enum pager_fs_kind *kind_out);
 };
 
 /* String helpers */
@@ -339,6 +344,8 @@ const char *pager_enc_kind_str(enum pager_enc_kind k);
 void pager_paths_init(struct pager_paths *paths, const char *root_override);
 void pager_config_defaults(struct pager_config *cfg);
 int pager_config_load(struct pager_config *cfg, const char *path);
+void pager_unescape_proc_path(char *s);
+bool pager_resolve_swap_dir(const char *swap_dir, char *out, size_t out_sz);
 uint64_t pager_compute_max_swap_bytes(const struct pager_config *cfg,
 				      uint64_t mem_total_bytes);
 uint64_t pager_compute_disk_floor_bytes(const struct pager_config *cfg,
@@ -355,6 +362,12 @@ bool pager_needs_zram_fallback(const struct pager_config *cfg,
 			       const struct pager_metrics *m,
 			       uint64_t managed_total_bytes,
 			       uint64_t *zram_size_out);
+bool pager_needs_baseline_swapfile(const struct pager_config *cfg,
+				   const struct pager_metrics *m,
+				   size_t file_count);
+uint64_t pager_compute_initial_swapfile_bytes(const struct pager_config *cfg,
+					      const struct pager_metrics *m);
+size_t pager_min_managed_files(const struct pager_metrics *m);
 
 /* metrics.c */
 int pager_read_meminfo(const struct pager_paths *paths,
@@ -393,6 +406,9 @@ int pager_ensure_swap_dir(const struct pager_fs_ops *ops,
 int pager_detect_encryption(const struct pager_paths *paths,
 			    const char *swap_dir,
 			    struct pager_enc_info *out);
+int pager_refresh_swap_target(const struct pager_paths *paths,
+			      struct pager_config *cfg,
+			      struct pager_enc_info *enc_out);
 int pager_write_swap_header(int fd, uint64_t size_bytes, uint64_t page_size,
 			    const char *label);
 int pager_swapon_priority(int file_index, int base_priority);
@@ -410,7 +426,8 @@ int pager_deactivate_and_remove_swapfile(const struct pager_fs_ops *ops,
 int pager_cleanup_orphan_swapfiles(const struct pager_fs_ops *ops,
 				   const char *swap_dir,
 				   const struct pager_swaps_snapshot *swaps);
-size_t pager_adopt_active_swapfiles(const char *swap_dir,
+size_t pager_adopt_active_swapfiles(const struct pager_paths *paths,
+				    const char *swap_dir,
 				    const struct pager_swaps_snapshot *swaps,
 				    int64_t now_sec,
 				    struct pager_managed_file *files,
@@ -419,13 +436,42 @@ void pager_sync_managed_files(const struct pager_fs_ops *ops,
 			      struct pager_managed_file *files,
 			      size_t *file_count,
 			      const struct pager_swaps_snapshot *swaps,
+			      int shrinking_index,
 			      bool dry_run);
+int pager_ensure_baseline_swapfile(const struct pager_fs_ops *ops,
+				   const struct pager_config *cfg,
+				   const struct pager_enc_info *enc,
+				   const struct pager_metrics *m,
+				   enum pager_fs_kind *fs_kind_inout,
+				   bool zram_fallback_active,
+				   int64_t now_sec,
+				   struct pager_managed_file *files,
+				   size_t *file_count);
 int pager_setup_zram_fallback(const struct pager_paths *paths,
 			      const struct pager_fs_ops *ops,
 			      uint64_t size_bytes,
 			      uint64_t page_size,
 			      char *dev_out,
 			      size_t dev_sz);
+int pager_activate_zram_fallback(const struct pager_paths *paths,
+				 const struct pager_fs_ops *ops,
+				 const struct pager_metrics *m,
+				 uint64_t size_bytes,
+				 char *dev_out,
+				 size_t dev_sz);
+int pager_ensure_baseline_or_zram_fallback(const struct pager_paths *paths,
+					   const struct pager_fs_ops *ops,
+					   const struct pager_config *cfg,
+					   const struct pager_enc_info *enc,
+					   const struct pager_metrics *m,
+					   enum pager_fs_kind *fs_kind_inout,
+					   bool *zram_fallback_active_inout,
+					   int64_t now_sec,
+					   struct pager_managed_file *files,
+					   size_t *file_count,
+					   char *zram_dev_out,
+					   size_t zram_dev_sz,
+					   int *baseline_err_out);
 
 /* policy.c */
 void pager_policy_init(struct pager_policy_state *st);
@@ -442,6 +488,7 @@ void pager_policy_evaluate(struct pager_policy_state *st,
 			   struct pager_action *action);
 
 /* status.c */
+int pager_acquire_instance_lock(const char *run_dir);
 int pager_format_status_json(const struct pager_runtime_status *st,
 			     char *buf, size_t bufsz);
 int pager_write_status_file(const char *run_dir,

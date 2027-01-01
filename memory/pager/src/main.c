@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include "pager.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,7 @@ static void print_usage(FILE *fp)
 		"  status          Show current memory pressure and managed swapfile status\n"
 		"  check           Inspect host capabilities, disk guardrails, and encryption (read-only)\n"
 		"  apply-tuning    Apply capability-based zswap and VM sysctl tuning once\n"
+		"  ensure-fallback Activate fallback zram if daemon is not running and no swap is active\n"
 		"\n"
 		"Options:\n"
 		"  --config PATH   Configuration file (default: %s)\n"
@@ -34,9 +36,14 @@ static void print_usage(FILE *fp)
 }
 
 static int run_check_cmd(const struct pager_paths *paths,
-			 const struct pager_config *cfg,
+			 const struct pager_config *cfg_in,
 			 bool json_mode)
 {
+	struct pager_config resolved_cfg = *cfg_in;
+	const struct pager_config *cfg = &resolved_cfg;
+	struct pager_enc_info enc;
+	(void)pager_refresh_swap_target(paths, &resolved_cfg, &enc);
+
 	struct pager_metrics m;
 	int rc = pager_collect_metrics(paths, cfg, 0, false, false, &m);
 	if (rc < 0) {
@@ -45,9 +52,6 @@ static int run_check_cmd(const struct pager_paths *paths,
 		return 1;
 	}
 
-	struct pager_enc_info enc;
-	(void)pager_detect_encryption(paths, cfg->swap_dir, &enc);
-
 	struct pager_tuning_report tuning;
 	memset(&tuning, 0, sizeof(tuning));
 	tuning.wkdm_available = pager_crypto_has_alg(paths, "wkdm");
@@ -55,8 +59,9 @@ static int run_check_cmd(const struct pager_paths *paths,
 	tuning.zswap_backingless = m.zswap.backingless;
 
 	struct pager_managed_file files[PAGER_MAX_SWAPFILES];
-	size_t file_count = pager_adopt_active_swapfiles(cfg->swap_dir, &m.swaps,
-							 0, files, PAGER_MAX_SWAPFILES);
+	size_t file_count = pager_adopt_active_swapfiles(paths, cfg->swap_dir,
+							 &m.swaps, 0, files,
+							 PAGER_MAX_SWAPFILES);
 
 	struct pager_policy_state pol;
 	pager_policy_init(&pol);
@@ -152,6 +157,68 @@ static int run_apply_tuning_cmd(const struct pager_paths *paths,
 	return 0;
 }
 
+static int run_ensure_fallback_cmd(const struct pager_paths *paths,
+				   const struct pager_config *cfg,
+				   bool dry_run)
+{
+	int lock_fd = pager_acquire_instance_lock(cfg->run_dir);
+	if (lock_fd == -EAGAIN) {
+		/* Active daemon owns swap management; nothing to do. */
+		return 0;
+	}
+
+	struct pager_metrics m;
+	int rc = pager_collect_metrics(paths, cfg, 0, false, false, &m);
+	if (rc < 0) {
+		fprintf(stderr, "aurora-pagerd: failed to read metrics: %s\n",
+			strerror(-rc));
+		if (lock_fd >= 0)
+			close(lock_fd);
+		return 1;
+	}
+
+	if (m.swaps.has_zram || m.mem.swap_total_bytes > 0 ||
+	    (m.zswap.enabled && m.zswap.backingless)) {
+		if (lock_fd >= 0)
+			close(lock_fd);
+		return 0;
+	}
+
+	if (dry_run) {
+		uint64_t sz = pager_compute_zram_baseline_bytes(m.mem.mem_total_bytes,
+								m.page_size);
+		printf("fallback_zram_needed=yes size_mib=%llu\n",
+		       (unsigned long long)(sz / PAGER_MIB));
+		if (lock_fd >= 0)
+			close(lock_fd);
+		return 0;
+	}
+
+	struct pager_fs_ops fs_ops;
+	pager_fs_ops_default(&fs_ops);
+	fs_ops.dev_root = paths->dev_root;
+	fs_ops.sys_root = paths->sys_root;
+
+	char zdev[PAGER_PATH_MAX + 32];
+	int zrc = pager_activate_zram_fallback(paths, &fs_ops, &m, 0,
+					       zdev, sizeof(zdev));
+	if (zrc < 0) {
+		fprintf(stderr,
+			"aurora-pagerd: warning: fallback zram activation failed (%s)\n",
+			strerror(-zrc));
+		if (lock_fd >= 0)
+			close(lock_fd);
+		return 1;
+	}
+
+	fprintf(stderr,
+		"aurora-pagerd: daemon inactive with zero swap; activated fallback %s and disabled zswap\n",
+		zdev[0] ? zdev : "zram");
+	if (lock_fd >= 0)
+		close(lock_fd);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *cmd = "daemon";
@@ -223,6 +290,8 @@ int main(int argc, char **argv)
 		return run_check_cmd(&paths, &cfg, json_mode);
 	if (strcmp(cmd, "apply-tuning") == 0)
 		return run_apply_tuning_cmd(&paths, &cfg);
+	if (strcmp(cmd, "ensure-fallback") == 0)
+		return run_ensure_fallback_cmd(&paths, &cfg, dry_run);
 	if (strcmp(cmd, "daemon") == 0)
 		return pager_daemon_run(&paths, &cfg, run_once, dry_run);
 

@@ -221,25 +221,39 @@ int pager_read_zswap(const struct pager_paths *paths,
 	return (out->sysfs_present || out->debugfs_present) ? 0 : -ENOENT;
 }
 
+static bool parse_managed_index_in_dir(const char *path, const char *dir, int *idx_out)
+{
+	if (!dir || dir[0] == '\0')
+		return false;
+	size_t dlen = strlen(dir);
+	while (dlen > 1 && dir[dlen - 1] == '/')
+		dlen--;
+	if (strncmp(path, dir, dlen) == 0 && path[dlen] == '/') {
+		const char *base = path + dlen + 1;
+		if (strncmp(base, "swapfile", 8) == 0 &&
+		    isdigit((unsigned char)base[8]) &&
+		    !(base[8] == '0' && base[9] != '\0')) {
+			char *end = NULL;
+			long v = strtol(base + 8, &end, 10);
+			if (end && *end == '\0' && v >= 0 && v < PAGER_MAX_SWAPFILES) {
+				*idx_out = (int)v;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static bool parse_managed_index(const char *path, const char *swap_dir, int *idx_out)
 {
 	if (swap_dir && swap_dir[0] != '\0') {
-		size_t dlen = strlen(swap_dir);
-		while (dlen > 1 && swap_dir[dlen - 1] == '/')
-			dlen--;
-		if (strncmp(path, swap_dir, dlen) == 0 && path[dlen] == '/') {
-			const char *base = path + dlen + 1;
-			if (strncmp(base, "swapfile", 8) == 0 &&
-			    isdigit((unsigned char)base[8]) &&
-			    !(base[8] == '0' && base[9] != '\0')) {
-				char *end = NULL;
-				long v = strtol(base + 8, &end, 10);
-				if (end && *end == '\0' && v >= 0 && v < PAGER_MAX_SWAPFILES) {
-					*idx_out = (int)v;
-					return true;
-				}
-			}
-		}
+		if (parse_managed_index_in_dir(path, swap_dir, idx_out))
+			return true;
+		char resolved[PAGER_PATH_MAX];
+		if (pager_resolve_swap_dir(swap_dir, resolved, sizeof(resolved)) &&
+		    strcmp(resolved, swap_dir) != 0 &&
+		    parse_managed_index_in_dir(path, resolved, idx_out))
+			return true;
 	}
 
 	/* Ephemeral dm-crypt managed swap device: /dev/mapper/aurora-swap<N> */
@@ -274,8 +288,12 @@ static void resolve_managed_dm_path(const struct pager_paths *paths,
 		dev = path + strlen("/dev/");
 	else if (strncmp(path, "/dm-", 4) == 0)
 		dev = path + 1;
-	if (!dev || !isdigit((unsigned char)dev[3]) || strchr(dev, '/'))
+	if (!dev || !isdigit((unsigned char)dev[3]))
 		return;
+	for (const char *q = dev + 3; *q != '\0'; q++) {
+		if (!isdigit((unsigned char)*q))
+			return;
+	}
 	snprintf(p, sizeof(p), "%s/class/block/%s/dm/name", paths->sys_root, dev);
 	/* Not read_small_file(): it trims spaces, which a mapping name may have. */
 	FILE *fp = fopen(p, "re");
@@ -318,6 +336,7 @@ static bool find_swap_dir_mountpoint(const struct pager_paths *paths,
 			if (sscanf(line, "%u %u %u:%u %511s %511s",
 				   &mid, &pid, &maj, &min, root, mp) != 6)
 				continue;
+			pager_unescape_proc_path(mp);
 			size_t mlen = strlen(mp);
 			bool match = false;
 			if (strcmp(mp, "/") == 0) {
@@ -422,6 +441,33 @@ static void resolve_detached_swapfile_path(const struct pager_paths *paths,
 	memcpy(fname, candidate, (size_t)n + 1);
 }
 
+/*
+ * When aurora-pagerd activates a fallback /dev/zram<N> inside its systemd
+ * mount namespace (PrivateTmp/ProtectHome/etc.) and later restarts, the old
+ * PID's /dev vfsmount is detached so /proc/swaps lists the active partition
+ * as /zram<N> without the /dev prefix.  Normalize detached /zram<N> partition
+ * entries back to /dev/zram<N> so zram detection and zswap mutual exclusion
+ * remain intact across service restarts.
+ */
+static void resolve_detached_zram_path(const char *type,
+				       char *fname,
+				       size_t fname_sz)
+{
+	if (!type || strcmp(type, "partition") != 0 || !fname)
+		return;
+	if (strncmp(fname, "/zram", 5) != 0 || !isdigit((unsigned char)fname[5]))
+		return;
+	for (const char *p = fname + 5; *p != '\0'; p++) {
+		if (!isdigit((unsigned char)*p))
+			return;
+	}
+	char normalized[PAGER_PATH_MAX];
+	int n = snprintf(normalized, sizeof(normalized), "/dev%s", fname);
+	if (n < 0 || (size_t)n >= sizeof(normalized) || (size_t)n >= fname_sz)
+		return;
+	memcpy(fname, normalized, (size_t)n + 1);
+}
+
 int pager_read_swaps(const struct pager_paths *paths,
 		     const char *swap_dir,
 		     struct pager_swaps_snapshot *out)
@@ -431,8 +477,10 @@ int pager_read_swaps(const struct pager_paths *paths,
 
 	memset(out, 0, sizeof(*out));
 	FILE *fp = fopen(path, "re");
-	if (!fp)
+	if (!fp) {
+		out->read_failed = true;
 		return -errno;
+	}
 
 	char line[1024];
 	/* Skip header line */
@@ -450,7 +498,9 @@ int pager_read_swaps(const struct pager_paths *paths,
 		if (sscanf(line, "%511s %31s %llu %llu %d",
 			   fname, type, &size_kib, &used_kib, &prio) != 5)
 			continue;
+		pager_unescape_proc_path(fname);
 		resolve_managed_dm_path(paths, fname, sizeof(fname));
+		resolve_detached_zram_path(type, fname, sizeof(fname));
 		resolve_detached_swapfile_path(paths, swap_dir, type,
 					       fname, sizeof(fname));
 
@@ -462,7 +512,8 @@ int pager_read_swaps(const struct pager_paths *paths,
 		e->priority = prio;
 		e->managed_index = -1;
 
-		if (strncmp(fname, "/dev/zram", 9) == 0) {
+		if (strncmp(fname, "/dev/zram", 9) == 0 &&
+		    isdigit((unsigned char)fname[9])) {
 			e->is_zram = true;
 			out->has_zram = true;
 			out->zram_total_bytes += e->size_bytes;
@@ -510,6 +561,7 @@ int pager_read_disk(const char *path, struct pager_disk_metrics *out)
 	out->total_bytes = (uint64_t)vfs.f_blocks * bsize;
 	out->free_bytes = (uint64_t)vfs.f_bfree * bsize;
 	out->avail_bytes = (uint64_t)vfs.f_bavail * bsize;
+	out->read_only = ((vfs.f_flag & ST_RDONLY) != 0);
 	out->available = true;
 	return 0;
 }

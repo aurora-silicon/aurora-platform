@@ -350,11 +350,13 @@ void pager_policy_evaluate(struct pager_policy_state *st,
 		if (need_grow && cooled && !shrink_in_progress &&
 		    file_count < cfg->max_files &&
 		    next_index < PAGER_MAX_SWAPFILES) {
-			if (m->disk.available && pager_fs_is_ram_backed(m->disk.fs_kind)) {
+			if (m->disk.available &&
+			    (pager_fs_is_ram_backed(m->disk.fs_kind) || m->disk.read_only)) {
 				st->disk_guardrail_hit = true;
 				snprintf(st->reason, sizeof(st->reason),
-					 "%.64s (backing filesystem %s is RAM-backed)",
-					 grow_why, pager_fs_kind_str(m->disk.fs_kind));
+					 "%.64s (backing filesystem %s is %s)",
+					 grow_why, pager_fs_kind_str(m->disk.fs_kind),
+					 m->disk.read_only ? "read-only" : "RAM-backed");
 				return;
 			}
 			uint64_t max_swap = pager_compute_max_swap_bytes(cfg, m->mem.mem_total_bytes);
@@ -399,8 +401,44 @@ void pager_policy_evaluate(struct pager_policy_state *st,
 		return;
 	}
 
+	/*
+	 * 3b. Even at PRESSURE_NORMAL, maintain at least one baseline swapfile
+	 * in disk-swap mode when no other swap is active (e.g. after external
+	 * `swapoff -a`) so rapid allocations cannot hit a zero-swap OOM cliff
+	 * before PSI triggers fire.
+	 */
+	if (pager_needs_baseline_swapfile(cfg, m, file_count) && !shrink_in_progress &&
+	    next_index < PAGER_MAX_SWAPFILES) {
+		int64_t cooldown = (int64_t)cfg->grow_cooldown_sec;
+		/*
+		 * Only throttle after a failed grow attempt so external
+		 * `swapoff -a` right after startup recovers swapfile0
+		 * immediately without waiting for grow_cooldown_sec.
+		 */
+		bool fail_cooled = (st->last_grow_fail_sec < 0) ||
+				   (m->monotonic_sec - st->last_grow_fail_sec >= cooldown);
+		if (fail_cooled) {
+			uint64_t want = pager_compute_initial_swapfile_bytes(cfg, m);
+			if (want > 0) {
+				action->kind = ACTION_GROW;
+				action->size_bytes = want;
+				action->target_index = next_index;
+				snprintf(action->reason, sizeof(action->reason),
+					 "baseline swapfile required (no active swap)");
+				return;
+			}
+			if (m->disk.available) {
+				st->disk_guardrail_hit = true;
+				snprintf(st->reason, sizeof(st->reason),
+					 "normal (baseline swapfile blocked by disk guardrail)");
+			}
+		}
+		return;
+	}
+
 	/* 4. Pressure is NORMAL: check hysteresis window & OOM safety to SHRINK. */
-	if (file_count == 0 || shrink_in_progress)
+	size_t min_files = pager_min_managed_files(m);
+	if (file_count <= min_files || shrink_in_progress)
 		return;
 
 	int64_t normal_elapsed = (st->normal_since_sec >= 0) ?

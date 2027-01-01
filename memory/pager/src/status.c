@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -205,6 +206,42 @@ static int ensure_run_dir(const char *run_dir)
 		return -errno;
 	(void)chmod(run_dir, 0755);
 	return 0;
+}
+
+int pager_acquire_instance_lock(const char *run_dir)
+{
+	if (!run_dir || run_dir[0] == '\0')
+		return -EINVAL;
+	int rc = ensure_run_dir(run_dir);
+	if (rc < 0)
+		return rc;
+
+	char lock_path[PAGER_PATH_MAX + 32];
+	int n = snprintf(lock_path, sizeof(lock_path), "%s/daemon.lock", run_dir);
+	if (n < 0 || (size_t)n >= sizeof(lock_path))
+		return -ENAMETOOLONG;
+
+	int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+	if (fd < 0)
+		return -errno;
+
+	if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+		int saved = errno;
+		close(fd);
+		if (saved == EWOULDBLOCK)
+			saved = EAGAIN;
+		return -saved;
+	}
+
+	if (ftruncate(fd, 0) == 0) {
+		char pid_buf[32];
+		int pn = snprintf(pid_buf, sizeof(pid_buf), "%ld\n", (long)getpid());
+		if (pn > 0) {
+			ssize_t w = pwrite(fd, pid_buf, (size_t)pn, 0);
+			(void)w;
+		}
+	}
+	return fd;
 }
 
 int pager_write_status_file(const char *run_dir,
