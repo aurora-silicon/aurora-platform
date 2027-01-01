@@ -38,16 +38,21 @@ pressure management to Aurora Linux:
   and unlinking the highest-index swapfile (LIFO priority order) to return SSD
   space.
 - **Progressive enhancement across kernels.**
-  - The service requests the optional `apple-wkdm`, `zstd`, `lz4` and `loop`
-    modules before probing `/proc/crypto`. It tries registered compressors in
-    order (`wkdm`, `zstd`, `lz4`) until zswap accepts one. Otherwise the kernel
-    keeps its compressor. With WKdm the pager also requests zstd for pages
-    that compress poorly if the kernel offers a fallback.
-  - Configures
-    `/sys/module/zswap/parameters/*` (`compressor=wkdm`, `fallback_compressor=zstd`
-    when exposed, `shrinker_enabled=Y`, backingless mode when exposed,
-    RAM-adaptive `max_pool_percent` — `55%` on `<= 10 GiB` with backingless or
-    `wkdm+zstd`, `50%` otherwise).
+  - The service requests the optional `apple-wkdm`, `zstd`, `lz4`, `loop`, and
+    `zram` modules before probing `/proc/crypto`. It tries registered
+    compressors in order (`wkdm`, `zstd`, `lz4`) until zswap accepts one
+    (otherwise the kernel keeps its current compressor). Current kernels run a
+    single active zswap compressor; `fallback_compressor` and backingless
+    parameters are only written if a future kernel exposes them.
+  - Configures `/sys/module/zswap/parameters/*` (`compressor=wkdm`/`zstd`/`lz4`,
+    `shrinker_enabled=Y`, RAM-adaptive `max_pool_percent` — `50%` on `<= 10 GiB`,
+    `35%` on larger systems).
+  - **Tight-disk and RAM-backed safety.** Refuses to create swapfiles on
+    RAM-backed filesystems (`tmpfs`/`ramfs`). When disk headroom above the
+    free-space reserve (or a RAM-backed `swap_dir`) cannot match baseline zram
+    capacity (`min(RAM, 8 GiB)`), `aurora-pagerd` activates a fallback
+    non-`zram0` device (`/dev/zram1+`) and keeps `zswap` disabled so opting in
+    never reduces total swap below stock zram or to zero.
   - Prevents `zswap -> zram0` double-compression and `Write-error on swap-device`
     both at boot and at runtime: installs
     `/usr/lib/systemd/zram-generator.conf.d/90-aurora-pagerd.conf`

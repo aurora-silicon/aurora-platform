@@ -92,7 +92,7 @@ class MemoryPagerTests(unittest.TestCase):
             modules = _unit_settings(unit_path.parent / 'aurora-pagerd.service.d/20-modules.conf')
             for key in ('Wants', 'After'):
                 units = next(line.split('=', 1)[1] for line in modules if line.startswith(key + '='))
-                for module in ('apple_wkdm', 'zstd', 'lz4', 'loop'):
+                for module in ('apple_wkdm', 'zstd', 'lz4', 'loop', 'zram'):
                     self.assertIn(f'modprobe@{module}.service', units.split())
 
             preset = stage / 'usr/lib/systemd/system-preset/90-aurora-pagerd.preset'
@@ -463,6 +463,55 @@ class MemoryPagerTests(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+
+
+    def test_check_separate_var_mount_adoption_and_disk_budget_json(self):
+        cc = _find_cc()
+        if not cc:
+            self.skipTest('C compiler (cc/gcc) is not installed')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            binary = tdir / 'aurora-pagerd'
+            subprocess.run(
+                ['make', '-s', '-C', str(PAGER_DIR), f'CC={cc}',
+                 f'BUILDDIR={tdir}', 'all'],
+                check=True,
+            )
+
+            mock = tdir / 'root'
+            (mock / 'proc' / 'self').mkdir(parents=True)
+            (mock / 'var' / 'swap' / 'aurora-pager').mkdir(parents=True)
+            swapfile0 = mock / 'var' / 'swap' / 'aurora-pager' / 'swapfile0'
+            swapfile0.write_bytes(b'live')
+
+            (mock / 'proc' / 'meminfo').write_text(
+                'MemTotal:        8388608 kB\n'
+                'MemFree:         2097152 kB\n'
+                'MemAvailable:    5242880 kB\n'
+                'SwapTotal:       1048576 kB\n'
+                'SwapFree:        1015808 kB\n'
+            )
+            (mock / 'proc' / 'self' / 'mountinfo').write_text(
+                '29 1 254:0 / / rw,relatime - ext4 /dev/mapper/root rw\n'
+                f'45 29 254:1 / {mock / "var"} rw,relatime - ext4 /dev/mapper/var rw\n'
+            )
+            (mock / 'proc' / 'swaps').write_text(
+                'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
+                '/swap/aurora-pager/swapfile0            file\t\t1048576\t\t32768\t\t50\n'
+            )
+            (mock / 'proc' / 'crypto').write_text('')
+
+            res = subprocess.run(
+                [str(binary), 'check', '--json', '--root', str(mock)],
+                capture_output=True, text=True, check=True,
+            )
+            data = json.loads(res.stdout)
+            self.assertEqual(data['managed_swap']['count'], 1)
+            self.assertEqual(data['managed_swap']['files'][0]['path'], str(swapfile0))
+            self.assertIn('swap_budget_bytes', data['disk'])
+            self.assertIn('zram_baseline_bytes', data['memory'])
+            self.assertIn('zram_fallback_needed', data['memory'])
 
 if __name__ == '__main__':
     unittest.main()

@@ -72,7 +72,10 @@ int pager_format_status_json(const struct pager_runtime_status *st,
 		"    \"available_bytes\": %llu,\n"
 		"    \"swap_total_bytes\": %llu,\n"
 		"    \"swap_free_bytes\": %llu,\n"
-		"    \"has_zram\": %s\n"
+		"    \"has_zram\": %s,\n"
+		"    \"zram_baseline_bytes\": %llu,\n"
+		"    \"zram_fallback_needed\": %s,\n"
+		"    \"zram_fallback_active\": %s\n"
 		"  },\n"
 		"  \"psi\": {\n"
 		"    \"available\": %s,\n"
@@ -100,6 +103,7 @@ int pager_format_status_json(const struct pager_runtime_status *st,
 		"    \"total_bytes\": %llu,\n"
 		"    \"avail_bytes\": %llu,\n"
 		"    \"floor_bytes\": %llu,\n"
+		"    \"swap_budget_bytes\": %llu,\n"
 		"    \"guardrail_hit\": %s,\n"
 		"    \"encryption\": \"%s\",\n"
 		"    \"encrypted\": %s,\n"
@@ -129,6 +133,9 @@ int pager_format_status_json(const struct pager_runtime_status *st,
 		(unsigned long long)st->metrics.mem.swap_total_bytes,
 		(unsigned long long)st->metrics.mem.swap_free_bytes,
 		st->metrics.swaps.has_zram ? "true" : "false",
+		(unsigned long long)st->zram_baseline_bytes,
+		st->zram_fallback_needed ? "true" : "false",
+		st->zram_fallback_active ? "true" : "false",
 		st->metrics.psi.available ? "true" : "false",
 		st->metrics.psi.some_avg10,
 		st->metrics.psi.some_avg60,
@@ -150,6 +157,7 @@ int pager_format_status_json(const struct pager_runtime_status *st,
 		(unsigned long long)st->metrics.disk.total_bytes,
 		(unsigned long long)st->metrics.disk.avail_bytes,
 		(unsigned long long)st->disk_floor_bytes,
+		(unsigned long long)st->disk_swap_budget_bytes,
 		st->disk_guardrail_hit ? "true" : "false",
 		pager_enc_kind_str(st->enc.kind),
 		st->enc.encrypted ? "true" : "false",

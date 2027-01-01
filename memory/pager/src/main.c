@@ -73,13 +73,20 @@ static int run_check_cmd(const struct pager_paths *paths,
 	st.tuning = tuning;
 	st.metrics = m;
 	st.file_count = file_count;
-	if (m.disk.available)
-		st.disk_floor_bytes = pager_compute_disk_floor_bytes(cfg, m.disk.total_bytes);
 	for (size_t i = 0; i < file_count; i++) {
 		st.files[i] = files[i];
 		st.managed_total_bytes += files[i].size_bytes;
 		st.managed_used_bytes += files[i].used_bytes;
 	}
+	if (m.disk.available) {
+		st.disk_floor_bytes = pager_compute_disk_floor_bytes(cfg, m.disk.total_bytes);
+		st.disk_swap_budget_bytes = pager_compute_disk_swap_budget_bytes(
+			cfg, &m, st.managed_total_bytes);
+	}
+	st.zram_baseline_bytes = pager_compute_zram_baseline_bytes(
+		m.mem.mem_total_bytes, m.page_size);
+	st.zram_fallback_needed = pager_needs_zram_fallback(
+		cfg, &m, st.managed_total_bytes, NULL);
 
 	if (json_mode) {
 		char json[8192];
@@ -97,10 +104,15 @@ static int run_check_cmd(const struct pager_paths *paths,
 	       (unsigned long long)(m.mem.mem_available_bytes / PAGER_MIB),
 	       (unsigned long long)(m.mem.mem_total_bytes / PAGER_MIB),
 	       (unsigned long long)(max_swap / PAGER_MIB));
-	printf("  Swap dir        : %s (fs=%s, free=%llu MiB, floor=%llu MiB)\n",
+	printf("  Swap dir        : %s (fs=%s, free=%llu MiB, floor=%llu MiB, budget=%llu MiB)\n",
 	       cfg->swap_dir, pager_fs_kind_str(m.disk.fs_kind),
 	       (unsigned long long)(m.disk.avail_bytes / PAGER_MIB),
-	       (unsigned long long)(st.disk_floor_bytes / PAGER_MIB));
+	       (unsigned long long)(st.disk_floor_bytes / PAGER_MIB),
+	       (unsigned long long)(st.disk_swap_budget_bytes / PAGER_MIB));
+	if (st.zram_fallback_needed) {
+		printf("  Fallback zram   : required (%llu MiB; disk swap budget below baseline)\n",
+		       (unsigned long long)(st.zram_baseline_bytes / PAGER_MIB));
+	}
 	printf("  Encryption      : %s (%s)\n",
 	       enc.encrypted ? pager_enc_kind_str(enc.kind) : "unencrypted",
 	       enc.detail);

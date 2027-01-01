@@ -28,6 +28,7 @@
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef BTRFS_SUPER_MAGIC
@@ -41,6 +42,9 @@
 #endif
 #ifndef TMPFS_MAGIC
 #define TMPFS_MAGIC 0x01021994U
+#endif
+#ifndef RAMFS_MAGIC
+#define RAMFS_MAGIC 0x858458f6U
 #endif
 
 #ifndef FS_COMPR_FL
@@ -93,6 +97,8 @@ enum pager_fs_kind pager_classify_fs_magic(unsigned long magic)
 		return FS_KIND_XFS;
 	case TMPFS_MAGIC:
 		return FS_KIND_TMPFS;
+	case RAMFS_MAGIC:
+		return FS_KIND_RAMFS;
 	default:
 		return FS_KIND_OTHER;
 	}
@@ -323,9 +329,16 @@ static int default_unwrap_dmcrypt(void *ctx, const char *dm_name,
 	return rc;
 }
 
+static const char *ops_dev_root(const struct pager_fs_ops *ops)
+{
+	return (ops && ops->dev_root && ops->dev_root[0] != '\0') ?
+	       ops->dev_root : "/dev";
+}
+
 void pager_fs_ops_default(struct pager_fs_ops *ops)
 {
 	memset(ops, 0, sizeof(*ops));
+	ops->dev_root = "/dev";
 	ops->do_swapon = default_swapon;
 	ops->do_swapoff = default_swapoff;
 	ops->do_set_nocow = default_set_nocow;
@@ -419,6 +432,12 @@ int pager_ensure_swap_dir(const struct pager_fs_ops *ops,
 			return -errno;
 	} else {
 		return -errno;
+	}
+
+	if (statfs(swap_dir, &sfs) == 0) {
+		kind = pager_classify_fs_magic((unsigned long)sfs.f_type);
+		if (fs_kind_out)
+			*fs_kind_out = kind;
 	}
 
 	if (kind == FS_KIND_BTRFS && ops->do_set_nocow) {
@@ -526,6 +545,16 @@ int pager_create_and_activate_swapfile(const struct pager_fs_ops *ops,
 	if (size_bytes < 10 * page_size)
 		return -EINVAL;
 
+	/* Never place swapfiles onto RAM-backed filesystems (tmpfs/ramfs). */
+	enum pager_fs_kind effective_fs = fs_kind;
+	if (effective_fs == FS_KIND_UNKNOWN) {
+		struct statfs sfs;
+		if (statfs(cfg->swap_dir, &sfs) == 0)
+			effective_fs = pager_classify_fs_magic((unsigned long)sfs.f_type);
+	}
+	if (pager_fs_is_ram_backed(effective_fs))
+		return -EOPNOTSUPP;
+
 	memset(out, 0, sizeof(*out));
 	out->index = file_index;
 	out->size_bytes = size_bytes;
@@ -536,6 +565,23 @@ int pager_create_and_activate_swapfile(const struct pager_fs_ops *ops,
 			  "%s/swapfile%d", cfg->swap_dir, file_index);
 	if (bn < 0 || (size_t)bn >= sizeof(out->backing_path))
 		return -ENAMETOOLONG;
+
+	/*
+	 * Close any stale ephemeral dm-crypt mapping left behind at this slot
+	 * (e.g. after external `swapoff -a`) before unlinking and recreating.
+	 */
+	{
+		char stale_dm[PAGER_PATH_MAX + 64];
+		snprintf(stale_dm, sizeof(stale_dm), "%s/mapper/aurora-swap%d",
+			 ops_dev_root(ops), file_index);
+		struct stat dm_st;
+		if (stat(stale_dm, &dm_st) == 0 && ops->do_unwrap_dmcrypt) {
+			char stale_name[PAGER_NAME_MAX];
+			snprintf(stale_name, sizeof(stale_name), "aurora-swap%d",
+				 file_index);
+			(void)ops->do_unwrap_dmcrypt(ops->ctx, stale_name, NULL);
+		}
+	}
 
 	/* Ensure no leftover file at this slot before O_EXCL creation. */
 	(void)unlink(out->backing_path);
@@ -707,40 +753,66 @@ int pager_cleanup_orphan_swapfiles(const struct pager_fs_ops *ops,
 				   const char *swap_dir,
 				   const struct pager_swaps_snapshot *swaps)
 {
-	DIR *dir = opendir(swap_dir);
-	if (!dir)
-		return (errno == ENOENT) ? 0 : -errno;
-
 	int removed = 0;
-	struct dirent *de;
-	while ((de = readdir(dir)) != NULL) {
-		if (strncmp(de->d_name, "swapfile", 8) != 0 ||
-		    !isdigit((unsigned char)de->d_name[8]))
-			continue;
-		char *end = NULL;
-		long idx = strtol(de->d_name + 8, &end, 10);
-		if (!end || *end != '\0' || idx < 0 || idx >= PAGER_MAX_SWAPFILES)
-			continue;
+	bool closed_dm[PAGER_MAX_SWAPFILES] = {false};
+	const char *dev_root = ops_dev_root(ops);
 
-		char full[PAGER_PATH_MAX + 280];
-		snprintf(full, sizeof(full), "%s/%s", swap_dir, de->d_name);
-		if (swap_is_active(swaps, full, (int)idx))
-			continue;
+	DIR *dir = opendir(swap_dir);
+	if (!dir && errno != ENOENT)
+		return -errno;
 
-		/* If a stale ephemeral dm-crypt node exists for this slot, close it. */
-		char dm_dev[PAGER_PATH_MAX];
-		snprintf(dm_dev, sizeof(dm_dev), "/dev/mapper/aurora-swap%ld", idx);
+	if (dir) {
+		struct dirent *de;
+		while ((de = readdir(dir)) != NULL) {
+			if (strncmp(de->d_name, "swapfile", 8) != 0 ||
+			    !isdigit((unsigned char)de->d_name[8]))
+				continue;
+			char *end = NULL;
+			long idx = strtol(de->d_name + 8, &end, 10);
+			if (!end || *end != '\0' || idx < 0 || idx >= PAGER_MAX_SWAPFILES)
+				continue;
+
+			char full[PAGER_PATH_MAX + 280];
+			snprintf(full, sizeof(full), "%s/%s", swap_dir, de->d_name);
+			if (swap_is_active(swaps, full, (int)idx))
+				continue;
+
+			/* If a stale ephemeral dm-crypt node exists for this slot, close it. */
+			char dm_dev[PAGER_PATH_MAX + 64];
+			snprintf(dm_dev, sizeof(dm_dev), "%s/mapper/aurora-swap%ld",
+				 dev_root, idx);
+			struct stat st;
+			if (stat(dm_dev, &st) == 0 && ops && ops->do_unwrap_dmcrypt) {
+				char dm_name[PAGER_NAME_MAX];
+				snprintf(dm_name, sizeof(dm_name), "aurora-swap%ld", idx);
+				(void)ops->do_unwrap_dmcrypt(ops->ctx, dm_name, NULL);
+				closed_dm[idx] = true;
+			}
+
+			if (unlink(full) == 0)
+				removed++;
+		}
+		closedir(dir);
+	}
+
+	/*
+	 * Sweep any stale ephemeral dm-crypt mappings whose backing swapfile
+	 * was already removed (e.g. after external `swapoff -a` + restart).
+	 */
+	for (int idx = 0; idx < PAGER_MAX_SWAPFILES; idx++) {
+		if (closed_dm[idx] || swap_is_active(swaps, "", idx))
+			continue;
+		char dm_dev[PAGER_PATH_MAX + 64];
+		snprintf(dm_dev, sizeof(dm_dev), "%s/mapper/aurora-swap%d",
+			 dev_root, idx);
 		struct stat st;
 		if (stat(dm_dev, &st) == 0 && ops && ops->do_unwrap_dmcrypt) {
 			char dm_name[PAGER_NAME_MAX];
-			snprintf(dm_name, sizeof(dm_name), "aurora-swap%ld", idx);
+			snprintf(dm_name, sizeof(dm_name), "aurora-swap%d", idx);
 			(void)ops->do_unwrap_dmcrypt(ops->ctx, dm_name, NULL);
-		}
-
-		if (unlink(full) == 0)
 			removed++;
+		}
 	}
-	closedir(dir);
 	return removed;
 }
 
@@ -784,6 +856,73 @@ size_t pager_adopt_active_swapfiles(const char *swap_dir,
 		files[j] = key;
 	}
 	return count;
+}
+
+void pager_sync_managed_files(const struct pager_fs_ops *ops,
+			      struct pager_managed_file *files,
+			      size_t *file_count,
+			      const struct pager_swaps_snapshot *swaps,
+			      bool dry_run)
+{
+	size_t i = 0;
+	while (i < *file_count) {
+		bool found = false;
+		for (size_t j = 0; j < swaps->count; j++) {
+			if (strcmp(swaps->entries[j].path, files[i].active_path) == 0 ||
+			    (swaps->entries[j].is_managed &&
+			     swaps->entries[j].managed_index == files[i].index)) {
+				files[i].used_bytes = swaps->entries[j].used_bytes;
+				if (swaps->entries[j].size_bytes > 0)
+					files[i].size_bytes = swaps->entries[j].size_bytes;
+				found = true;
+				break;
+			}
+		}
+		if (!found && !dry_run) {
+			/*
+			 * Swapfile was externally deactivated (e.g. `swapoff -a`): close
+			 * any ephemeral dm-crypt mapping and unlink the backing file so
+			 * the slot can be recreated cleanly under future pressure.
+			 */
+			if (files[i].encrypted_ephemeral && ops && ops->do_unwrap_dmcrypt) {
+				const char *dm = files[i].dm_name;
+				char fallback_dm[PAGER_NAME_MAX];
+				if (!dm || dm[0] == '\0') {
+					snprintf(fallback_dm, sizeof(fallback_dm),
+						 "aurora-swap%d", files[i].index);
+					dm = fallback_dm;
+				}
+				(void)ops->do_unwrap_dmcrypt(ops->ctx, dm,
+							     files[i].loop_path);
+			}
+			if (files[i].backing_path[0] != '\0')
+				(void)unlink(files[i].backing_path);
+
+			memmove(&files[i], &files[i + 1],
+				(*file_count - i - 1) * sizeof(files[0]));
+			(*file_count)--;
+			continue;
+		}
+		i++;
+	}
+}
+
+static int write_sys_str_fs(const char *path, const char *val)
+{
+	int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
+	if (fd < 0 && errno == EINVAL)
+		fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	size_t len = strlen(val);
+	ssize_t n = write(fd, val, len);
+	int saved = errno;
+	close(fd);
+	if (n < 0)
+		return -saved;
+	if ((size_t)n != len)
+		return -EIO;
+	return 0;
 }
 
 /* --- Block-layer encryption detection (LUKS2 / dm-crypt / dm-inlinecrypt) --- */
@@ -1151,5 +1290,130 @@ int pager_detect_encryption(const struct pager_paths *paths,
 		snprintf(out->detail, sizeof(out->detail),
 			 "%.64s (%u:%u) unencrypted", src, blk_maj, blk_min);
 	}
+	return 0;
+}
+
+int pager_setup_zram_fallback(const struct pager_paths *paths,
+			      const struct pager_fs_ops *ops,
+			      uint64_t size_bytes,
+			      uint64_t page_size,
+			      char *dev_out,
+			      size_t dev_sz)
+{
+	if (!paths || !ops || !ops->do_swapon)
+		return -EINVAL;
+	if (page_size == 0)
+		page_size = 4096ULL;
+	size_bytes = (size_bytes / page_size) * page_size;
+	if (size_bytes < 10ULL * page_size)
+		return -EINVAL;
+
+	/*
+	 * Always allocate or reuse a non-zero zram device (/dev/zram1+) so
+	 * activating fallback swap never synthesizes dev-zram0.swap and
+	 * triggers Conflicts=dev-zram0.swap in aurora-pagerd.service.
+	 */
+	int zram_id = -1;
+	char p[PAGER_PATH_MAX + 96];
+	char val[64];
+
+	for (int cand = 1; cand <= 7; cand++) {
+		snprintf(p, sizeof(p), "%s/block/zram%d/disksize",
+			 paths->sys_root, cand);
+		if (read_sys_line(p, val, sizeof(val)) == 0 &&
+		    strcmp(val, "0") == 0) {
+			zram_id = cand;
+			break;
+		}
+	}
+
+	if (zram_id < 0) {
+		snprintf(p, sizeof(p), "%s/class/zram-control/hot_add",
+			 paths->sys_root);
+		for (int attempt = 0; attempt < 2; attempt++) {
+			if (read_sys_line(p, val, sizeof(val)) != 0)
+				return -ENOENT;
+			char *end = NULL;
+			long id = strtol(val, &end, 10);
+			if (!end || *end != '\0' || id < 0 || id > 64)
+				return -EIO;
+			if (id >= 1) {
+				zram_id = (int)id;
+				break;
+			}
+		}
+	}
+
+	if (zram_id < 1)
+		return -ENOSPC;
+
+	char ds_path[PAGER_PATH_MAX + 96];
+	char reset_path[PAGER_PATH_MAX + 96];
+	char comp_path[PAGER_PATH_MAX + 96];
+	snprintf(ds_path, sizeof(ds_path), "%s/block/zram%d/disksize",
+		 paths->sys_root, zram_id);
+	snprintf(reset_path, sizeof(reset_path), "%s/block/zram%d/reset",
+		 paths->sys_root, zram_id);
+	snprintf(comp_path, sizeof(comp_path), "%s/block/zram%d/comp_algorithm",
+		 paths->sys_root, zram_id);
+
+	/* Never clobber an already-configured zram device. */
+	if (read_sys_line(ds_path, val, sizeof(val)) != 0 ||
+	    strcmp(val, "0") != 0)
+		return -EBUSY;
+
+	static const char *const algos[] = { "zstd", "lzo-rle", "lz4" };
+	for (size_t i = 0; i < sizeof(algos) / sizeof(algos[0]); i++) {
+		if (write_sys_str_fs(comp_path, algos[i]) == 0)
+			break;
+	}
+
+	char size_str[32];
+	snprintf(size_str, sizeof(size_str), "%llu",
+		 (unsigned long long)size_bytes);
+	int rc = write_sys_str_fs(ds_path, size_str);
+	if (rc < 0)
+		return rc;
+
+	char dev_path[PAGER_PATH_MAX + 32];
+	snprintf(dev_path, sizeof(dev_path), "%s/zram%d",
+		 paths->dev_root, zram_id);
+
+	int fd = -1;
+	int saved = 0;
+	for (int tries = 0; tries < 50; tries++) {
+		fd = open(dev_path, O_RDWR | O_CLOEXEC);
+		if (fd >= 0)
+			break;
+		saved = errno;
+		if (saved != ENOENT)
+			break;
+		struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000L };
+		nanosleep(&ts, NULL);
+	}
+	if (fd < 0) {
+		(void)write_sys_str_fs(reset_path, "1");
+		return -saved;
+	}
+
+	rc = pager_write_swap_header(fd, size_bytes, page_size, "aurora-zram");
+	if (rc == 0 && fsync(fd) < 0)
+		rc = -errno;
+	close(fd);
+	if (rc < 0) {
+		(void)write_sys_str_fs(reset_path, "1");
+		return rc;
+	}
+
+	int flags = SWAP_FLAG_PREFER |
+		    ((100 << SWAP_FLAG_PRIO_SHIFT) & SWAP_FLAG_PRIO_MASK);
+	rc = ops->do_swapon(ops->ctx, dev_path, flags);
+	if (rc < 0) {
+		(void)write_sys_str_fs(reset_path, "1");
+		return rc;
+	}
+
+	if (dev_out && dev_sz > 0)
+		snprintf(dev_out, dev_sz, "%s", dev_path);
 	return 0;
 }

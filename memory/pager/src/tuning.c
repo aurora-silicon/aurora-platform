@@ -104,9 +104,13 @@ int pager_apply_tuning(const struct pager_paths *paths,
 				 * Linux routes swap-out to zram0 by priority and
 				 * zswap writeback/eviction into zram0 causes
 				 * double-compression and swap-device write errors.
+				 * If zswap was already enabled (e.g. kernel cmdline),
+				 * explicitly disable it.
 				 */
 				report->zswap_skipped_for_zram = true;
 				want_zswap = false;
+				if (metrics->zswap.enabled)
+					(void)write_sysfs_str(p, "N");
 			} else {
 				want_zswap = true;
 			}

@@ -350,6 +350,13 @@ void pager_policy_evaluate(struct pager_policy_state *st,
 		if (need_grow && cooled && !shrink_in_progress &&
 		    file_count < cfg->max_files &&
 		    next_index < PAGER_MAX_SWAPFILES) {
+			if (m->disk.available && pager_fs_is_ram_backed(m->disk.fs_kind)) {
+				st->disk_guardrail_hit = true;
+				snprintf(st->reason, sizeof(st->reason),
+					 "%.64s (backing filesystem %s is RAM-backed)",
+					 grow_why, pager_fs_kind_str(m->disk.fs_kind));
+				return;
+			}
 			uint64_t max_swap = pager_compute_max_swap_bytes(cfg, m->mem.mem_total_bytes);
 			if (managed_total < max_swap) {
 				uint64_t want = pager_compute_chunk_bytes(cfg,

@@ -8,9 +8,11 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -228,7 +230,8 @@ static bool parse_managed_index(const char *path, const char *swap_dir, int *idx
 		if (strncmp(path, swap_dir, dlen) == 0 && path[dlen] == '/') {
 			const char *base = path + dlen + 1;
 			if (strncmp(base, "swapfile", 8) == 0 &&
-			    isdigit((unsigned char)base[8])) {
+			    isdigit((unsigned char)base[8]) &&
+			    !(base[8] == '0' && base[9] != '\0')) {
 				char *end = NULL;
 				long v = strtol(base + 8, &end, 10);
 				if (end && *end == '\0' && v >= 0 && v < PAGER_MAX_SWAPFILES) {
@@ -291,6 +294,134 @@ static void resolve_managed_dm_path(const struct pager_paths *paths,
 	}
 }
 
+static bool find_swap_dir_mountpoint(const struct pager_paths *paths,
+				     const char *swap_dir,
+				     char *mp_out,
+				     size_t mp_sz)
+{
+	if (!paths || !swap_dir || swap_dir[0] != '/')
+		return false;
+
+	char mi_path[PAGER_PATH_MAX + 32];
+	snprintf(mi_path, sizeof(mi_path), "%s/self/mountinfo", paths->proc_root);
+	FILE *fp = fopen(mi_path, "re");
+	if (fp) {
+		char resolved[PATH_MAX];
+		bool have_resolved = (realpath(swap_dir, resolved) != NULL);
+		size_t best_len = 0;
+		bool found = false;
+		char line[2048];
+
+		while (fgets(line, sizeof(line), fp)) {
+			unsigned int mid = 0, pid = 0, maj = 0, min = 0;
+			char root[PAGER_PATH_MAX], mp[PAGER_PATH_MAX];
+			if (sscanf(line, "%u %u %u:%u %511s %511s",
+				   &mid, &pid, &maj, &min, root, mp) != 6)
+				continue;
+			size_t mlen = strlen(mp);
+			bool match = false;
+			if (strcmp(mp, "/") == 0) {
+				match = true;
+			} else {
+				if (strncmp(swap_dir, mp, mlen) == 0 &&
+				    (swap_dir[mlen] == '\0' || swap_dir[mlen] == '/'))
+					match = true;
+				else if (have_resolved &&
+					 strncmp(resolved, mp, mlen) == 0 &&
+					 (resolved[mlen] == '\0' || resolved[mlen] == '/'))
+					match = true;
+			}
+			if (!match || mlen < best_len)
+				continue;
+			best_len = mlen;
+			found = true;
+			snprintf(mp_out, mp_sz, "%s", mp);
+		}
+		fclose(fp);
+		if (found)
+			return strcmp(mp_out, "/") != 0;
+	}
+
+	/* Fallback: walk up parents until st_dev changes. */
+	char cur[PAGER_PATH_MAX];
+	snprintf(cur, sizeof(cur), "%s", swap_dir);
+	struct stat cur_st;
+	while (stat(cur, &cur_st) != 0) {
+		char *slash = strrchr(cur, '/');
+		if (!slash || slash == cur)
+			return false;
+		*slash = '\0';
+	}
+	while (strcmp(cur, "/") != 0) {
+		char parent[PAGER_PATH_MAX];
+		snprintf(parent, sizeof(parent), "%s", cur);
+		char *slash = strrchr(parent, '/');
+		if (!slash)
+			break;
+		if (slash == parent)
+			parent[1] = '\0';
+		else
+			*slash = '\0';
+		struct stat par_st;
+		if (stat(parent, &par_st) != 0)
+			break;
+		if (par_st.st_dev != cur_st.st_dev) {
+			snprintf(mp_out, mp_sz, "%s", cur);
+			return true;
+		}
+		snprintf(cur, sizeof(cur), "%s", parent);
+		cur_st = par_st;
+	}
+	return false;
+}
+
+/*
+ * When swap_dir sits on a separate mount (e.g. a dedicated /var mount) and
+ * aurora-pagerd restarts inside a systemd mount namespace, the previous PID's
+ * vfsmount is detached so /proc/swaps strips the mountpoint prefix (showing
+ * /swap/aurora-pager/swapfile0 instead of /var/swap/aurora-pager/swapfile0).
+ * Reattach the swap_dir mountpoint prefix only when the un-prefixed path does
+ * not exist, the reconstructed path matches a managed swapfile name, and the
+ * regular file exists on disk.
+ */
+static void resolve_detached_swapfile_path(const struct pager_paths *paths,
+					   const char *swap_dir,
+					   const char *type,
+					   char *fname,
+					   size_t fname_sz)
+{
+	int dummy_idx = -1;
+	if (!type || strcmp(type, "file") != 0 || !fname || fname[0] != '/')
+		return;
+	if (parse_managed_index(fname, swap_dir, &dummy_idx))
+		return;
+
+	char mp[PAGER_PATH_MAX];
+	if (!find_swap_dir_mountpoint(paths, swap_dir, mp, sizeof(mp)))
+		return;
+	size_t mlen = strlen(mp);
+	while (mlen > 1 && mp[mlen - 1] == '/')
+		mp[--mlen] = '\0';
+
+	char candidate[PAGER_PATH_MAX * 2 + 2];
+	int n = snprintf(candidate, sizeof(candidate), "%s%s", mp, fname);
+	if (n < 0 || (size_t)n >= sizeof(candidate) || (size_t)n >= fname_sz)
+		return;
+
+	if (!parse_managed_index(candidate, swap_dir, &dummy_idx))
+		return;
+
+	struct stat raw_st;
+	if (stat(fname, &raw_st) == 0)
+		return;
+
+	struct stat cand_st;
+	if (stat(candidate, &cand_st) != 0 || !S_ISREG(cand_st.st_mode))
+		return;
+
+	memcpy(fname, candidate, (size_t)n + 1);
+}
+
 int pager_read_swaps(const struct pager_paths *paths,
 		     const char *swap_dir,
 		     struct pager_swaps_snapshot *out)
@@ -320,6 +451,8 @@ int pager_read_swaps(const struct pager_paths *paths,
 			   fname, type, &size_kib, &used_kib, &prio) != 5)
 			continue;
 		resolve_managed_dm_path(paths, fname, sizeof(fname));
+		resolve_detached_swapfile_path(paths, swap_dir, type,
+					       fname, sizeof(fname));
 
 		struct pager_swap_entry *e = &out->entries[out->count++];
 		snprintf(e->path, sizeof(e->path), "%s", fname);

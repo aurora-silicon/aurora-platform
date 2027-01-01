@@ -36,11 +36,18 @@ const char *pager_fs_kind_str(enum pager_fs_kind k)
 		return "xfs";
 	case FS_KIND_TMPFS:
 		return "tmpfs";
+	case FS_KIND_RAMFS:
+		return "ramfs";
 	case FS_KIND_OTHER:
 		return "other";
 	default:
 		return "unknown";
 	}
+}
+
+bool pager_fs_is_ram_backed(enum pager_fs_kind k)
+{
+	return k == FS_KIND_TMPFS || k == FS_KIND_RAMFS;
 }
 
 const char *pager_enc_kind_str(enum pager_enc_kind k)
@@ -406,4 +413,71 @@ uint64_t pager_compute_chunk_bytes(const struct pager_config *cfg,
 	if (page_size > 0)
 		bytes = (bytes / page_size) * page_size;
 	return bytes;
+}
+
+uint64_t pager_compute_zram_baseline_bytes(uint64_t mem_total_bytes,
+					   uint64_t page_size)
+{
+	if (mem_total_bytes == 0)
+		return 0;
+	if (page_size == 0)
+		page_size = 4096ULL;
+	/* Match default systemd zram-generator sizing: min(ram, 8 GiB). */
+	uint64_t cap = 8ULL * PAGER_GIB;
+	uint64_t target = (mem_total_bytes < cap) ? mem_total_bytes : cap;
+	target = (target / page_size) * page_size;
+	if (target < 10ULL * page_size)
+		return 0;
+	return target;
+}
+
+uint64_t pager_compute_disk_swap_budget_bytes(const struct pager_config *cfg,
+					      const struct pager_metrics *m,
+					      uint64_t managed_total_bytes)
+{
+	if (!cfg || !m)
+		return 0;
+	uint64_t max_swap = pager_compute_max_swap_bytes(cfg, m->mem.mem_total_bytes);
+	if (!m->disk.available)
+		return max_swap;
+	if (pager_fs_is_ram_backed(m->disk.fs_kind))
+		return 0;
+
+	uint64_t floor_bytes = pager_compute_disk_floor_bytes(cfg, m->disk.total_bytes);
+	uint64_t free_above = (m->disk.avail_bytes > floor_bytes) ?
+			      (m->disk.avail_bytes - floor_bytes) : 0;
+	uint64_t min_chunk = cfg->min_chunk_mib * PAGER_MIB;
+	uint64_t usable_free = (free_above >= min_chunk) ? free_above : 0;
+	uint64_t total = (managed_total_bytes > UINT64_MAX - usable_free) ?
+			 UINT64_MAX : (managed_total_bytes + usable_free);
+	return (total < max_swap) ? total : max_swap;
+}
+
+bool pager_needs_zram_fallback(const struct pager_config *cfg,
+			       const struct pager_metrics *m,
+			       uint64_t managed_total_bytes,
+			       uint64_t *zram_size_out)
+{
+	if (zram_size_out)
+		*zram_size_out = 0;
+	if (!cfg || !m || !m->disk.available || m->swaps.has_zram)
+		return false;
+
+	uint64_t ps = m->page_size ? m->page_size : 4096ULL;
+	uint64_t baseline = pager_compute_zram_baseline_bytes(m->mem.mem_total_bytes, ps);
+	if (baseline == 0)
+		return false;
+
+	uint64_t disk_budget = pager_compute_disk_swap_budget_bytes(cfg, m,
+								    managed_total_bytes);
+	uint64_t external_swap = (m->mem.swap_total_bytes > managed_total_bytes) ?
+				 (m->mem.swap_total_bytes - managed_total_bytes) : 0;
+	uint64_t effective = (external_swap > UINT64_MAX - disk_budget) ?
+			     UINT64_MAX : (external_swap + disk_budget);
+	if (effective >= baseline)
+		return false;
+
+	if (zram_size_out)
+		*zram_size_out = baseline;
+	return true;
 }

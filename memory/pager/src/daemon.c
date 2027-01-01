@@ -268,36 +268,6 @@ static int start_shrink_worker(struct shrink_job *job,
 	return 0;
 }
 
-static void sync_managed_usage(struct pager_managed_file *files,
-			       size_t *file_count,
-			       const struct pager_swaps_snapshot *swaps,
-			       bool dry_run)
-{
-	size_t i = 0;
-	while (i < *file_count) {
-		bool found = false;
-		for (size_t j = 0; j < swaps->count; j++) {
-			if (strcmp(swaps->entries[j].path, files[i].active_path) == 0 ||
-			    (swaps->entries[j].is_managed &&
-			     swaps->entries[j].managed_index == files[i].index)) {
-				files[i].used_bytes = swaps->entries[j].used_bytes;
-				if (swaps->entries[j].size_bytes > 0)
-					files[i].size_bytes = swaps->entries[j].size_bytes;
-				found = true;
-				break;
-			}
-		}
-		if (!found && !dry_run) {
-			/* Swapfile was externally deactivated; drop tracking cleanly. */
-			memmove(&files[i], &files[i + 1],
-				(*file_count - i - 1) * sizeof(files[0]));
-			(*file_count)--;
-			continue;
-		}
-		i++;
-	}
-}
-
 static void build_runtime_status(struct pager_runtime_status *st,
 				 const struct pager_paths *paths,
 				 const struct pager_config *cfg,
@@ -310,6 +280,7 @@ static void build_runtime_status(struct pager_runtime_status *st,
 				 int64_t start_sec,
 				 bool mlocked,
 				 bool shrink_in_progress,
+				 bool zram_fallback_active,
 				 uint64_t total_grows,
 				 uint64_t total_shrinks)
 {
@@ -333,14 +304,21 @@ static void build_runtime_status(struct pager_runtime_status *st,
 	st->file_count = file_count;
 	st->total_grows = total_grows;
 	st->total_shrinks = total_shrinks;
-	if (m->disk.available)
-		st->disk_floor_bytes = pager_compute_disk_floor_bytes(cfg, m->disk.total_bytes);
-
 	for (size_t i = 0; i < file_count && i < PAGER_MAX_SWAPFILES; i++) {
 		st->files[i] = files[i];
 		st->managed_total_bytes += files[i].size_bytes;
 		st->managed_used_bytes += files[i].used_bytes;
 	}
+	if (m->disk.available) {
+		st->disk_floor_bytes = pager_compute_disk_floor_bytes(cfg, m->disk.total_bytes);
+		st->disk_swap_budget_bytes = pager_compute_disk_swap_budget_bytes(
+			cfg, m, st->managed_total_bytes);
+	}
+	st->zram_baseline_bytes = pager_compute_zram_baseline_bytes(
+		m->mem.mem_total_bytes, m->page_size);
+	st->zram_fallback_needed = pager_needs_zram_fallback(
+		cfg, m, st->managed_total_bytes, NULL);
+	st->zram_fallback_active = zram_fallback_active;
 }
 
 int pager_daemon_run(const struct pager_paths *paths,
@@ -351,6 +329,7 @@ int pager_daemon_run(const struct pager_paths *paths,
 	struct pager_config cfg = *cfg_in;
 	struct pager_fs_ops fs_ops;
 	pager_fs_ops_default(&fs_ops);
+	fs_ops.dev_root = paths->dev_root;
 
 	bool mlocked = false;
 	if (!run_once)
@@ -372,18 +351,74 @@ int pager_daemon_run(const struct pager_paths *paths,
 	enum pager_fs_kind fs_kind = metrics.disk.fs_kind;
 	if (!dry_run) {
 		/*
-		 * Adopt any already-active managed swapfiles (e.g. across daemon
-		 * restart) and sweep orphaned unmounted swapfile* from prior boots.
+		 * Sweep orphaned unmounted swapfile* and stale ephemeral dm-crypt
+		 * mappings from prior boots or external `swapoff -a`.
 		 */
-		struct stat st_dir;
-		if (stat(cfg.swap_dir, &st_dir) == 0 && S_ISDIR(st_dir.st_mode)) {
-			int swept = pager_cleanup_orphan_swapfiles(&fs_ops, cfg.swap_dir,
-								   &metrics.swaps);
-			if (swept > 0) {
-				fprintf(stderr,
-					"aurora-pagerd: reclaimed %d orphaned swapfile(s) from %s\n",
-					swept, cfg.swap_dir);
+		int swept = pager_cleanup_orphan_swapfiles(&fs_ops, cfg.swap_dir,
+							   &metrics.swaps);
+		if (swept > 0) {
+			fprintf(stderr,
+				"aurora-pagerd: reclaimed %d orphaned swapfile(s)/mapping(s) from %s\n",
+				swept, cfg.swap_dir);
+		}
+	}
+
+	struct pager_managed_file files[PAGER_MAX_SWAPFILES];
+	size_t file_count = pager_adopt_active_swapfiles(cfg.swap_dir, &metrics.swaps,
+							 start_sec, files,
+							 PAGER_MAX_SWAPFILES);
+	uint64_t init_managed_total = 0;
+	for (size_t i = 0; i < file_count; i++)
+		init_managed_total += files[i].size_bytes;
+
+	/*
+	 * If disk headroom above the free-space reserve (or RAM-backed swap_dir)
+	 * cannot match baseline zram capacity, activate a fallback non-zram0
+	 * device before tuning so opting into aurora-pagerd never reduces total
+	 * swap below stock zram or to zero, while keeping zswap disabled.
+	 */
+	bool zram_fallback_active = false;
+	uint64_t zram_fallback_bytes = 0;
+	if (!dry_run &&
+	    pager_needs_zram_fallback(&cfg, &metrics, init_managed_total,
+				      &zram_fallback_bytes)) {
+		if (metrics.zswap.enabled) {
+			char zp[PAGER_PATH_MAX + 96];
+			snprintf(zp, sizeof(zp), "%s/module/zswap/parameters/enabled",
+				 paths->sys_root);
+			int zfd = open(zp, O_WRONLY | O_CLOEXEC);
+			if (zfd >= 0) {
+				ssize_t zw = write(zfd, "N", 1);
+				(void)zw;
+				close(zfd);
 			}
+		}
+		char zdev[PAGER_PATH_MAX + 32];
+		int zrc = pager_setup_zram_fallback(paths, &fs_ops,
+						    zram_fallback_bytes,
+						    metrics.page_size,
+						    zdev, sizeof(zdev));
+		if (zrc == 0) {
+			zram_fallback_active = true;
+			uint64_t budget_mib =
+				pager_compute_disk_swap_budget_bytes(&cfg, &metrics,
+								     init_managed_total) /
+				PAGER_MIB;
+			fprintf(stderr,
+				"aurora-pagerd: disk swap headroom (%llu MiB, fs=%s) below "
+				"zram baseline (%llu MiB); activated fallback %s and keeping zswap disabled\n",
+				(unsigned long long)budget_mib,
+				pager_fs_kind_str(metrics.disk.fs_kind),
+				(unsigned long long)(zram_fallback_bytes / PAGER_MIB),
+				zdev);
+			(void)pager_collect_metrics(paths, &cfg, start_sec,
+						    false, false, &metrics);
+		} else {
+			fprintf(stderr,
+				"aurora-pagerd: warning: disk swap headroom below zram baseline "
+				"(%llu MiB) and fallback zram activation failed (%s)\n",
+				(unsigned long long)(zram_fallback_bytes / PAGER_MIB),
+				strerror(-zrc));
 		}
 	}
 
@@ -392,7 +427,7 @@ int pager_daemon_run(const struct pager_paths *paths,
 	memset(&tuning, 0, sizeof(tuning));
 	if (!dry_run) {
 		(void)pager_apply_tuning(paths, &cfg, &metrics, &tuning);
-		if (tuning.zswap_skipped_for_zram) {
+		if (tuning.zswap_skipped_for_zram && !zram_fallback_active) {
 			fprintf(stderr,
 				"aurora-pagerd: note: skipping zswap because /dev/zram* is active; "
 				"stop dev-zram0.swap and systemd-zram-setup@zram0.service to use zswap\n");
@@ -404,11 +439,6 @@ int pager_daemon_run(const struct pager_paths *paths,
 
 	/* Refresh metrics after applying tuning so status reflects live state. */
 	(void)pager_collect_metrics(paths, &cfg, start_sec, false, false, &metrics);
-
-	struct pager_managed_file files[PAGER_MAX_SWAPFILES];
-	size_t file_count = pager_adopt_active_swapfiles(cfg.swap_dir, &metrics.swaps,
-							 start_sec, files,
-							 PAGER_MAX_SWAPFILES);
 
 	struct pager_policy_state policy;
 	pager_policy_init(&policy);
@@ -424,7 +454,8 @@ int pager_daemon_run(const struct pager_paths *paths,
 	pager_policy_evaluate(&policy, &cfg, &metrics, files, file_count, false, &init_act);
 	build_runtime_status(&rstatus, paths, &cfg, &policy, &enc, &tuning,
 			     &metrics, files, file_count, start_sec,
-			     mlocked, false, total_grows, total_shrinks);
+			     mlocked, false, zram_fallback_active,
+			     total_grows, total_shrinks);
 	status_json_len = pager_format_status_json(&rstatus, status_json, sizeof(status_json));
 	(void)pager_write_status_file(cfg.run_dir, &rstatus);
 
@@ -630,7 +661,7 @@ int pager_daemon_run(const struct pager_paths *paths,
 					  psi_full_trig, &metrics) < 0)
 			continue;
 
-		sync_managed_usage(files, &file_count, &metrics.swaps, dry_run);
+		pager_sync_managed_files(&fs_ops, files, &file_count, &metrics.swaps, dry_run);
 
 		enum pager_pressure prev_p = policy.pressure;
 		struct pager_action act;
@@ -658,8 +689,8 @@ int pager_daemon_run(const struct pager_paths *paths,
 						act.reason);
 					(void)pager_collect_metrics(paths, &cfg, now,
 								    false, false, &metrics);
-					sync_managed_usage(files, &file_count,
-							   &metrics.swaps, dry_run);
+					pager_sync_managed_files(&fs_ops, files, &file_count,
+								 &metrics.swaps, dry_run);
 				} else {
 					policy.last_grow_fail_sec = now;
 					fprintf(stderr,
@@ -694,7 +725,8 @@ int pager_daemon_run(const struct pager_paths *paths,
 
 		build_runtime_status(&rstatus, paths, &cfg, &policy, &enc, &tuning,
 				     &metrics, files, file_count, start_sec,
-				     mlocked, shrink.active, total_grows, total_shrinks);
+				     mlocked, shrink.active, zram_fallback_active,
+				     total_grows, total_shrinks);
 		status_json_len = pager_format_status_json(&rstatus, status_json,
 							   sizeof(status_json));
 		(void)pager_write_status_file(cfg.run_dir, &rstatus);
