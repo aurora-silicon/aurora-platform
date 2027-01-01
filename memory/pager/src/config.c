@@ -39,6 +39,8 @@ const char *pager_fs_kind_str(enum pager_fs_kind k)
 		return "tmpfs";
 	case FS_KIND_RAMFS:
 		return "ramfs";
+	case FS_KIND_OVERLAY:
+		return "overlay";
 	case FS_KIND_OTHER:
 		return "other";
 	default:
@@ -49,6 +51,11 @@ const char *pager_fs_kind_str(enum pager_fs_kind k)
 bool pager_fs_is_ram_backed(enum pager_fs_kind k)
 {
 	return k == FS_KIND_TMPFS || k == FS_KIND_RAMFS;
+}
+
+bool pager_fs_is_unsupported(enum pager_fs_kind k)
+{
+	return pager_fs_is_ram_backed(k) || k == FS_KIND_OVERLAY;
 }
 
 const char *pager_enc_kind_str(enum pager_enc_kind k)
@@ -313,12 +320,27 @@ int pager_config_load(struct pager_config *cfg, const char *path)
 		} else if (strcmp(key, "swapoff_min_headroom_mib") == 0 && parse_u64(val, &u)) {
 			cfg->swapoff_min_headroom_mib = u;
 		} else if (strcmp(key, "encrypt_unencrypted") == 0) {
-			if (strcasecmp(val, "auto") == 0)
-				cfg->encrypt_unencrypted = ENCRYPT_MODE_AUTO;
-			else if (strcasecmp(val, "require") == 0 || strcasecmp(val, "always") == 0)
+			if (strcasecmp(val, "require") == 0 || strcasecmp(val, "always") == 0) {
 				cfg->encrypt_unencrypted = ENCRYPT_MODE_REQUIRE;
-			else if (strcasecmp(val, "never") == 0 || strcasecmp(val, "off") == 0)
-				cfg->encrypt_unencrypted = ENCRYPT_MODE_NEVER;
+			} else if (strcasecmp(val, "auto") == 0) {
+				fprintf(stderr,
+					"aurora-pagerd: %s:%d: 'encrypt_unencrypted = auto' is deprecated; "
+					"enforcing 'require' (unencrypted disks use zram fallback)\n",
+					path, lineno);
+				cfg->encrypt_unencrypted = ENCRYPT_MODE_REQUIRE;
+			} else if (strcasecmp(val, "never") == 0 || strcasecmp(val, "off") == 0) {
+				fprintf(stderr,
+					"aurora-pagerd: %s:%d: rejecting unsafe 'encrypt_unencrypted = %s'; "
+					"enforcing 'require' (plaintext disk swapfiles are disallowed)\n",
+					path, lineno, val);
+				cfg->encrypt_unencrypted = ENCRYPT_MODE_REQUIRE;
+			} else {
+				fprintf(stderr,
+					"aurora-pagerd: %s:%d: invalid 'encrypt_unencrypted = %s'; "
+					"enforcing 'require'\n",
+					path, lineno, val);
+				cfg->encrypt_unencrypted = ENCRYPT_MODE_REQUIRE;
+			}
 		} else if (strcmp(key, "zswap_mode") == 0) {
 			if (strcasecmp(val, "auto") == 0)
 				cfg->zswap_mode = ZSWAP_MODE_AUTO;
@@ -451,6 +473,20 @@ bool pager_resolve_swap_dir(const char *swap_dir, char *out, size_t out_sz)
 	return false;
 }
 
+bool pager_disk_swap_allowed(const struct pager_config *cfg,
+			     const struct pager_enc_info *enc)
+{
+	/*
+	 * Fail-closed encryption invariant: direct disk swapfiles are only
+	 * permitted on verified block-layer encrypted storage. Plaintext disk
+	 * swapfiles are disallowed regardless of legacy encrypt_unencrypted
+	 * settings.
+	 */
+	if (!cfg || !enc)
+		return false;
+	return enc->encrypted && enc->kind != ENC_UNKNOWN;
+}
+
 uint64_t pager_compute_max_swap_bytes(const struct pager_config *cfg,
 				      uint64_t mem_total_bytes)
 {
@@ -523,8 +559,9 @@ uint64_t pager_compute_disk_swap_budget_bytes(const struct pager_config *cfg,
 		return 0;
 	uint64_t max_swap = pager_compute_max_swap_bytes(cfg, m->mem.mem_total_bytes);
 	if (!m->disk.available)
-		return max_swap;
-	if (pager_fs_is_ram_backed(m->disk.fs_kind) || m->disk.read_only)
+		return m->disk.encryption_blocked ? 0 : max_swap;
+	if (pager_fs_is_unsupported(m->disk.fs_kind) || m->disk.read_only ||
+	    m->disk.encryption_blocked)
 		return 0;
 
 	uint64_t floor_bytes = pager_compute_disk_floor_bytes(cfg, m->disk.total_bytes);
@@ -544,7 +581,12 @@ bool pager_needs_zram_fallback(const struct pager_config *cfg,
 {
 	if (zram_size_out)
 		*zram_size_out = 0;
-	if (!cfg || !m || !m->disk.available || m->swaps.has_zram)
+	if (!cfg || !m)
+		return false;
+	if (!m->disk.available && !m->disk.encryption_blocked)
+		return false;
+	/* Only accept an active RAM-only zram (without disk backing_dev writeback). */
+	if (m->swaps.has_ram_only_zram)
 		return false;
 
 	uint64_t ps = m->page_size ? m->page_size : 4096ULL;
@@ -554,8 +596,12 @@ bool pager_needs_zram_fallback(const struct pager_config *cfg,
 
 	uint64_t disk_budget = pager_compute_disk_swap_budget_bytes(cfg, m,
 								    managed_total_bytes);
-	uint64_t external_swap = (m->mem.swap_total_bytes > managed_total_bytes) ?
-				 (m->mem.swap_total_bytes - managed_total_bytes) : 0;
+	uint64_t writeback_zram = (m->swaps.zram_total_bytes > m->swaps.ram_only_zram_total_bytes) ?
+				  (m->swaps.zram_total_bytes - m->swaps.ram_only_zram_total_bytes) : 0;
+	uint64_t non_writeback_swap = (m->mem.swap_total_bytes > writeback_zram) ?
+				      (m->mem.swap_total_bytes - writeback_zram) : 0;
+	uint64_t external_swap = (non_writeback_swap > managed_total_bytes) ?
+				 (non_writeback_swap - managed_total_bytes) : 0;
 	uint64_t effective = (external_swap > UINT64_MAX - disk_budget) ?
 			     UINT64_MAX : (external_swap + disk_budget);
 	if (effective >= baseline)
@@ -570,7 +616,7 @@ size_t pager_min_managed_files(const struct pager_metrics *m)
 {
 	if (!m)
 		return 1;
-	if (m->swaps.has_zram || m->swaps.external_swap_free_bytes > 0)
+	if (m->swaps.has_ram_only_zram || m->swaps.external_swap_free_bytes > 0)
 		return 0;
 	if (m->zswap.enabled && m->zswap.backingless)
 		return 0;
@@ -587,8 +633,10 @@ bool pager_needs_baseline_swapfile(const struct pager_config *cfg,
 		return false;
 	if (m->zswap.enabled && m->zswap.backingless)
 		return false;
+	if (m->disk.encryption_blocked)
+		return false;
 	if (m->disk.available &&
-	    (pager_fs_is_ram_backed(m->disk.fs_kind) || m->disk.read_only))
+	    (pager_fs_is_unsupported(m->disk.fs_kind) || m->disk.read_only))
 		return false;
 	return true;
 }
@@ -598,8 +646,10 @@ uint64_t pager_compute_initial_swapfile_bytes(const struct pager_config *cfg,
 {
 	if (!cfg || !m || cfg->max_files == 0)
 		return 0;
+	if (m->disk.encryption_blocked)
+		return 0;
 	if (m->disk.available &&
-	    (pager_fs_is_ram_backed(m->disk.fs_kind) || m->disk.read_only))
+	    (pager_fs_is_unsupported(m->disk.fs_kind) || m->disk.read_only))
 		return 0;
 
 	uint64_t ps = m->page_size ? m->page_size : 4096ULL;

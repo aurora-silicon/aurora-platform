@@ -74,9 +74,13 @@ int pager_format_status_json(const struct pager_runtime_status *st,
 		"    \"swap_total_bytes\": %llu,\n"
 		"    \"swap_free_bytes\": %llu,\n"
 		"    \"has_zram\": %s,\n"
+		"    \"has_ram_only_zram\": %s,\n"
+		"    \"zram_has_writeback\": %s,\n"
 		"    \"zram_baseline_bytes\": %llu,\n"
 		"    \"zram_fallback_needed\": %s,\n"
-		"    \"zram_fallback_active\": %s\n"
+		"    \"zram_fallback_active\": %s,\n"
+		"    \"zram_fallback_failed\": %s,\n"
+		"    \"degraded_no_swap\": %s\n"
 		"  },\n"
 		"  \"psi\": {\n"
 		"    \"available\": %s,\n"
@@ -106,6 +110,7 @@ int pager_format_status_json(const struct pager_runtime_status *st,
 		"    \"floor_bytes\": %llu,\n"
 		"    \"swap_budget_bytes\": %llu,\n"
 		"    \"guardrail_hit\": %s,\n"
+		"    \"encryption_blocked\": %s,\n"
 		"    \"encryption\": \"%s\",\n"
 		"    \"encrypted\": %s,\n"
 		"    \"mount_source\": \"%s\",\n"
@@ -134,9 +139,13 @@ int pager_format_status_json(const struct pager_runtime_status *st,
 		(unsigned long long)st->metrics.mem.swap_total_bytes,
 		(unsigned long long)st->metrics.mem.swap_free_bytes,
 		st->metrics.swaps.has_zram ? "true" : "false",
+		st->metrics.swaps.has_ram_only_zram ? "true" : "false",
+		st->metrics.swaps.has_zram_writeback ? "true" : "false",
 		(unsigned long long)st->zram_baseline_bytes,
 		st->zram_fallback_needed ? "true" : "false",
 		st->zram_fallback_active ? "true" : "false",
+		st->zram_fallback_failed ? "true" : "false",
+		st->degraded_no_swap ? "true" : "false",
 		st->metrics.psi.available ? "true" : "false",
 		st->metrics.psi.some_avg10,
 		st->metrics.psi.some_avg60,
@@ -160,6 +169,7 @@ int pager_format_status_json(const struct pager_runtime_status *st,
 		(unsigned long long)st->disk_floor_bytes,
 		(unsigned long long)st->disk_swap_budget_bytes,
 		st->disk_guardrail_hit ? "true" : "false",
+		st->metrics.disk.encryption_blocked ? "true" : "false",
 		pager_enc_kind_str(st->enc.kind),
 		st->enc.encrypted ? "true" : "false",
 		esc_enc_src,
@@ -179,14 +189,13 @@ int pager_format_status_json(const struct pager_runtime_status *st,
 		json_escape(f->active_path, esc_path, sizeof(esc_path));
 		int m = snprintf(buf + off, bufsz - off,
 			"%s\n      {\"index\": %d, \"path\": \"%s\", \"size_bytes\": %llu, "
-			"\"used_bytes\": %llu, \"priority\": %d, \"ephemeral_dmcrypt\": %s}",
+			"\"used_bytes\": %llu, \"priority\": %d}",
 			(i == 0) ? "" : ",",
 			f->index,
 			esc_path,
 			(unsigned long long)f->size_bytes,
 			(unsigned long long)f->used_bytes,
-			f->priority,
-			f->encrypted_ephemeral ? "true" : "false");
+			f->priority);
 		if (m < 0 || (size_t)m >= bufsz - off)
 			return -ENOSPC;
 		off += (size_t)m;
@@ -475,6 +484,8 @@ int pager_print_status_cli(const char *run_dir, bool json_mode)
 	}
 
 	printf("Memory pressure : %s (%s)\n", pressure, reason);
+	if (strstr(buf, "\"degraded_no_swap\": true") != NULL)
+		printf("Degraded state  : NO ACTIVE SWAP (disk swap unavailable and fallback zram inactive)\n");
 	printf("RAM             : %llu MiB available / %llu MiB total\n",
 	       (unsigned long long)(mem_avail / PAGER_MIB),
 	       (unsigned long long)(mem_tot / PAGER_MIB));

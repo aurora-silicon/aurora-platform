@@ -3,17 +3,18 @@
 `aurora-pagerd` brings macOS-style dynamic paging (`dynamic_pager`) and memory
 pressure management to Aurora Linux:
 
-- **Baseline swapfile ready at startup in disk-swap mode.** Pre-creates and
-  activates one baseline swapfile (`swapfile0`, sized to `min(RAM, 8 GiB)` up
-  to `max_swap` and available disk headroom) at startup in disk-swap mode so
-  rapid allocations never hit a zero-swap OOM cliff before PSI triggers fire
-  (and non-backingless `zswap` immediately has a backing swap slot). Watches
-  `/proc/swaps` (`EPOLLPRI`) to recover immediately if external `swapoff -a`
-  removes it; if baseline creation fails (for example, missing `cryptsetup` or
-  an unwritable swap directory), activates fallback `/dev/zram1+` with `zswap`
-  disabled. Additional stepped swapfiles (`swapfile1+`) grow under pressure and
-  are reclaimed automatically back down to `swapfile0` once pressure stays
-  normal.
+- **Baseline swapfile ready at startup in encrypted disk-swap mode.** Pre-creates
+  and activates one baseline swapfile (`swapfile0`, sized to `min(RAM, 8 GiB)`
+  up to `max_swap` and available disk headroom) at startup when the backing
+  filesystem is verified block-layer encrypted so rapid allocations do not hit a
+  zero-swap OOM cliff before PSI triggers fire (and non-backingless `zswap`
+  immediately has a backing swap slot). Watches `/proc/swaps` (`EPOLLPRI`) to
+  recover immediately if external `swapoff -a` removes it; if baseline creation
+  fails (for example, an unencrypted or unwritable swap directory), attempts
+  RAM-only fallback `/dev/zram1+` with `zswap` disabled and reports an explicit
+  degraded no-swap state if fallback `zram` cannot be activated. Additional
+  stepped swapfiles (`swapfile1+`) grow under pressure and are reclaimed
+  automatically back down to `swapfile0` once pressure stays normal.
 - **Event-driven PSI monitoring (`epoll()`).** Registers kernel `some` and
   `full` triggers on `/proc/pressure/memory` (`EPOLLPRI`) alongside `/proc/meminfo`,
   `/proc/swaps`, and `/sys/kernel/debug/zswap/*` with zero busy-loop polling.
@@ -31,39 +32,50 @@ pressure management to Aurora Linux:
   `SWAPSPACE2` header matching the running kernel page size (16 KiB on Apple
   silicon, 4 KiB on x86_64) without spawning external tools in the allocation
   hot path.
-- **Encryption-aware.** Inspects `/proc/self/mountinfo` and `/sys/dev/block`
-  (`dm/uuid`, `DM_TABLE_STATUS` ioctl, recursive slave graphs) to detect LUKS2,
-  `dm-crypt`, and `dm-inlinecrypt` roots (including Btrfs anonymous `0:N`
-  device mounts). On unencrypted filesystems, wraps dynamically created
-  swapfiles in an ephemeral random-key plain `dm-crypt` mapping (`aes-xts-plain64`)
-  by default. Without `cryptsetup` or a loop device the pager refuses to
-  activate unencrypted swap. Existing configurations with an explicit
-  `encrypt_unencrypted = auto` still allow direct swap if wrapping fails.
+- **Fail-closed block-layer encryption verification (zero `loop` swap).**
+  Verifies active encryption coverage directly against the opened directory and
+  swapfile file descriptors (`fstat` / `fstatfs` / `BTRFS_IOC_FS_INFO` +
+  `DM_TABLE_STATUS` active `crypt`/`inlinecrypt` target inspection with
+  non-null cipher and full sector coverage across every backing slave and every
+  Btrfs member device). Explicitly rejects `loop` ancestry, `overlay` /
+  RAM-backed / non-block filesystems, non-encrypting DM targets without
+  encrypted slaves, and mixed/unverified multi-device Btrfs. Direct disk
+  swapfiles are ONLY activated on verified block-layer encrypted storage;
+  legacy `encrypt_unencrypted = auto|never` settings are rejected and enforced
+  as `require`. On unencrypted filesystems, `aurora-pagerd` never creates
+  plaintext swapfiles and never swaps through `loop` devices — it activates a
+  RAM-only `/dev/zram1+` fallback (verified in `/proc/swaps` with `zswap`
+  verified disabled, never mutating user-owned or writeback-backed zram
+  devices), or surfaces an explicit `degraded_no_swap` state if fallback zram
+  is unavailable.
 - **OOM-safe automatic shrink.** After pressure remains `normal` for the
   hysteresis window (`180 s` default), checks live per-file usage in `/proc/swaps`
   and guarantees `MemAvailable >= file_used + max(512 MiB, 15% RAM)` before
   running `swapoff()` asynchronously (in a 64 KiB stack-bounded worker thread)
   and unlinking the highest-index swapfile (LIFO priority order) to return SSD
-  space, keeping the last active swapfile (`swapfile0`) in disk-swap mode so
-  the system never drops to zero swap.
+  space, keeping the last active swapfile (`swapfile0`) in disk-swap mode when
+  no external swap or RAM-only zram is active. Never forces `swapoff()` under
+  memory pressure.
 - **Progressive enhancement across kernels.**
-  - The service requests the optional `apple-wkdm`, `zstd`, `lz4`, `loop`, and
-    `zram` modules before probing `/proc/crypto`. It tries registered
-    compressors in order (`wkdm`, `zstd`, `lz4`) until zswap accepts one
-    (otherwise the kernel keeps its current compressor). Current kernels run a
-    single active zswap compressor; `fallback_compressor` and backingless
-    parameters are only written if a future kernel exposes them.
+  - The service requests the optional `apple-wkdm`, `zstd`, `lz4`, and `zram`
+    modules before probing `/proc/crypto`. It tries registered compressors in
+    order (`wkdm`, `zstd`, `lz4`) until zswap accepts one (otherwise the kernel
+    keeps its current compressor). Current kernels run a single active zswap
+    compressor; `fallback_compressor` and backingless parameters are only
+    written if a future kernel exposes them.
   - Configures `/sys/module/zswap/parameters/*` (`compressor=wkdm`/`zstd`/`lz4`,
     `shrinker_enabled=Y`, RAM-adaptive `max_pool_percent` — `50%` on `<= 10 GiB`,
     `35%` on larger systems).
-  - **Tight-disk, read-only, and RAM-backed safety.** Refuses to create
-    swapfiles on RAM-backed (`tmpfs`/`ramfs`) or read-only filesystems. When
-    disk headroom above the free-space reserve (or a read-only/RAM-backed
-    `swap_dir`) cannot match baseline zram capacity (`min(RAM, 8 GiB)`) at
-    startup or after `swapoff -a` leaves the system with zero swap,
-    `aurora-pagerd` activates a fallback non-`zram0` device (`/dev/zram1+`) and
-    keeps `zswap` disabled so the system never drops below stock zram or to
-    zero swap.
+  - **Unencrypted, tight-disk, read-only, and unsupported-filesystem safety.**
+    Refuses to create swapfiles on unencrypted, `overlay`, RAM-backed
+    (`tmpfs`/`ramfs`), or read-only filesystems. When disk swap is unavailable
+    or headroom above the free-space reserve cannot match baseline zram
+    capacity (`min(RAM, 8 GiB)`), `aurora-pagerd` activates a RAM-only fallback
+    non-`zram0` device (`/dev/zram1+`, verifying `/proc/swaps` and `zswap=N`)
+    without mutating existing user zram devices. If fallback zram cannot be
+    activated or verified, `aurora-pagerd` reports `degraded_no_swap: true` in
+    `status.json`, `sd_notify`, and CLI output rather than writing plaintext
+    disk swap.
   - Prevents `zswap -> zram0` double-compression and `Write-error on swap-device`
     both at boot and at runtime: installs
     `/usr/lib/systemd/zram-generator.conf.d/90-aurora-pagerd.conf`
@@ -75,8 +87,8 @@ pressure management to Aurora Linux:
     `Conflicts=dev-zram0.swap systemd-zram-setup@zram0.service` and
     `OnFailure=aurora-pagerd-zram-fallback.service` in `aurora-pagerd.service`,
     ships `aurora-pagerd-zram-fallback.service` so disabling the pager or a
-    startup failure still activates fallback zram with `zswap` off on the next
-    boot, and skips enabling `zswap` in `zswap_mode = auto` whenever any
+    startup failure attempts RAM-only fallback zram with `zswap` off on the
+    next boot, and skips enabling `zswap` in `zswap_mode = auto` whenever any
     `/dev/zram*` swap is still active.
   - Tunes VM knobs for 16 KiB compressed-memory workloads (`vm.page-cluster=0`,
     `vm.watermark_boost_factor=0`, `vm.watermark_scale_factor=200` for proactive

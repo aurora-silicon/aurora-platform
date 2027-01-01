@@ -339,7 +339,9 @@ void pager_policy_evaluate(struct pager_policy_state *st,
 		 * (capped at 1s under bypass) to prevent tight retry loops on
 		 * ENOSPC/I/O failures.
 		 */
-		bool bypass_cooldown = (next_p == PRESSURE_CRITICAL) || zswap_reject_burst;
+		bool bypass_cooldown = (next_p == PRESSURE_CRITICAL) ||
+				       zswap_reject_burst ||
+				       (file_count == 0 && swap_total == 0);
 		int64_t cooldown = bypass_cooldown ? 0 : (int64_t)cfg->grow_cooldown_sec;
 		int64_t fail_cooldown = (int64_t)cfg->grow_cooldown_sec;
 		if (bypass_cooldown && fail_cooldown > 1)
@@ -350,13 +352,22 @@ void pager_policy_evaluate(struct pager_policy_state *st,
 		if (need_grow && cooled && !shrink_in_progress &&
 		    file_count < cfg->max_files &&
 		    next_index < PAGER_MAX_SWAPFILES) {
+			if (m->disk.encryption_blocked) {
+				st->disk_guardrail_hit = true;
+				snprintf(st->reason, sizeof(st->reason),
+					 "%.64s (backing filesystem is unencrypted; zram fallback)",
+					 grow_why);
+				return;
+			}
 			if (m->disk.available &&
-			    (pager_fs_is_ram_backed(m->disk.fs_kind) || m->disk.read_only)) {
+			    (pager_fs_is_unsupported(m->disk.fs_kind) || m->disk.read_only)) {
 				st->disk_guardrail_hit = true;
 				snprintf(st->reason, sizeof(st->reason),
 					 "%.64s (backing filesystem %s is %s)",
 					 grow_why, pager_fs_kind_str(m->disk.fs_kind),
-					 m->disk.read_only ? "read-only" : "RAM-backed");
+					 m->disk.read_only ? "read-only" :
+					 (pager_fs_is_ram_backed(m->disk.fs_kind) ?
+					  "RAM-backed" : "unsupported"));
 				return;
 			}
 			uint64_t max_swap = pager_compute_max_swap_bytes(cfg, m->mem.mem_total_bytes);

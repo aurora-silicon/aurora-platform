@@ -109,8 +109,14 @@ int pager_apply_tuning(const struct pager_paths *paths,
 				 */
 				report->zswap_skipped_for_zram = true;
 				want_zswap = false;
-				if (metrics->zswap.enabled)
-					(void)write_sysfs_str(p, "N");
+				if (metrics->zswap.enabled) {
+					int zrc = write_sysfs_str(p, "N");
+					if (zrc < 0) {
+						fprintf(stderr,
+							"aurora-pagerd: warning: failed to disable zswap while zram is active (%s)\n",
+							strerror(-zrc));
+					}
+				}
 			} else {
 				want_zswap = true;
 			}

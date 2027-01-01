@@ -93,8 +93,9 @@ class MemoryPagerTests(unittest.TestCase):
             modules = _unit_settings(unit_path.parent / 'aurora-pagerd.service.d/20-modules.conf')
             for key in ('Wants', 'After'):
                 units = next(line.split('=', 1)[1] for line in modules if line.startswith(key + '='))
-                for module in ('apple_wkdm', 'zstd', 'lz4', 'loop', 'zram'):
+                for module in ('apple_wkdm', 'zstd', 'lz4', 'zram'):
                     self.assertIn(f'modprobe@{module}.service', units.split())
+                self.assertNotIn('modprobe@loop.service', units.split())
 
             preset = stage / 'usr/lib/systemd/system-preset/90-aurora-pagerd.preset'
             self.assertEqual(_unit_settings(preset), ['enable aurora-pagerd.service'])
@@ -282,6 +283,10 @@ class MemoryPagerTests(unittest.TestCase):
             (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'uuid').write_text(
                 'CRYPT-LUKS2-deadbeef-root\n'
             )
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'table').write_text(
+                '0 2097152 crypt aes-xts-plain64 00000000 0 259:2 32768\n'
+            )
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'size').write_text('2097152\n')
             (mock / 'proc' / 'self' / 'mountinfo').write_text(
                 f'29 1 0:26 / {mock} rw,relatime - btrfs /dev/mapper/aurora-test-root rw,compress=zstd:1\n'
             )
@@ -353,6 +358,8 @@ class MemoryPagerTests(unittest.TestCase):
                 self.assertEqual(data['managed_swap']['count'], 0)
                 self.assertEqual(data['disk']['encryption'], 'luks2')
                 self.assertTrue(data['disk']['encrypted'])
+                self.assertFalse(data['disk']['encryption_blocked'])
+                self.assertFalse(data['memory']['degraded_no_swap'])
                 self.assertTrue(data['zswap']['wkdm_available'])
                 self.assertTrue(data['zswap']['backingless'])
                 self.assertEqual(data['zswap']['compressor'], 'wkdm')
@@ -593,9 +600,14 @@ class MemoryPagerTests(unittest.TestCase):
             enc_dir.mkdir(parents=True)
             plain_dir.mkdir(parents=True)
 
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'name').write_text('luks-root\n')
             (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'uuid').write_text(
                 'CRYPT-LUKS2-abcdef1234567890-root\n'
             )
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'table').write_text(
+                '0 2097152 crypt aes-xts-plain64 00000000 0 259:2 32768\n'
+            )
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'size').write_text('2097152\n')
             (mock / 'proc' / 'self' / 'mountinfo').write_text(
                 f'10 1 254:0 / {mock / "enc_mnt"} rw,relatime - ext4 /dev/mapper/luks-root rw\n'
                 f'11 1 259:1 / {mock / "plain_mnt"} rw,relatime - ext4 /dev/nvme0n1p9 rw\n'
@@ -649,6 +661,9 @@ class MemoryPagerTests(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertFalse(reloaded['disk']['encrypted'])
                 self.assertEqual(reloaded['disk']['encryption'], 'none')
+                self.assertTrue(reloaded['disk']['encryption_blocked'])
+                self.assertEqual(reloaded['disk']['swap_budget_bytes'], 0)
+                self.assertTrue(reloaded['memory']['zram_fallback_needed'])
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
@@ -730,6 +745,92 @@ class MemoryPagerTests(unittest.TestCase):
                 capture_output=True, text=True, check=True, timeout=5,
             )
             self.assertIn('fallback_zram_needed=yes', fb_idle.stdout)
+
+    def test_unencrypted_root_surfaces_degraded_no_swap_without_creating_swapfile(self):
+        cc = _find_cc()
+        if not cc:
+            self.skipTest('C compiler (cc/gcc) is not installed')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            binary = tdir / 'aurora-pagerd'
+            subprocess.run(
+                ['make', '-s', '-C', str(PAGER_DIR), f'CC={cc}',
+                 f'BUILDDIR={tdir}', 'all'],
+                check=True,
+            )
+
+            mock = tdir / 'root'
+            swap_dir = mock / 'var' / 'swap' / 'aurora-pager'
+            (mock / 'proc' / 'self').mkdir(parents=True)
+            (mock / 'proc' / 'pressure').mkdir(parents=True)
+            (mock / 'sys' / 'dev' / 'block' / '259:1').mkdir(parents=True)
+            (mock / 'run' / 'aurora-pagerd').mkdir(parents=True)
+            swap_dir.mkdir(parents=True)
+
+            (mock / 'proc' / 'self' / 'mountinfo').write_text(
+                f'11 1 259:1 / {mock} rw,relatime - ext4 /dev/nvme0n1p9 rw\n'
+            )
+            (mock / 'proc' / 'meminfo').write_text(
+                'MemTotal:        8388608 kB\n'
+                'MemFree:         4194304 kB\n'
+                'MemAvailable:    6291456 kB\n'
+                'SwapTotal:             0 kB\n'
+                'SwapFree:              0 kB\n'
+            )
+            (mock / 'proc' / 'pressure' / 'memory').write_text(
+                'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
+                'full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
+            )
+            (mock / 'proc' / 'swaps').write_text(
+                'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
+            )
+            (mock / 'proc' / 'crypto').write_text('')
+
+            conf = tdir / 'pager.conf'
+            conf.write_text(
+                f'swap_dir = {swap_dir}\n'
+                'apply_vm_tuning = false\n'
+                'mlock_daemon = false\n'
+            )
+
+            notify_path = str(tdir / 'notify.sock')
+            notify_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            notify_sock.bind(notify_path)
+            notify_sock.settimeout(5.0)
+            self.addCleanup(notify_sock.close)
+
+            proc = subprocess.Popen(
+                [str(binary), 'daemon', '--root', str(mock), '--config', str(conf)],
+                env={**os.environ, 'NOTIFY_SOCKET': notify_path},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                ready_pkt = notify_sock.recv(1024).decode()
+                self.assertIn('READY=1', ready_pkt)
+                self.assertIn('STATUS=degraded: no active swap', ready_pkt)
+
+                res = subprocess.run(
+                    [str(binary), 'status', '--json', '--root', str(mock)],
+                    capture_output=True, text=True, check=True,
+                )
+                data = json.loads(res.stdout)
+                self.assertFalse(data['disk']['encrypted'])
+                self.assertTrue(data['disk']['encryption_blocked'])
+                self.assertEqual(data['disk']['swap_budget_bytes'], 0)
+                self.assertTrue(data['memory']['zram_fallback_needed'])
+                self.assertTrue(data['memory']['zram_fallback_failed'])
+                self.assertTrue(data['memory']['degraded_no_swap'])
+                self.assertEqual(data['managed_swap']['count'], 0)
+                # Zero plaintext swapfiles created on unencrypted root.
+                self.assertEqual(list(swap_dir.glob('swapfile*')), [])
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
 
 if __name__ == '__main__':
     unittest.main()

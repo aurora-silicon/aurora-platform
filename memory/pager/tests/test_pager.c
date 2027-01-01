@@ -103,17 +103,12 @@ struct mock_fs_ctx {
 	int swapoff_calls;
 	int nocow_calls;
 	int subvol_calls;
-	int wrap_calls;
-	int unwrap_calls;
 	int last_swapon_flags;
 	char last_swapon_path[PAGER_PATH_MAX];
 	char last_swapoff_path[PAGER_PATH_MAX];
-	char last_unwrap_dm[PAGER_NAME_MAX];
-	char mock_dm_dir[PAGER_PATH_MAX];
+	char mock_swaps_file[PAGER_PATH_MAX + 64];
 	int fail_nocow;
 	int fail_swapon;
-	int fail_wrap;
-	int fail_unwrap;
 	enum pager_fs_kind mock_fs_kind;
 };
 
@@ -123,7 +118,26 @@ static int mock_swapon(void *vctx, const char *path, int flags)
 	c->swapon_calls++;
 	c->last_swapon_flags = flags;
 	snprintf(c->last_swapon_path, sizeof(c->last_swapon_path), "%s", path);
-	return c->fail_swapon ? -EINVAL : 0;
+	if (c->fail_swapon)
+		return -EINVAL;
+	if (c->mock_swaps_file[0] != '\0') {
+		const char *base = strrchr(path, '/');
+		base = base ? base + 1 : path;
+		char listed[PAGER_PATH_MAX];
+		const char *type = "file";
+		if (strncmp(base, "zram", 4) == 0) {
+			snprintf(listed, sizeof(listed), "/dev/%s", base);
+			type = "partition";
+		} else {
+			snprintf(listed, sizeof(listed), "%s", path);
+		}
+		int prio = (flags & SWAP_FLAG_PRIO_MASK) >> SWAP_FLAG_PRIO_SHIFT;
+		FILE *fp = fopen(c->mock_swaps_file, "ae");
+		assert(fp != NULL);
+		fprintf(fp, "%s\t%s\t1024\t0\t%d\n", listed, type, prio);
+		fclose(fp);
+	}
+	return 0;
 }
 
 static int mock_swapoff(void *vctx, const char *path)
@@ -149,39 +163,6 @@ static int mock_create_subvol(void *vctx, const char *path)
 	return mkdir(path, 0700) == 0 ? 0 : -errno;
 }
 
-static int mock_wrap_dmcrypt(void *vctx, const char *backing_path, int index,
-			     char *dm_name_out, size_t dm_name_sz,
-			     char *loop_out, size_t loop_sz,
-			     char *active_out, size_t active_sz)
-{
-	struct mock_fs_ctx *c = (struct mock_fs_ctx *)vctx;
-	c->wrap_calls++;
-	if (c->fail_wrap)
-		return -ENOENT;
-	struct stat st;
-	assert(stat(backing_path, &st) == 0);
-	snprintf(dm_name_out, dm_name_sz, "aurora-swap%d", index);
-	snprintf(loop_out, loop_sz, "/dev/loop99");
-	snprintf(active_out, active_sz, "%s/dm-aurora-swap%d",
-		 c->mock_dm_dir, index);
-	/* Create a regular file representing the mapped dm-crypt device. */
-	int fd = open(active_out, O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600);
-	assert(fd >= 0);
-	assert(ftruncate(fd, st.st_size) == 0);
-	close(fd);
-	return 0;
-}
-
-static int mock_unwrap_dmcrypt(void *vctx, const char *dm_name,
-			       const char *loop_path)
-{
-	struct mock_fs_ctx *c = (struct mock_fs_ctx *)vctx;
-	(void)loop_path;
-	c->unwrap_calls++;
-	snprintf(c->last_unwrap_dm, sizeof(c->last_unwrap_dm), "%s", dm_name);
-	return c->fail_unwrap ? -EBUSY : 0;
-}
-
 static int mock_statfs_kind(void *vctx, const char *path,
 			    enum pager_fs_kind *kind_out)
 {
@@ -192,57 +173,68 @@ static int mock_statfs_kind(void *vctx, const char *path,
 	return 0;
 }
 
-static void init_mock_ops(struct pager_fs_ops *ops, struct mock_fs_ctx *ctx,
-			  const char *dm_dir)
+static void init_mock_ops(struct pager_fs_ops *ops, struct mock_fs_ctx *ctx)
 {
 	memset(ctx, 0, sizeof(*ctx));
 	ctx->mock_fs_kind = FS_KIND_EXT4;
-	if (dm_dir)
-		snprintf(ctx->mock_dm_dir, sizeof(ctx->mock_dm_dir), "%s", dm_dir);
 	memset(ops, 0, sizeof(*ops));
 	ops->ctx = ctx;
-	ops->dev_root = "/dev";
-	ops->sys_root = "/sys";
 	ops->do_swapon = mock_swapon;
 	ops->do_swapoff = mock_swapoff;
 	ops->do_set_nocow = mock_set_nocow;
 	ops->do_create_subvol = mock_create_subvol;
-	ops->do_wrap_dmcrypt = mock_wrap_dmcrypt;
-	ops->do_unwrap_dmcrypt = mock_unwrap_dmcrypt;
 	ops->do_statfs_kind = mock_statfs_kind;
 }
 
-static void create_mock_dm_loop_sysfs(const char *sys_root,
-				      const char *dm_dev,
-				      const char *dm_name,
-				      const char *dm_uuid,
-				      const char *loop_dev,
-				      const char *backing_path)
+static void create_mock_dm_dev(const char *sys_root,
+			       unsigned int maj, unsigned int min,
+			       const char *dm_name,
+			       const char *dm_uuid,
+			       const char *dm_table,
+			       const char *size_sectors)
 {
 	char p[PAGER_PATH_MAX + 160];
-	char line[PAGER_PATH_MAX + 32];
-	snprintf(p, sizeof(p), "%s/class/block/%s/dm", sys_root, dm_dev);
+	char line[PAGER_PATH_MAX + 64];
+	snprintf(p, sizeof(p), "%s/dev/block/%u:%u/dm", sys_root, maj, min);
 	mkdir_tree(p);
-	snprintf(p, sizeof(p), "%s/class/block/%s/dm/name", sys_root, dm_dev);
-	snprintf(line, sizeof(line), "%s\n", dm_name);
-	write_file_str(p, line);
+	if (dm_name) {
+		snprintf(p, sizeof(p), "%s/dev/block/%u:%u/dm/name", sys_root, maj, min);
+		snprintf(line, sizeof(line), "%s\n", dm_name);
+		write_file_str(p, line);
+	}
 	if (dm_uuid) {
-		snprintf(p, sizeof(p), "%s/class/block/%s/dm/uuid", sys_root, dm_dev);
+		snprintf(p, sizeof(p), "%s/dev/block/%u:%u/dm/uuid", sys_root, maj, min);
 		snprintf(line, sizeof(line), "%s\n", dm_uuid);
 		write_file_str(p, line);
 	}
-	if (loop_dev && backing_path) {
-		snprintf(p, sizeof(p), "%s/class/block/%s/slaves/%s",
-			 sys_root, dm_dev, loop_dev);
-		mkdir_tree(p);
-		snprintf(p, sizeof(p), "%s/class/block/%s/loop",
-			 sys_root, loop_dev);
-		mkdir_tree(p);
-		snprintf(p, sizeof(p), "%s/class/block/%s/loop/backing_file",
-			 sys_root, loop_dev);
-		snprintf(line, sizeof(line), "%s\n", backing_path);
+	if (dm_table) {
+		snprintf(p, sizeof(p), "%s/dev/block/%u:%u/dm/table", sys_root, maj, min);
+		write_file_str(p, dm_table);
+	}
+	if (size_sectors) {
+		snprintf(p, sizeof(p), "%s/dev/block/%u:%u/size", sys_root, maj, min);
+		snprintf(line, sizeof(line), "%s\n", size_sectors);
 		write_file_str(p, line);
 	}
+}
+
+static void setup_mock_luks2_mount(const struct pager_paths *paths,
+				   const char *mount_point,
+				   const char *fstype)
+{
+	char p[PAGER_PATH_MAX + 160];
+	snprintf(p, sizeof(p), "%s/self", paths->proc_root);
+	mkdir_tree(p);
+	create_mock_dm_dev(paths->sys_root, 254, 0, "aurora-test-root",
+			   "CRYPT-LUKS2-0123456789abcdef0123456789abcdef-root",
+			   "0 2097152 crypt aes-xts-plain64 00000000 0 259:2 32768\n",
+			   "2097152");
+	snprintf(p, sizeof(p), "%s/self/mountinfo", paths->proc_root);
+	char mi[1024];
+	snprintf(mi, sizeof(mi),
+		 "29 1 254:0 / %s rw,relatime - %s /dev/mapper/aurora-test-root rw\n",
+		 mount_point, fstype);
+	write_file_str(p, mi);
 }
 
 /* --- Tests --- */
@@ -292,12 +284,29 @@ static void test_config_defaults_and_loading(void)
 	assert(cfg.min_free_percent == 15);
 	assert(cfg.shrink_hysteresis_sec == 240);
 	assert(cfg.grow_cooldown_sec == 4);
-	assert(cfg.encrypt_unencrypted == ENCRYPT_MODE_AUTO);
+	/* Legacy encrypt_unencrypted=auto is migrated/enforced as REQUIRE. */
+	assert(cfg.encrypt_unencrypted == ENCRYPT_MODE_REQUIRE);
 	assert(cfg.zswap_mode == ZSWAP_MODE_ENABLE);
 	assert(cfg.vm_swappiness == 180);
 	assert(cfg.vm_watermark_scale == 250);
 	assert(cfg.lru_gen_min_ttl_ms == 1500);
 	assert(cfg.mlock_daemon == false);
+
+	/* Unsafe encrypt_unencrypted=never/off is rejected and enforced as REQUIRE. */
+	write_file_str(conf, "encrypt_unencrypted = never\n");
+	assert(pager_config_load(&cfg, conf) == 0);
+	assert(cfg.encrypt_unencrypted == ENCRYPT_MODE_REQUIRE);
+
+	struct pager_enc_info enc_no;
+	memset(&enc_no, 0, sizeof(enc_no));
+	enc_no.encrypted = false;
+	enc_no.kind = ENC_NONE;
+	cfg.encrypt_unencrypted = ENCRYPT_MODE_NEVER;
+	assert(pager_disk_swap_allowed(&cfg, &enc_no) == false);
+	cfg.encrypt_unencrypted = ENCRYPT_MODE_AUTO;
+	assert(pager_disk_swap_allowed(&cfg, &enc_no) == false);
+	cfg.encrypt_unencrypted = ENCRYPT_MODE_REQUIRE;
+	assert(pager_disk_swap_allowed(&cfg, &enc_no) == false);
 
 	/* Explicit 0 overrides are accepted for grow_cooldown_sec and lru_gen_min_ttl_ms. */
 	write_file_str(conf,
@@ -413,12 +422,13 @@ static void test_btrfs_and_ext4_swapfile_creation(void)
 {
 	char tmp[128];
 	make_temp_dir(tmp, sizeof(tmp));
+
+	struct pager_paths paths;
+	pager_paths_init(&paths, tmp);
 	char swap_dir[256];
-	char dm_dir[256];
 	snprintf(swap_dir, sizeof(swap_dir), "%s/swap", tmp);
-	snprintf(dm_dir, sizeof(dm_dir), "%s/dm", tmp);
 	mkdir_tree(swap_dir);
-	mkdir_tree(dm_dir);
+	setup_mock_luks2_mount(&paths, tmp, "btrfs");
 
 	struct pager_config cfg;
 	pager_config_defaults(&cfg);
@@ -436,19 +446,17 @@ static void test_btrfs_and_ext4_swapfile_creation(void)
 
 	struct pager_fs_ops ops;
 	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, dm_dir);
+	init_mock_ops(&ops, &ctx);
 
 	/* 1. Btrfs + encrypted root: sets NOCOW, 0600, 16K header, descending prio */
 	struct pager_managed_file f0;
 	uint64_t sz = 1ULL * PAGER_MIB;
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_yes,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
 						  FS_KIND_BTRFS, 0, sz, 16384,
 						  100, &f0) == 0);
 	assert(ctx.nocow_calls == 1);
-	assert(ctx.wrap_calls == 0);
 	assert(ctx.swapon_calls == 1);
 	assert(f0.priority == 50);
-	assert(f0.encrypted_ephemeral == false);
 	assert(ctx.last_swapon_flags & SWAP_FLAG_DISCARD);
 	assert(ctx.last_swapon_flags & SWAP_FLAG_DISCARD_ONCE);
 	struct stat st;
@@ -472,59 +480,52 @@ static void test_btrfs_and_ext4_swapfile_creation(void)
 	/* 2. Btrfs NOCOW failure cleans up file (no orphan leaked) */
 	ctx.fail_nocow = 1;
 	struct pager_managed_file f_fail;
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_yes,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
 						  FS_KIND_BTRFS, 1, sz, 16384,
 						  105, &f_fail) < 0);
 	assert(stat(f_fail.backing_path, &st) < 0 && errno == ENOENT);
 	ctx.fail_nocow = 0;
 
 	/* 3. ext4 + encrypted root: skips NOCOW, succeeds */
+	setup_mock_luks2_mount(&paths, tmp, "ext4");
 	int prev_nocow = ctx.nocow_calls;
 	struct pager_managed_file f1;
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_yes,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
 						  FS_KIND_EXT4, 1, sz, 4096,
 						  110, &f1) == 0);
 	assert(ctx.nocow_calls == prev_nocow);
 	assert(f1.priority == 49);
 	assert(pager_deactivate_and_remove_swapfile(&ops, &f1) == 0);
 
-	/* 4. ext4 + unencrypted root: wraps in ephemeral dm-crypt & unwraps on shrink */
+	/* 4. Unencrypted or unknown root MUST be refused (zero file created, zero loop). */
 	struct pager_managed_file f2;
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_no,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_no,
 						  FS_KIND_EXT4, 2, sz, 16384,
-						  120, &f2) == 0);
-	assert(ctx.wrap_calls == 1);
-	assert(f2.encrypted_ephemeral == true);
-	assert(strcmp(f2.dm_name, "aurora-swap2") == 0);
-	assert(strcmp(ctx.last_swapon_path, f2.active_path) == 0);
-	assert(!(ctx.last_swapon_flags & SWAP_FLAG_DISCARD));
-	assert(!(ctx.last_swapon_flags & SWAP_FLAG_DISCARD_ONCE));
-	/* Header written to active dm device, not raw backing file */
-	fd = open(f2.active_path, O_RDONLY);
-	assert(fd >= 0);
-	assert(pread(fd, magic, 10, 16384 - 10) == 10);
-	assert(memcmp(magic, "SWAPSPACE2", 10) == 0);
-	close(fd);
+						  120, &f2) == -EOPNOTSUPP);
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, NULL,
+						  FS_KIND_EXT4, 2, sz, 16384,
+						  120, &f2) == -EOPNOTSUPP);
+	char f2path[384];
+	snprintf(f2path, sizeof(f2path), "%s/swapfile2", swap_dir);
+	assert(stat(f2path, &st) < 0 && errno == ENOENT);
 
-	assert(pager_deactivate_and_remove_swapfile(&ops, &f2) == 0);
-	assert(ctx.unwrap_calls == 1);
-	assert(strcmp(ctx.last_unwrap_dm, "aurora-swap2") == 0);
-	assert(stat(f2.backing_path, &st) < 0 && errno == ENOENT);
-
-	/* 5. ENCRYPT_MODE_REQUIRE fails cleanly if dm-crypt unavailable */
-	ctx.fail_wrap = 1;
-	struct pager_managed_file f3;
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_no,
+	/*
+	 * 5. FD-bound re-verification: even if caller passes stale enc_yes,
+	 *    switching the underlying mount to unencrypted or overlay MUST
+	 *    fail closed and leave no swapfile behind.
+	 */
+	char mi_path[PAGER_PATH_MAX + 32];
+	char mi[512];
+	snprintf(mi_path, sizeof(mi_path), "%s/self/mountinfo", paths.proc_root);
+	snprintf(mi, sizeof(mi),
+		 "29 1 259:2 / %s rw,relatime - ext4 /dev/nvme0n1p2 rw\n", tmp);
+	write_file_str(mi_path, mi);
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
 						  FS_KIND_EXT4, 3, sz, 16384,
-						  130, &f3) < 0);
-	assert(stat(f3.backing_path, &st) < 0 && errno == ENOENT);
-
-	/* Unknown backing and a missing wrapper cannot allow plain swap. */
-	ops.do_wrap_dmcrypt = NULL;
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, NULL,
-						  FS_KIND_EXT4, 3, sz, 16384,
-						  130, &f3) == -EOPNOTSUPP);
-	assert(stat(f3.backing_path, &st) < 0 && errno == ENOENT);
+						  130, &f2) == -EOPNOTSUPP);
+	char f3path[384];
+	snprintf(f3path, sizeof(f3path), "%s/swapfile3", swap_dir);
+	assert(stat(f3path, &st) < 0 && errno == ENOENT);
 
 	rm_rf_temp(tmp);
 }
@@ -543,13 +544,11 @@ static void test_encryption_detection(void)
 	snprintf(p, sizeof(p), "%s/var/swap/aurora-pager", tmp);
 	mkdir_tree(p);
 
-	/* Case 1: Btrfs on LUKS2 (synthetic dm path, anonymous 0:26 in mountinfo) */
-	snprintf(p, sizeof(p), "%s/dev/block/254:0/dm", paths.sys_root);
-	mkdir_tree(p);
-	snprintf(p, sizeof(p), "%s/dev/block/254:0/dm/name", paths.sys_root);
-	write_file_str(p, "aurora-test-root\n");
-	snprintf(p, sizeof(p), "%s/dev/block/254:0/dm/uuid", paths.sys_root);
-	write_file_str(p, "CRYPT-LUKS2-0123456789abcdef0123456789abcdef-root\n");
+	/* Case 1: Btrfs on LUKS2 (verified active DM crypt table, anonymous 0:26 mountinfo) */
+	create_mock_dm_dev(paths.sys_root, 254, 0, "aurora-test-root",
+			   "CRYPT-LUKS2-0123456789abcdef0123456789abcdef-root",
+			   "0 2097152 crypt aes-xts-plain64 00000000 0 259:2 32768\n",
+			   "2097152");
 
 	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
 	char mi[1024];
@@ -563,10 +562,7 @@ static void test_encryption_detection(void)
 	assert(enc.encrypted == true);
 	assert(enc.kind == ENC_LUKS2);
 
-	/*
-	 * Verify --root isolation even if mountinfo names a device path that
-	 * exists on the live host (such as /dev/mapper/root on LUKS2 systems).
-	 */
+	/* Verify --root isolation even if mountinfo names /dev/mapper/root. */
 	snprintf(p, sizeof(p), "%s/dev/block/254:0/dm/name", paths.sys_root);
 	write_file_str(p, "root\n");
 	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
@@ -587,22 +583,24 @@ static void test_encryption_detection(void)
 		 tmp);
 	write_file_str(p, mi);
 
-	/* Case 2: dm-inlinecrypt */
-	snprintf(p, sizeof(p), "%s/dev/block/254:0/dm/uuid", paths.sys_root);
-	write_file_str(p, "INLINECRYPT-aurora-root\n");
+	/* Case 2: dm-inlinecrypt (verified active inlinecrypt target) */
+	create_mock_dm_dev(paths.sys_root, 254, 0, "aurora-test-root",
+			   "INLINECRYPT-aurora-root",
+			   "0 2097152 inlinecrypt 259:2 0\n",
+			   "2097152");
 	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
 	assert(enc.encrypted == true);
 	assert(enc.kind == ENC_DM_INLINECRYPT);
 
-	/* Case 3: LVM linear volume backed by LUKS2 slave */
-	snprintf(p, sizeof(p), "%s/dev/block/254:0/dm/uuid", paths.sys_root);
-	write_file_str(p, "CRYPT-LUKS2-aaaa-cryptroot\n");
-	snprintf(p, sizeof(p), "%s/dev/block/254:1/dm", paths.sys_root);
-	mkdir_tree(p);
-	snprintf(p, sizeof(p), "%s/dev/block/254:1/dm/name", paths.sys_root);
-	write_file_str(p, "aurora-test-vg0-root\n");
-	snprintf(p, sizeof(p), "%s/dev/block/254:1/dm/uuid", paths.sys_root);
-	write_file_str(p, "LVM-abcdef123456\n");
+	/* Case 3: LVM linear volume backed by verified LUKS2 slave */
+	create_mock_dm_dev(paths.sys_root, 254, 0, "aurora-test-root",
+			   "CRYPT-LUKS2-aaaa-cryptroot",
+			   "0 2097152 crypt aes-xts-plain64 00000000 0 259:2 32768\n",
+			   "2097152");
+	create_mock_dm_dev(paths.sys_root, 254, 1, "aurora-test-vg0-root",
+			   "LVM-abcdef123456",
+			   "0 2097152 linear 254:0 0\n",
+			   "2097152");
 	snprintf(p, sizeof(p), "%s/dev/block/254:1/slaves/dm-0", paths.sys_root);
 	mkdir_tree(p);
 	snprintf(p, sizeof(p), "%s/dev/block/254:1/slaves/dm-0/dev", paths.sys_root);
@@ -636,6 +634,113 @@ static void test_encryption_detection(void)
 	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
 	snprintf(mi, sizeof(mi),
 		 "29 1 259:2 / %s rw,relatime - ext4 /dev/aurora-test-nvme0n1p2 rw\n",
+		 tmp);
+	write_file_str(p, mi);
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == false);
+	assert(enc.kind == ENC_NONE);
+
+	/*
+	 * Case 6: DM UUID labels MUST NOT bypass active DM table verification:
+	 *  - CRYPT-LUKS2- UUID on a linear table -> REJECTED!
+	 *  - CRYPT-LUKS2- UUID with missing table -> REJECTED!
+	 *  - Partial table (crypt + linear) -> REJECTED!
+	 *  - Incomplete sector coverage (table < size) -> REJECTED!
+	 *  - cipher_null crypt target -> REJECTED!
+	 *  - Non-encrypting integrity/verity targets -> fall through to slaves.
+	 */
+	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
+	snprintf(mi, sizeof(mi),
+		 "29 1 254:2 / %s rw,relatime - ext4 /dev/mapper/aurora-test-dm2 rw\n",
+		 tmp);
+	write_file_str(p, mi);
+
+	/* 6a: Spoofed CRYPT-LUKS2- UUID on a linear DM target -> REJECTED. */
+	create_mock_dm_dev(paths.sys_root, 254, 2, "aurora-test-dm2",
+			   "CRYPT-LUKS2-spoofed-linear",
+			   "0 2097152 linear 259:2 0\n", "2097152");
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == false);
+	assert(enc.kind == ENC_NONE);
+
+	/* 6b: Partial coverage (crypt + linear) -> REJECTED. */
+	create_mock_dm_dev(paths.sys_root, 254, 2, "aurora-test-dm2",
+			   "CRYPT-LUKS2-partial",
+			   "0 1048576 crypt aes-xts-plain64 0000 0 259:2 0\n"
+			   "1048576 1048576 linear 259:2 1048576\n",
+			   "2097152");
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == false);
+
+	/* 6c: Incomplete sector coverage -> REJECTED. */
+	create_mock_dm_dev(paths.sys_root, 254, 2, "aurora-test-dm2",
+			   "CRYPT-LUKS2-short",
+			   "0 1048576 crypt aes-xts-plain64 0000 0 259:2 0\n",
+			   "2097152");
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == false);
+
+	/* 6d: Null cipher -> REJECTED. */
+	create_mock_dm_dev(paths.sys_root, 254, 2, "aurora-test-dm2",
+			   "CRYPT-PLAIN-null",
+			   "0 2097152 crypt cipher_null-ecb - 0 259:2 0\n",
+			   "2097152");
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == false);
+
+	/* 6e: Valid full-coverage crypt table -> ENC_DM_CRYPT (or ENC_LUKS2). */
+	create_mock_dm_dev(paths.sys_root, 254, 2, "aurora-test-dm2",
+			   "CRYPT-PLAIN-real",
+			   "0 2097152 crypt aes-xts-plain64 0000 0 259:2 0\n",
+			   "2097152");
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == true);
+	assert(enc.kind == ENC_DM_CRYPT);
+
+	/* 6f: integrity/verity target over unencrypted slave -> REJECTED; over LUKS2 slave -> LUKS2. */
+	create_mock_dm_dev(paths.sys_root, 254, 2, "aurora-test-dm2",
+			   "CRYPT-INTEGRITY-1234-data",
+			   "0 2097152 integrity 259:2 0 4 J\n",
+			   "2097152");
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == false);
+
+	snprintf(p, sizeof(p), "%s/dev/block/254:2/slaves/dm-0", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/dev/block/254:2/slaves/dm-0/dev", paths.sys_root);
+	write_file_str(p, "254:0\n");
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == true);
+	assert(enc.kind == ENC_LUKS2);
+
+	/*
+	 * Case 7: Any loop ancestry MUST be rejected (even beneath dm-crypt!).
+	 */
+	create_mock_dm_dev(paths.sys_root, 254, 3, "aurora-test-dm-loop",
+			   "CRYPT-LUKS2-over-loop",
+			   "0 2097152 crypt aes-xts-plain64 0000 0 7:0 0\n",
+			   "2097152");
+	snprintf(p, sizeof(p), "%s/dev/block/7:0/loop", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/dev/block/254:3/slaves/loop0", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/dev/block/254:3/slaves/loop0/dev", paths.sys_root);
+	write_file_str(p, "7:0\n");
+	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
+	snprintf(mi, sizeof(mi),
+		 "29 1 254:3 / %s rw,relatime - ext4 /dev/mapper/aurora-test-dm-loop rw\n",
+		 tmp);
+	write_file_str(p, mi);
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == false);
+	assert(enc.kind == ENC_NONE);
+
+	/*
+	 * Case 8: overlay filesystem MUST be rejected regardless of mount source.
+	 */
+	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
+	snprintf(mi, sizeof(mi),
+		 "29 1 0:42 / %s rw,relatime - overlay /dev/mapper/aurora-test-root rw\n",
 		 tmp);
 	write_file_str(p, mi);
 	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
@@ -1248,35 +1353,51 @@ static void test_orphan_cleanup_and_adoption(void)
 	swaps.entries[0].is_managed = true;
 	swaps.entries[0].managed_index = 0;
 
-	struct pager_fs_ops ops;
-	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, NULL);
-
-	int removed = pager_cleanup_orphan_swapfiles(&ops, swap_dir, &swaps);
+	int removed = pager_cleanup_orphan_swapfiles(swap_dir, &swaps);
 	assert(removed == 1);
 
-	struct stat st;
-	assert(stat(f0, &st) == 0);
+	struct stat st, f0_st;
+	assert(stat(f0, &f0_st) == 0);
 	assert(stat(f1, &st) < 0 && errno == ENOENT);
 	assert(stat(userf, &st) == 0);
 
 	struct pager_managed_file adopted[PAGER_MAX_SWAPFILES];
-	size_t n = pager_adopt_active_swapfiles(NULL, swap_dir, &swaps, 500,
+	size_t n = pager_adopt_active_swapfiles(swap_dir, &swaps, 500,
 						adopted, PAGER_MAX_SWAPFILES);
 	assert(n == 1);
 	assert(adopted[0].index == 0);
 	assert(adopted[0].size_bytes == 1ULL * PAGER_GIB);
 	assert(adopted[0].used_bytes == 64ULL * PAGER_MIB);
 	assert(adopted[0].priority == 50);
+	assert(adopted[0].backing_dev == (uint64_t)f0_st.st_dev);
+	assert(adopted[0].backing_ino == (uint64_t)f0_st.st_ino);
+
+	/*
+	 * Device+inode ownership guard: if an unrelated file replaces the path
+	 * (different inode), deactivate_and_remove MUST NOT unlink it.
+	 */
+	char replacement[384];
+	snprintf(replacement, sizeof(replacement), "%s/foreign-tmp", swap_dir);
+	write_file_str(replacement, "user-precious-data");
+	assert(rename(replacement, f0) == 0);
+
+	struct pager_fs_ops ops;
+	struct mock_fs_ctx ctx;
+	init_mock_ops(&ops, &ctx);
+	assert(pager_deactivate_and_remove_swapfile(&ops, &adopted[0]) == 0);
+	assert(stat(f0, &st) == 0);
+	char content[64];
+	read_file_str(f0, content, sizeof(content));
+	assert(strcmp(content, "user-precious-data") == 0);
 
 	rm_rf_temp(tmp);
 }
 
 /*
- * swapon("/dev/mapper/aurora-swap<N>") follows the udev symlink, so the kernel
- * lists the mapping as /dev/dm-<K> in /proc/swaps.
+ * Device-mapper swaps (/dev/dm-*, /dm-*, /dev/mapper/aurora-swap*) must ALWAYS
+ * stay strictly external: the pager never adopts, closes, or unlinks them.
  */
-static void test_encrypted_swap_listed_as_dm_node(void)
+static void test_dm_swaps_stay_strictly_external(void)
 {
 	char tmp[128];
 	make_temp_dir(tmp, sizeof(tmp));
@@ -1291,104 +1412,29 @@ static void test_encrypted_swap_listed_as_dm_node(void)
 	write_file_str(p,
 		"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
 		"/dev/dm-3                               partition\t1048576\t\t65536\t\t50\n"
-		"/dev/dm-4                               partition\t2097152\t\t0\t\t-2\n");
-	char f0[PAGER_PATH_MAX + 32];
-	snprintf(f0, sizeof(f0), "%s/swapfile0", paths.swap_dir);
-	write_file_str(f0, "live");
-	create_mock_dm_loop_sysfs(paths.sys_root, "dm-3", "aurora-swap0",
-				  "CRYPT-PLAIN-aurora-swap0", "loop0", f0);
-	create_mock_dm_loop_sysfs(paths.sys_root, "dm-4", "vg0-swap",
-				  "LVM-vg0-swap", NULL, NULL);
+		"/dm-0                                   partition\t1048576\t\t1212\t\t49\n"
+		"/dev/mapper/aurora-swap1                partition\t2097152\t\t0\t\t-2\n");
+
+	snprintf(p, sizeof(p), "%s/class/block/dm-3/dm", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/class/block/dm-3/dm/name", paths.sys_root);
+	write_file_str(p, "aurora-swap0\n");
+	snprintf(p, sizeof(p), "%s/class/block/dm-0/dm", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/class/block/dm-0/dm/name", paths.sys_root);
+	write_file_str(p, "aurora-swap0\n");
 
 	struct pager_swaps_snapshot swaps;
 	assert(pager_read_swaps(&paths, paths.swap_dir, &swaps) == 0);
-	assert(swaps.count == 2);
-	assert(swaps.entries[0].is_managed == true);
-	assert(swaps.entries[0].managed_index == 0);
-	/* Somebody else's mapping stays external. */
-	assert(swaps.entries[1].is_managed == false);
-	assert(strcmp(swaps.entries[1].path, "/dev/dm-4") == 0);
-	assert(swaps.external_swap_free_bytes == 2ULL * PAGER_GIB);
-
-	struct pager_fs_ops ops;
-	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, NULL);
-	ops.sys_root = paths.sys_root;
-
-	/* A restarted daemon keeps the live backing file ... */
-	assert(pager_cleanup_orphan_swapfiles(&ops, paths.swap_dir, &swaps) == 0);
-	struct stat st;
-	assert(stat(f0, &st) == 0);
-
-	/* ... and closes the mapping when it shrinks. */
-	struct pager_managed_file adopted[PAGER_MAX_SWAPFILES];
-	assert(pager_adopt_active_swapfiles(&paths, paths.swap_dir, &swaps, 500,
-					    adopted, PAGER_MAX_SWAPFILES) == 1);
-	assert(adopted[0].encrypted_ephemeral == true);
-	assert(strcmp(adopted[0].dm_name, "aurora-swap0") == 0);
-	assert(pager_deactivate_and_remove_swapfile(&ops, &adopted[0]) == 0);
-	assert(strcmp(ctx.last_unwrap_dm, "aurora-swap0") == 0);
-	assert(stat(f0, &st) < 0 && errno == ENOENT);
-
-	rm_rf_temp(tmp);
-}
-
-/*
- * After a service restart inside a systemd mount namespace (PrivateTmp etc.),
- * the previous PID's /dev vfsmount is detached, so /proc/swaps lists the still
- * active mapping as /dm-<K> rather than /dev/dm-<K>.  The restarted daemon must
- * still adopt it instead of unlinking its backing file as an orphan.
- */
-static void test_detached_dm_swap_adopted_after_service_restart(void)
-{
-	char tmp[128];
-	make_temp_dir(tmp, sizeof(tmp));
-
-	struct pager_paths paths;
-	pager_paths_init(&paths, tmp);
-	mkdir_tree(paths.proc_root);
-	mkdir_tree(paths.swap_dir);
-
-	char p[PAGER_PATH_MAX + 128];
-	snprintf(p, sizeof(p), "%s/swaps", paths.proc_root);
-	write_file_str(p,
-		"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
-		"/dm-0                                   partition\t1048576\t\t1212\t\t50\n"
-		"/dm-1                                   partition\t2097152\t\t0\t\t-2\n");
-	char f0[PAGER_PATH_MAX + 32];
-	snprintf(f0, sizeof(f0), "%s/swapfile0", paths.swap_dir);
-	write_file_str(f0, "live");
-	create_mock_dm_loop_sysfs(paths.sys_root, "dm-0", "aurora-swap0",
-				  "CRYPT-PLAIN-aurora-swap0", "loop0", f0);
-	create_mock_dm_loop_sysfs(paths.sys_root, "dm-1", "vg0-swap",
-				  "LVM-vg0-swap", NULL, NULL);
-
-	struct pager_swaps_snapshot swaps;
-	assert(pager_read_swaps(&paths, paths.swap_dir, &swaps) == 0);
-	assert(swaps.count == 2);
-	assert(swaps.entries[0].is_managed == true);
-	assert(swaps.entries[0].managed_index == 0);
-	assert(strcmp(swaps.entries[0].path, "/dev/mapper/aurora-swap0") == 0);
-	assert(swaps.entries[1].is_managed == false);
-	assert(strcmp(swaps.entries[1].path, "/dm-1") == 0);
-
-	struct pager_fs_ops ops;
-	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, NULL);
-	ops.sys_root = paths.sys_root;
-
-	assert(pager_cleanup_orphan_swapfiles(&ops, paths.swap_dir, &swaps) == 0);
-	struct stat st;
-	assert(stat(f0, &st) == 0);
+	assert(swaps.count == 3);
+	for (size_t i = 0; i < swaps.count; i++) {
+		assert(swaps.entries[i].is_managed == false);
+		assert(swaps.entries[i].managed_index == -1);
+	}
 
 	struct pager_managed_file adopted[PAGER_MAX_SWAPFILES];
-	assert(pager_adopt_active_swapfiles(&paths, paths.swap_dir, &swaps, 500,
-					    adopted, PAGER_MAX_SWAPFILES) == 1);
-	assert(adopted[0].encrypted_ephemeral == true);
-	assert(strcmp(adopted[0].dm_name, "aurora-swap0") == 0);
-	assert(pager_deactivate_and_remove_swapfile(&ops, &adopted[0]) == 0);
-	assert(strcmp(ctx.last_unwrap_dm, "aurora-swap0") == 0);
-	assert(stat(f0, &st) < 0 && errno == ENOENT);
+	assert(pager_adopt_active_swapfiles(paths.swap_dir, &swaps, 500,
+					    adopted, PAGER_MAX_SWAPFILES) == 0);
 
 	rm_rf_temp(tmp);
 }
@@ -1462,6 +1508,8 @@ static void test_status_json_file_and_socket(void)
 	st.metrics.disk.total_bytes = 53ULL * PAGER_GIB;
 	st.metrics.disk.avail_bytes = 28ULL * PAGER_GIB;
 	st.disk_floor_bytes = 5300ULL * PAGER_MIB;
+	st.zram_fallback_failed = true;
+	st.degraded_no_swap = true;
 
 	assert(pager_write_status_file(tmp, &st) == 0);
 
@@ -1471,6 +1519,8 @@ static void test_status_json_file_and_socket(void)
 	assert(strstr(json, "\"pressure\": \"warn\"") != NULL);
 	assert(strstr(json, "\"encryption\": \"luks2\"") != NULL);
 	assert(strstr(json, "\"page_size\": 16384") != NULL);
+	assert(strstr(json, "\"zram_fallback_failed\": true") != NULL);
+	assert(strstr(json, "\"degraded_no_swap\": true") != NULL);
 
 	int lfd = pager_open_status_socket(tmp);
 	assert(lfd >= 0);
@@ -1579,14 +1629,28 @@ static void test_metrics_parsers_and_swap_dir(void)
 	assert(m.zswap.written_back_pages == 17ULL);
 	assert(m.swaps.count == 2);
 	assert(m.swaps.has_zram == true);
+	assert(m.swaps.has_ram_only_zram == true);
+	assert(m.swaps.has_zram_writeback == false);
 	assert(m.swaps.entries[1].is_managed == true);
 	assert(m.swaps.entries[1].managed_index == 0);
 	assert(m.swaps.entries[1].used_bytes == 64ULL * PAGER_MIB);
 
+	/* A zram device bound to a disk backing_dev is flagged as writeback, not RAM-only. */
+	snprintf(p, sizeof(p), "%s/block/zram0", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/block/zram0/backing_dev", paths.sys_root);
+	write_file_str(p, "/dev/nvme0n1p9\n");
+	struct pager_swaps_snapshot wb_swaps;
+	assert(pager_read_swaps(&paths, paths.swap_dir, &wb_swaps) == 0);
+	assert(wb_swaps.has_zram == true);
+	assert(wb_swaps.has_zram_writeback == true);
+	assert(wb_swaps.has_ram_only_zram == false);
+	assert(wb_swaps.entries[0].zram_has_backing_dev == true);
+
 	/* Verify pager_ensure_swap_dir creates 0700 directory cleanly */
 	struct pager_fs_ops ops;
 	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, NULL);
+	init_mock_ops(&ops, &ctx);
 	enum pager_fs_kind fk = FS_KIND_UNKNOWN;
 	assert(pager_ensure_swap_dir(&ops, paths.swap_dir, &fk) == 0);
 	struct stat st;
@@ -1602,17 +1666,26 @@ static void test_ram_backed_fs_rejected(void)
 {
 	assert(pager_classify_fs_magic(TMPFS_MAGIC) == FS_KIND_TMPFS);
 	assert(pager_classify_fs_magic(0x858458f6UL) == FS_KIND_RAMFS);
+	assert(pager_classify_fs_magic(0x794c7630UL) == FS_KIND_OVERLAY);
 	assert(pager_fs_is_ram_backed(FS_KIND_TMPFS) == true);
 	assert(pager_fs_is_ram_backed(FS_KIND_RAMFS) == true);
-	assert(pager_fs_is_ram_backed(FS_KIND_BTRFS) == false);
-	assert(pager_fs_is_ram_backed(FS_KIND_EXT4) == false);
+	assert(pager_fs_is_ram_backed(FS_KIND_OVERLAY) == false);
+	assert(pager_fs_is_unsupported(FS_KIND_TMPFS) == true);
+	assert(pager_fs_is_unsupported(FS_KIND_RAMFS) == true);
+	assert(pager_fs_is_unsupported(FS_KIND_OVERLAY) == true);
+	assert(pager_fs_is_unsupported(FS_KIND_BTRFS) == false);
+	assert(pager_fs_is_unsupported(FS_KIND_EXT4) == false);
 	assert(strcmp(pager_fs_kind_str(FS_KIND_RAMFS), "ramfs") == 0);
+	assert(strcmp(pager_fs_kind_str(FS_KIND_OVERLAY), "overlay") == 0);
 
 	char tmp[128];
 	make_temp_dir(tmp, sizeof(tmp));
+	struct pager_paths paths;
+	pager_paths_init(&paths, tmp);
 	char swap_dir[256];
 	snprintf(swap_dir, sizeof(swap_dir), "%s/swap", tmp);
 	mkdir_tree(swap_dir);
+	setup_mock_luks2_mount(&paths, tmp, "ext4");
 
 	struct pager_config cfg;
 	pager_config_defaults(&cfg);
@@ -1625,21 +1698,24 @@ static void test_ram_backed_fs_rejected(void)
 
 	struct pager_fs_ops ops;
 	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, NULL);
+	init_mock_ops(&ops, &ctx);
 
 	struct pager_managed_file f;
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_yes,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
 						  FS_KIND_TMPFS, 0,
 						  1ULL * PAGER_MIB, 16384,
 						  100, &f) == -EOPNOTSUPP);
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_yes,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
 						  FS_KIND_RAMFS, 0,
 						  1ULL * PAGER_MIB, 16384,
 						  100, &f) == -EOPNOTSUPP);
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
+						  FS_KIND_OVERLAY, 0,
+						  1ULL * PAGER_MIB, 16384,
+						  100, &f) == -EOPNOTSUPP);
 	assert(ctx.swapon_calls == 0);
-	assert(ctx.wrap_calls == 0);
 
-	/* pager_ensure_swap_dir() must also reject tmpfs/ramfs directly. */
+	/* pager_ensure_swap_dir() must also reject tmpfs/ramfs/overlay directly. */
 	enum pager_fs_kind detected = FS_KIND_OTHER;
 	ctx.mock_fs_kind = FS_KIND_TMPFS;
 	assert(pager_ensure_swap_dir(&ops, swap_dir, &detected) == -EOPNOTSUPP);
@@ -1647,6 +1723,9 @@ static void test_ram_backed_fs_rejected(void)
 	ctx.mock_fs_kind = FS_KIND_RAMFS;
 	assert(pager_ensure_swap_dir(&ops, swap_dir, &detected) == -EOPNOTSUPP);
 	assert(detected == FS_KIND_RAMFS);
+	ctx.mock_fs_kind = FS_KIND_OVERLAY;
+	assert(pager_ensure_swap_dir(&ops, swap_dir, &detected) == -EOPNOTSUPP);
+	assert(detected == FS_KIND_OVERLAY);
 	ctx.mock_fs_kind = FS_KIND_EXT4;
 
 	char f0[384];
@@ -1654,12 +1733,14 @@ static void test_ram_backed_fs_rejected(void)
 	struct stat st;
 	assert(stat(f0, &st) < 0 && errno == ENOENT);
 
-	/* Policy must also refuse ACTION_GROW on tmpfs and ramfs. */
+	/* Policy must also refuse ACTION_GROW on tmpfs, ramfs, and overlay. */
 	struct pager_policy_state pol;
 	struct pager_metrics m;
 	struct pager_action act;
-	enum pager_fs_kind ram_kinds[2] = { FS_KIND_TMPFS, FS_KIND_RAMFS };
-	for (size_t i = 0; i < 2; i++) {
+	enum pager_fs_kind bad_kinds[3] = {
+		FS_KIND_TMPFS, FS_KIND_RAMFS, FS_KIND_OVERLAY
+	};
+	for (size_t i = 0; i < 3; i++) {
 		pager_policy_init(&pol);
 		memset(&m, 0, sizeof(m));
 		m.monotonic_sec = 50;
@@ -1667,7 +1748,7 @@ static void test_ram_backed_fs_rejected(void)
 		m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
 		m.mem.mem_available_bytes = 300ULL * PAGER_MIB; /* CRITICAL */
 		m.disk.available = true;
-		m.disk.fs_kind = ram_kinds[i];
+		m.disk.fs_kind = bad_kinds[i];
 		m.disk.total_bytes = 32ULL * PAGER_GIB;
 		m.disk.avail_bytes = 30ULL * PAGER_GIB;
 
@@ -1675,13 +1756,12 @@ static void test_ram_backed_fs_rejected(void)
 		assert(pol.pressure == PRESSURE_CRITICAL);
 		assert(pol.disk_guardrail_hit == true);
 		assert(act.kind == ACTION_NONE);
-		assert(strstr(pol.reason, "RAM-backed") != NULL);
 	}
 
 	rm_rf_temp(tmp);
 }
 
-static void test_swapoff_external_stale_dm_recovery(void)
+static void test_swapoff_external_direct_recovery_and_inode_guard(void)
 {
 	char tmp[128];
 	make_temp_dir(tmp, sizeof(tmp));
@@ -1689,79 +1769,52 @@ static void test_swapoff_external_stale_dm_recovery(void)
 	struct pager_paths paths;
 	pager_paths_init(&paths, tmp);
 	mkdir_tree(paths.swap_dir);
-
-	char dm_dir[PAGER_PATH_MAX + 64];
-	snprintf(dm_dir, sizeof(dm_dir), "%s/mapper", paths.dev_root);
-	mkdir_tree(dm_dir);
+	setup_mock_luks2_mount(&paths, tmp, "ext4");
 
 	struct pager_config cfg;
 	pager_config_defaults(&cfg);
 	snprintf(cfg.swap_dir, sizeof(cfg.swap_dir), "%s", paths.swap_dir);
 
-	struct pager_enc_info enc_no;
-	memset(&enc_no, 0, sizeof(enc_no));
-	enc_no.encrypted = false;
-	enc_no.kind = ENC_NONE;
+	struct pager_enc_info enc_yes;
+	assert(pager_detect_encryption(&paths, cfg.swap_dir, &enc_yes) == 0);
+	assert(enc_yes.encrypted == true);
 
 	struct pager_fs_ops ops;
 	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, dm_dir);
-	ops.dev_root = paths.dev_root;
-	ops.sys_root = paths.sys_root;
+	init_mock_ops(&ops, &ctx);
 
-	/* 1. Create ephemeral dm-crypt swapfile0 on an unencrypted disk. */
+	/* 1. Create direct swapfile0 on an encrypted disk. */
 	struct pager_managed_file files[PAGER_MAX_SWAPFILES];
 	size_t file_count = 0;
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_no,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
 						  FS_KIND_EXT4, 0,
 						  1ULL * PAGER_MIB, 16384,
 						  100, &files[0]) == 0);
 	file_count = 1;
-	assert(files[0].encrypted_ephemeral == true);
 	struct stat st;
 	assert(stat(files[0].backing_path, &st) == 0);
-	create_mock_dm_loop_sysfs(paths.sys_root, "dm-0", "aurora-swap0",
-				  "CRYPT-PLAIN-aurora-swap0", "loop0",
-				  files[0].backing_path);
+	assert(files[0].backing_ino == (uint64_t)st.st_ino);
 
 	/*
 	 * 2. Simulate external `swapoff -a`: /proc/swaps is now empty.
-	 *    pager_sync_managed_files must close aurora-swap0 and unlink swapfile0.
+	 *    pager_sync_managed_files must unlink our owned swapfile0 cleanly.
 	 */
 	struct pager_swaps_snapshot empty_swaps;
 	memset(&empty_swaps, 0, sizeof(empty_swaps));
-	pager_sync_managed_files(&ops, files, &file_count, &empty_swaps, -1, false);
+	pager_sync_managed_files(files, &file_count, &empty_swaps, -1, false);
 	assert(file_count == 0);
-	assert(ctx.unwrap_calls == 1);
-	assert(strcmp(ctx.last_unwrap_dm, "aurora-swap0") == 0);
 	assert(stat(files[0].backing_path, &st) < 0 && errno == ENOENT);
 
 	/*
-	 * 3. Simulate a stale /dev/mapper/aurora-swap0 left behind when swapfile0
-	 *    is already gone: orphan cleanup must still close it.
+	 * 3. Recreate slot 0 cleanly after external swapoff.
 	 */
-	char stale_dm[PAGER_PATH_MAX + 96];
-	snprintf(stale_dm, sizeof(stale_dm), "%s/mapper/aurora-swap0", paths.dev_root);
-	write_file_str(stale_dm, "stale");
-	int prev_unwrap = ctx.unwrap_calls;
-	int swept = pager_cleanup_orphan_swapfiles(&ops, paths.swap_dir, &empty_swaps);
-	assert(swept == 1);
-	assert(ctx.unwrap_calls == prev_unwrap + 1);
-	assert(strcmp(ctx.last_unwrap_dm, "aurora-swap0") == 0);
-
-	/*
-	 * 4. Even if a stale /dev/mapper/aurora-swap0 reappears right before
-	 *    recreation, pager_create_and_activate_swapfile must close it first.
-	 */
-	prev_unwrap = ctx.unwrap_calls;
 	struct pager_managed_file recreated;
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_no,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
 						  FS_KIND_EXT4, 0,
 						  1ULL * PAGER_MIB, 16384,
 						  200, &recreated) == 0);
-	assert(ctx.unwrap_calls == prev_unwrap + 1);
-	assert(strcmp(ctx.last_unwrap_dm, "aurora-swap0") == 0);
 	assert(ctx.swapon_calls == 2);
+	assert(pager_deactivate_and_remove_swapfile(&ops, &recreated) == 0);
 
 	rm_rf_temp(tmp);
 }
@@ -1809,21 +1862,18 @@ static void test_detached_separate_var_mount_adoption_after_restart(void)
 	assert(swaps.entries[2].is_managed == false);
 
 	/* Orphan cleanup keeps active swapfile0; adoption picks it up cleanly. */
-	struct pager_fs_ops ops;
-	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, NULL);
-	ops.dev_root = paths.dev_root;
-	assert(pager_cleanup_orphan_swapfiles(&ops, paths.swap_dir, &swaps) == 0);
+	assert(pager_cleanup_orphan_swapfiles(paths.swap_dir, &swaps) == 0);
 	struct stat st;
 	assert(stat(f0, &st) == 0);
 
 	struct pager_managed_file adopted[PAGER_MAX_SWAPFILES];
-	assert(pager_adopt_active_swapfiles(&paths, paths.swap_dir, &swaps, 500,
+	assert(pager_adopt_active_swapfiles(paths.swap_dir, &swaps, 500,
 					    adopted, PAGER_MAX_SWAPFILES) == 1);
 	assert(adopted[0].index == 0);
 	assert(strcmp(adopted[0].active_path, f0) == 0);
 	assert(strcmp(adopted[0].backing_path, f0) == 0);
-	assert(adopted[0].encrypted_ephemeral == false);
+	assert(adopted[0].backing_dev == (uint64_t)st.st_dev);
+	assert(adopted[0].backing_ino == (uint64_t)st.st_ino);
 
 	/* Case 2: swap_dir itself is a separate mount; /proc/swaps lists /swapfile0. */
 	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
@@ -1888,7 +1938,7 @@ static void test_tight_disk_zram_fallback_policy(void)
 	assert(pager_needs_zram_fallback(&cfg, &m, 0, &zram_sz) == true);
 	assert(zram_sz == ram_m2);
 
-	/* 4. RAM-backed swap_dir (tmpfs/ramfs): budget is 0 even if 30 GiB free. */
+	/* 4. RAM-backed / overlay / unencrypted swap_dir: budget is 0 even if 30 GiB free. */
 	m.disk.fs_kind = FS_KIND_TMPFS;
 	m.disk.total_bytes = 32ULL * PAGER_GIB;
 	m.disk.avail_bytes = 30ULL * PAGER_GIB;
@@ -1897,13 +1947,30 @@ static void test_tight_disk_zram_fallback_policy(void)
 	assert(zram_sz == ram_m2);
 	m.disk.fs_kind = FS_KIND_RAMFS;
 	assert(pager_needs_zram_fallback(&cfg, &m, 0, &zram_sz) == true);
+	m.disk.fs_kind = FS_KIND_OVERLAY;
+	assert(pager_compute_disk_swap_budget_bytes(&cfg, &m, 0) == 0);
+	assert(pager_needs_zram_fallback(&cfg, &m, 0, &zram_sz) == true);
+	m.disk.fs_kind = FS_KIND_EXT4;
+	m.disk.encryption_blocked = true;
+	assert(pager_compute_disk_swap_budget_bytes(&cfg, &m, 0) == 0);
+	assert(pager_needs_zram_fallback(&cfg, &m, 0, &zram_sz) == true);
+	assert(zram_sz == ram_m2);
 
-	/* 5. Already active zram (e.g. after service restart) -> idempotent false. */
+	/* 5a. Writeback-backed zram does NOT satisfy RAM-only fallback requirement. */
 	m.swaps.has_zram = true;
+	m.swaps.has_zram_writeback = true;
+	m.swaps.has_ram_only_zram = false;
+	assert(pager_needs_zram_fallback(&cfg, &m, 0, &zram_sz) == true);
+
+	/* 5b. Already active RAM-only zram (e.g. after service restart) -> idempotent false. */
+	m.swaps.has_ram_only_zram = true;
 	assert(pager_needs_zram_fallback(&cfg, &m, 0, &zram_sz) == false);
 
 	/* 6. External swap partition >= baseline -> no fallback needed. */
+	m.disk.encryption_blocked = false;
 	m.swaps.has_zram = false;
+	m.swaps.has_zram_writeback = false;
+	m.swaps.has_ram_only_zram = false;
 	m.mem.swap_total_bytes = 8ULL * PAGER_GIB;
 	assert(pager_needs_zram_fallback(&cfg, &m, 0, &zram_sz) == false);
 
@@ -1957,7 +2024,7 @@ static void test_zram_fallback_setup_skips_zram0_and_disables_zswap(void)
 
 	struct pager_fs_ops ops;
 	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, NULL);
+	init_mock_ops(&ops, &ctx);
 
 	char dev_out[PAGER_PATH_MAX + 32];
 	assert(pager_setup_zram_fallback(&paths, &ops, sz, 16384,
@@ -2033,9 +2100,7 @@ static void test_startup_baseline_swapfile_precreation(void)
 
 	struct pager_paths paths;
 	pager_paths_init(&paths, tmp);
-	char dm_dir[PAGER_PATH_MAX + 64];
-	snprintf(dm_dir, sizeof(dm_dir), "%s/mapper", paths.dev_root);
-	mkdir_tree(dm_dir);
+	setup_mock_luks2_mount(&paths, tmp, "ext4");
 
 	/*
 	 * 0. Baseline sizing matches stock zram capacity (min(RAM, 8 GiB)),
@@ -2098,15 +2163,14 @@ static void test_startup_baseline_swapfile_precreation(void)
 
 	struct pager_fs_ops ops;
 	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, dm_dir);
-	ops.dev_root = paths.dev_root;
+	init_mock_ops(&ops, &ctx);
 
 	/* 1. Disk-swap mode at startup pre-creates and activates swapfile0. */
 	struct pager_managed_file files[PAGER_MAX_SWAPFILES];
 	size_t file_count = 0;
 	enum pager_fs_kind fs_kind = FS_KIND_EXT4;
 	assert(pager_needs_baseline_swapfile(&cfg, &m, file_count) == true);
-	assert(pager_ensure_baseline_swapfile(&ops, &cfg, &enc_yes, &m,
+	assert(pager_ensure_baseline_swapfile(&paths, &ops, &cfg, &enc_yes, &m,
 					      &fs_kind, false, 100,
 					      files, &file_count) == 1);
 	assert(file_count == 1);
@@ -2115,36 +2179,42 @@ static void test_startup_baseline_swapfile_precreation(void)
 	assert(ctx.swapon_calls == 1);
 
 	/* 2. Calling again with file_count == 1 is a clean no-op. */
-	assert(pager_ensure_baseline_swapfile(&ops, &cfg, &enc_yes, &m,
+	assert(pager_ensure_baseline_swapfile(&paths, &ops, &cfg, &enc_yes, &m,
 					      &fs_kind, false, 101,
 					      files, &file_count) == 0);
 	assert(file_count == 1);
 	assert(ctx.swapon_calls == 1);
 
-	/* 3. Tight-disk zram fallback active or active zram skips baseline swapfile. */
+	/* 3. Tight-disk zram fallback active or active RAM-only zram skips baseline swapfile. */
 	size_t zero_count = 0;
-	assert(pager_ensure_baseline_swapfile(&ops, &cfg, &enc_yes, &m,
+	assert(pager_ensure_baseline_swapfile(&paths, &ops, &cfg, &enc_yes, &m,
 					      &fs_kind, true, 102,
 					      files, &zero_count) == 0);
 	assert(zero_count == 0);
 	m.swaps.has_zram = true;
+	m.swaps.has_ram_only_zram = true;
 	assert(pager_needs_baseline_swapfile(&cfg, &m, 0) == false);
-	assert(pager_ensure_baseline_swapfile(&ops, &cfg, &enc_yes, &m,
+	assert(pager_ensure_baseline_swapfile(&paths, &ops, &cfg, &enc_yes, &m,
 					      &fs_kind, false, 103,
 					      files, &zero_count) == 0);
 	assert(zero_count == 0);
 
-	/* 4. RAM-backed swap_dir never creates a baseline swapfile. */
+	/* 4. Unencrypted or RAM-backed swap_dir never creates a baseline swapfile. */
 	m.swaps.has_zram = false;
+	m.swaps.has_ram_only_zram = false;
+	m.disk.encryption_blocked = true;
+	assert(pager_needs_baseline_swapfile(&cfg, &m, 0) == false);
+	assert(pager_compute_initial_swapfile_bytes(&cfg, &m) == 0);
+	m.disk.encryption_blocked = false;
 	m.disk.fs_kind = FS_KIND_TMPFS;
 	assert(pager_needs_baseline_swapfile(&cfg, &m, 0) == false);
 	assert(pager_compute_initial_swapfile_bytes(&cfg, &m) == 0);
 
 	/*
-	 * 5. Policy recovers baseline swapfile0 immediately even at
-	 *    PRESSURE_NORMAL and within grow_cooldown_sec of startup if
-	 *    file_count drops to 0 (e.g. external `swapoff -a`), while still
-	 *    honoring last_grow_fail_sec backoff.
+	 * 5. Policy recovers baseline swapfile0 immediately at both
+	 *    PRESSURE_NORMAL and PRESSURE_WARN within grow_cooldown_sec of
+	 *    startup if file_count == 0 and swap_total == 0 (e.g. external
+	 *    `swapoff -a`), while still honoring last_grow_fail_sec backoff.
 	 */
 	m.disk.fs_kind = FS_KIND_EXT4;
 	struct pager_policy_state st;
@@ -2156,6 +2226,14 @@ static void test_startup_baseline_swapfile_precreation(void)
 	assert(act.kind == ACTION_GROW);
 	assert(act.target_index == 0);
 	assert(act.size_bytes == 1ULL * PAGER_MIB);
+
+	cfg.grow_cooldown_sec = 5;
+	m.psi_some_triggered = true;
+	pager_policy_evaluate(&st, &cfg, &m, NULL, 0, false, &act);
+	assert(st.pressure == PRESSURE_WARN);
+	assert(act.kind == ACTION_GROW);
+	assert(act.target_index == 0);
+	m.psi_some_triggered = false;
 
 	st.last_grow_fail_sec = m.monotonic_sec;
 	pager_policy_evaluate(&st, &cfg, &m, NULL, 0, false, &act);
@@ -2224,105 +2302,76 @@ static void test_shrink_floor_keeps_last_swapfile(void)
 	assert(act.kind == ACTION_NONE);
 
 	/*
-	 * When fallback zram is active (has_zram == true), an overflow swapfile0
-	 * CAN still shrink back to 0 because zram keeps swap active.
+	 * When fallback zram is active (has_ram_only_zram == true), an overflow
+	 * swapfile0 CAN still shrink back to 0 because zram keeps swap active.
 	 */
 	m.swaps.has_zram = true;
+	m.swaps.has_ram_only_zram = true;
 	m.swaps.zram_total_bytes = 8ULL * PAGER_GIB;
+	m.swaps.ram_only_zram_total_bytes = 8ULL * PAGER_GIB;
 	m.monotonic_sec = 605;
 	pager_policy_evaluate(&st, &cfg, &m, files, 1, false, &act);
 	assert(act.kind == ACTION_SHRINK);
 	assert(act.target_index == 0);
 }
 
-static void test_deletion_safety_unwrap_failure_and_shrink_race(void)
+static void test_deletion_safety_read_failed_shrink_race_and_inode_guard(void)
 {
 	char tmp[128];
 	make_temp_dir(tmp, sizeof(tmp));
 
 	struct pager_paths paths;
 	pager_paths_init(&paths, tmp);
-	char dm_dir[PAGER_PATH_MAX + 64];
-	snprintf(dm_dir, sizeof(dm_dir), "%s/mapper", paths.dev_root);
-	mkdir_tree(dm_dir);
 	mkdir_tree(paths.swap_dir);
+	setup_mock_luks2_mount(&paths, tmp, "ext4");
 
 	struct pager_config cfg;
 	pager_config_defaults(&cfg);
 	snprintf(cfg.swap_dir, sizeof(cfg.swap_dir), "%s", paths.swap_dir);
 
-	struct pager_enc_info enc_no;
-	memset(&enc_no, 0, sizeof(enc_no));
-	enc_no.encrypted = false;
-	enc_no.kind = ENC_NONE;
+	struct pager_enc_info enc_yes;
+	assert(pager_detect_encryption(&paths, cfg.swap_dir, &enc_yes) == 0);
+	assert(enc_yes.encrypted == true);
 
 	struct pager_fs_ops ops;
 	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, dm_dir);
-	ops.dev_root = paths.dev_root;
-	ops.sys_root = paths.sys_root;
+	init_mock_ops(&ops, &ctx);
 
 	struct pager_managed_file files[2];
 	size_t file_count = 0;
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_no,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
 						  FS_KIND_EXT4, 0,
 						  1ULL * PAGER_MIB, 16384,
 						  100, &files[0]) == 0);
 	file_count = 1;
 
-	/* Create a visible stale /dev/mapper/aurora-swap0 node with pager sysfs metadata. */
-	char dm_node[PAGER_PATH_MAX + 96];
-	snprintf(dm_node, sizeof(dm_node), "%s/mapper/aurora-swap0", paths.dev_root);
-	write_file_str(dm_node, "busy");
-	create_mock_dm_loop_sysfs(paths.sys_root, "dm-0", "aurora-swap0",
-				  "CRYPT-PLAIN-aurora-swap0", "loop0",
-				  files[0].backing_path);
-
 	struct stat st;
 	struct pager_swaps_snapshot empty_swaps;
 	memset(&empty_swaps, 0, sizeof(empty_swaps));
 
-	/* 1. Failed /proc/swaps read must NEVER unwrap or unlink live swapfiles. */
+	/* 1. Failed /proc/swaps read must NEVER unlink live swapfiles. */
 	struct pager_swaps_snapshot failed_swaps;
 	memset(&failed_swaps, 0, sizeof(failed_swaps));
 	failed_swaps.read_failed = true;
-	pager_sync_managed_files(&ops, files, &file_count, &failed_swaps, -1, false);
+	pager_sync_managed_files(files, &file_count, &failed_swaps, -1, false);
 	assert(file_count == 1);
-	assert(ctx.unwrap_calls == 0);
 	assert(stat(files[0].backing_path, &st) == 0);
-	assert(pager_cleanup_orphan_swapfiles(&ops, paths.swap_dir, &failed_swaps) == 0);
+	assert(pager_cleanup_orphan_swapfiles(paths.swap_dir, &failed_swaps) == 0);
 	assert(stat(files[0].backing_path, &st) == 0);
 
 	/* 2. Active shrink worker slot (shrinking_index == 0) is skipped by sync. */
-	pager_sync_managed_files(&ops, files, &file_count, &empty_swaps, 0, false);
-	assert(file_count == 1);
-	assert(ctx.unwrap_calls == 0);
-	assert(stat(files[0].backing_path, &st) == 0);
-
-	/* 3. If dm-crypt unwrap fails (-EBUSY), backing file MUST NOT be unlinked. */
-	ctx.fail_unwrap = 1;
-	assert(pager_deactivate_and_remove_swapfile(&ops, &files[0]) == -EBUSY);
-	assert(stat(files[0].backing_path, &st) == 0);
-
-	assert(pager_cleanup_orphan_swapfiles(&ops, paths.swap_dir, &empty_swaps) == 0);
-	assert(stat(files[0].backing_path, &st) == 0);
-
-	pager_sync_managed_files(&ops, files, &file_count, &empty_swaps, -1, false);
+	pager_sync_managed_files(files, &file_count, &empty_swaps, 0, false);
 	assert(file_count == 1);
 	assert(stat(files[0].backing_path, &st) == 0);
 
-	struct pager_managed_file recreated;
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_no,
-						  FS_KIND_EXT4, 0,
-						  1ULL * PAGER_MIB, 16384,
-						  120, &recreated) == -EBUSY);
-	assert(stat(files[0].backing_path, &st) == 0);
-
-	/* 4. Once unwrap succeeds, cleanup/sync removes backing file cleanly. */
-	ctx.fail_unwrap = 0;
-	pager_sync_managed_files(&ops, files, &file_count, &empty_swaps, -1, false);
+	/* 3. Replaced inode at backing_path is NOT unlinked by sync. */
+	char foreign[PAGER_PATH_MAX + 64];
+	snprintf(foreign, sizeof(foreign), "%s/foreign-new", paths.swap_dir);
+	write_file_str(foreign, "do-not-delete");
+	assert(rename(foreign, files[0].backing_path) == 0);
+	pager_sync_managed_files(files, &file_count, &empty_swaps, -1, false);
 	assert(file_count == 0);
-	assert(stat(files[0].backing_path, &st) < 0 && errno == ENOENT);
+	assert(stat(files[0].backing_path, &st) == 0);
 
 	rm_rf_temp(tmp);
 }
@@ -2414,11 +2463,10 @@ static void test_detached_zram_recognized_after_service_restart(void)
 }
 
 /*
- * When baseline swapfile0 creation fails despite plenty of free disk space
- * (for example, unencrypted disk without cryptsetup under
- * encrypt_unencrypted=require, or swap_dir creation failure), startup must
- * activate fallback /dev/zram1+ and disable zswap so the host is never left
- * with zero swap.
+ * When baseline swapfile0 creation fails (for example, unencrypted disk or
+ * swap_dir creation failure), startup must activate fallback RAM-only
+ * /dev/zram1+ and verify both /proc/swaps and zswap=N; if fallback zram is
+ * also unavailable, return an error cleanly so degraded_no_swap is surfaced.
  */
 static void test_baseline_failure_activates_zram_fallback(void)
 {
@@ -2430,6 +2478,11 @@ static void test_baseline_failure_activates_zram_fallback(void)
 	mkdir_tree(paths.proc_root);
 	mkdir_tree(paths.sys_root);
 	mkdir_tree(paths.dev_root);
+
+	char swaps_file[PAGER_PATH_MAX + 64];
+	snprintf(swaps_file, sizeof(swaps_file), "%s/swaps", paths.proc_root);
+	write_file_str(swaps_file,
+		       "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
 
 	char p[PAGER_PATH_MAX + 96];
 	snprintf(p, sizeof(p), "%s/block/zram1", paths.sys_root);
@@ -2481,11 +2534,10 @@ static void test_baseline_failure_activates_zram_fallback(void)
 
 	struct pager_fs_ops ops;
 	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, NULL);
-	ops.dev_root = paths.dev_root;
+	init_mock_ops(&ops, &ctx);
+	snprintf(ctx.mock_swaps_file, sizeof(ctx.mock_swaps_file), "%s", swaps_file);
 
-	/* 1. Missing cryptsetup (refused do_wrap_dmcrypt) triggers zram1 + zswap=N */
-	ctx.fail_wrap = 1;
+	/* 1. Unencrypted disk fails closed (-EOPNOTSUPP) and triggers zram1 + zswap=N */
 	struct pager_managed_file files[PAGER_MAX_SWAPFILES];
 	size_t file_count = 0;
 	enum pager_fs_kind fs_kind = FS_KIND_EXT4;
@@ -2499,7 +2551,7 @@ static void test_baseline_failure_activates_zram_fallback(void)
 		&base_err) == 2);
 	assert(zram_active == true);
 	assert(file_count == 0);
-	assert(base_err == -ENOENT);
+	assert(base_err == -EOPNOTSUPP);
 	assert(strcmp(zdev_out, zdev1) == 0);
 	assert(ctx.swapon_calls == 1);
 	assert(strcmp(ctx.last_swapon_path, zdev1) == 0);
@@ -2508,6 +2560,8 @@ static void test_baseline_failure_activates_zram_fallback(void)
 	assert(strcmp(val, "N") == 0);
 
 	/* 2. swap_dir creation failure (-ENOTDIR) also triggers zram1 + zswap=N */
+	write_file_str(swaps_file,
+		       "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
 	snprintf(p, sizeof(p), "%s/block/zram1/disksize", paths.sys_root);
 	write_file_str(p, "0\n");
 	write_file_str(zswap_en, "Y\n");
@@ -2515,7 +2569,6 @@ static void test_baseline_failure_activates_zram_fallback(void)
 	snprintf(blocker, sizeof(blocker), "%s/not-a-dir", tmp);
 	write_file_str(blocker, "file\n");
 	snprintf(cfg.swap_dir, sizeof(cfg.swap_dir), "%s/sub", blocker);
-	ctx.fail_wrap = 0;
 	zram_active = false;
 	base_err = 0;
 
@@ -2534,8 +2587,9 @@ static void test_baseline_failure_activates_zram_fallback(void)
 	read_file_str(zswap_en, val, sizeof(val));
 	assert(strcmp(val, "N") == 0);
 
-	/* 3. Idempotent when zram is already active (no duplicate zram2). */
+	/* 3. Idempotent when RAM-only zram is already active (no duplicate zram2). */
 	m.swaps.has_zram = true;
+	m.swaps.has_ram_only_zram = true;
 	zram_active = false;
 	assert(pager_ensure_baseline_or_zram_fallback(
 		&paths, &ops, &cfg, &enc_yes, &m, &fs_kind, &zram_active,
@@ -2545,6 +2599,118 @@ static void test_baseline_failure_activates_zram_fallback(void)
 	assert(pager_activate_zram_fallback(&paths, &ops, &m, 0,
 					    zdev_out, sizeof(zdev_out)) == 0);
 	assert(ctx.swapon_calls == 2);
+
+	rm_rf_temp(tmp);
+}
+
+static void test_zram_fallback_strict_guards(void)
+{
+	char tmp[128];
+	make_temp_dir(tmp, sizeof(tmp));
+
+	struct pager_paths paths;
+	pager_paths_init(&paths, tmp);
+	mkdir_tree(paths.proc_root);
+	mkdir_tree(paths.sys_root);
+	mkdir_tree(paths.dev_root);
+
+	char swaps_file[PAGER_PATH_MAX + 64];
+	snprintf(swaps_file, sizeof(swaps_file), "%s/swaps", paths.proc_root);
+	write_file_str(swaps_file,
+		       "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+
+	char p[PAGER_PATH_MAX + 96];
+	snprintf(p, sizeof(p), "%s/module/zswap/parameters", paths.sys_root);
+	mkdir_tree(p);
+	char zswap_en[PAGER_PATH_MAX + 96];
+	snprintf(zswap_en, sizeof(zswap_en), "%s/module/zswap/parameters/enabled",
+		 paths.sys_root);
+	write_file_str(zswap_en, "Y\n");
+
+	/* zram1 is user-initialized (initstate=1); zram2 has backing_dev; zram3 is clean. */
+	snprintf(p, sizeof(p), "%s/block/zram1", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/block/zram1/disksize", paths.sys_root);
+	write_file_str(p, "0\n");
+	snprintf(p, sizeof(p), "%s/block/zram1/initstate", paths.sys_root);
+	write_file_str(p, "1\n");
+
+	snprintf(p, sizeof(p), "%s/block/zram2", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/block/zram2/disksize", paths.sys_root);
+	write_file_str(p, "0\n");
+	snprintf(p, sizeof(p), "%s/block/zram2/backing_dev", paths.sys_root);
+	write_file_str(p, "/dev/nvme0n1p9\n");
+
+	snprintf(p, sizeof(p), "%s/block/zram3", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/block/zram3/disksize", paths.sys_root);
+	write_file_str(p, "0\n");
+	snprintf(p, sizeof(p), "%s/block/zram3/initstate", paths.sys_root);
+	write_file_str(p, "0\n");
+	snprintf(p, sizeof(p), "%s/block/zram3/backing_dev", paths.sys_root);
+	write_file_str(p, "none\n");
+	snprintf(p, sizeof(p), "%s/block/zram3/comp_algorithm", paths.sys_root);
+	write_file_str(p, "lzo-rle [zstd]\n");
+	snprintf(p, sizeof(p), "%s/block/zram3/reset", paths.sys_root);
+	write_file_str(p, "0\n");
+
+	char zdev3[PAGER_PATH_MAX + 64];
+	snprintf(zdev3, sizeof(zdev3), "%s/zram3", paths.dev_root);
+	int zfd = open(zdev3, O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600);
+	assert(zfd >= 0);
+	assert(ftruncate(zfd, (off_t)(2ULL * PAGER_MIB)) == 0);
+	close(zfd);
+
+	struct pager_metrics m;
+	memset(&m, 0, sizeof(m));
+	m.page_size = 16384;
+	m.mem.mem_total_bytes = 2ULL * PAGER_MIB;
+
+	struct pager_fs_ops ops;
+	struct mock_fs_ctx ctx;
+	init_mock_ops(&ops, &ctx);
+
+	/* 1. If zswap cannot be disabled (read-only enabled=Y), fallback fails cleanly. */
+	assert(chmod(zswap_en, 0444) == 0);
+	char zdev_out[PAGER_PATH_MAX + 32];
+	if (geteuid() != 0) {
+		assert(pager_activate_zram_fallback(&paths, &ops, &m, 0,
+						    zdev_out, sizeof(zdev_out)) < 0);
+		assert(ctx.swapon_calls == 0);
+	}
+	assert(chmod(zswap_en, 0644) == 0);
+
+	/*
+	 * 2. If swapon returns 0 but /proc/swaps does NOT show active RAM-only
+	 *    zram, pager_activate_zram_fallback MUST fail (-EIO), reset the
+	 *    inactive device, and NEVER invoke swapoff.
+	 */
+	assert(pager_activate_zram_fallback(&paths, &ops, &m, 0,
+					    zdev_out, sizeof(zdev_out)) == -EIO);
+	assert(ctx.swapon_calls == 1);
+	assert(strcmp(ctx.last_swapon_path, zdev3) == 0);
+	assert(ctx.swapoff_calls == 0);
+	char val[32];
+	snprintf(p, sizeof(p), "%s/block/zram3/reset", paths.sys_root);
+	read_file_str(p, val, sizeof(val));
+	assert(strcmp(val, "1") == 0);
+
+	/* zram1 (initstate=1) and zram2 (backing_dev) were completely untouched. */
+	snprintf(p, sizeof(p), "%s/block/zram1/disksize", paths.sys_root);
+	read_file_str(p, val, sizeof(val));
+	assert(strcmp(val, "0") == 0);
+	snprintf(p, sizeof(p), "%s/block/zram2/disksize", paths.sys_root);
+	read_file_str(p, val, sizeof(val));
+	assert(strcmp(val, "0") == 0);
+
+	/* 3. Once mock_swaps_file records zram3, activation succeeds cleanly. */
+	snprintf(p, sizeof(p), "%s/block/zram3/disksize", paths.sys_root);
+	write_file_str(p, "0\n");
+	snprintf(ctx.mock_swaps_file, sizeof(ctx.mock_swaps_file), "%s", swaps_file);
+	assert(pager_activate_zram_fallback(&paths, &ops, &m, 0,
+					    zdev_out, sizeof(zdev_out)) == 0);
+	assert(strcmp(zdev_out, zdev3) == 0);
 
 	rm_rf_temp(tmp);
 }
@@ -2575,7 +2741,7 @@ static void test_symlinked_swap_dir_tracking_and_ramfs_check(void)
 	/* 2. Reject RAM-backed target through symlinked swap_dir. */
 	struct pager_fs_ops ops;
 	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, NULL);
+	init_mock_ops(&ops, &ctx);
 	enum pager_fs_kind kind = FS_KIND_OTHER;
 	ctx.mock_fs_kind = FS_KIND_TMPFS;
 	assert(pager_ensure_swap_dir(&ops, link_dir, &kind) == -EOPNOTSUPP);
@@ -2618,19 +2784,19 @@ static void test_symlinked_swap_dir_tracking_and_ramfs_check(void)
 	assert(swaps.entries[0].managed_index == 0);
 
 	/* Orphan sweep must delete swapfile1 only and preserve active swapfile0. */
-	assert(pager_cleanup_orphan_swapfiles(&ops, link_dir, &swaps) == 1);
+	assert(pager_cleanup_orphan_swapfiles(link_dir, &swaps) == 1);
 	struct stat st;
 	assert(stat(live_file, &st) == 0);
 	assert(stat(orphan_file, &st) < 0 && errno == ENOENT);
 
 	struct pager_managed_file files[PAGER_MAX_SWAPFILES];
-	size_t file_count = pager_adopt_active_swapfiles(&paths, link_dir, &swaps, 100,
+	size_t file_count = pager_adopt_active_swapfiles(link_dir, &swaps, 100,
 							 files, PAGER_MAX_SWAPFILES);
 	assert(file_count == 1);
 	assert(files[0].index == 0);
 	assert(strcmp(files[0].backing_path, live_file) == 0);
 
-	pager_sync_managed_files(&ops, files, &file_count, &swaps, -1, false);
+	pager_sync_managed_files(files, &file_count, &swaps, -1, false);
 	assert(file_count == 1);
 	assert(stat(live_file, &st) == 0);
 
@@ -2645,6 +2811,7 @@ static void test_create_swapfile_preserves_non_regular_entries(void)
 	struct pager_paths paths;
 	pager_paths_init(&paths, tmp);
 	mkdir_tree(paths.swap_dir);
+	setup_mock_luks2_mount(&paths, tmp, "ext4");
 
 	struct pager_config cfg;
 	pager_config_defaults(&cfg);
@@ -2657,8 +2824,7 @@ static void test_create_swapfile_preserves_non_regular_entries(void)
 
 	struct pager_fs_ops ops;
 	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, NULL);
-	ops.dev_root = paths.dev_root;
+	init_mock_ops(&ops, &ctx);
 
 	char target_file[256];
 	char sym0[PAGER_PATH_MAX + 32], sym1[PAGER_PATH_MAX + 32];
@@ -2675,15 +2841,15 @@ static void test_create_swapfile_preserves_non_regular_entries(void)
 	write_file_str(reg3, "stale-regular-file");
 
 	struct pager_managed_file out;
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_yes,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
 						  FS_KIND_EXT4, 0,
 						  1ULL * PAGER_MIB, 16384,
 						  100, &out) == -EEXIST);
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_yes,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
 						  FS_KIND_EXT4, 1,
 						  1ULL * PAGER_MIB, 16384,
 						  100, &out) == -EEXIST);
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_yes,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
 						  FS_KIND_EXT4, 2,
 						  1ULL * PAGER_MIB, 16384,
 						  100, &out) == -EEXIST);
@@ -2699,7 +2865,7 @@ static void test_create_swapfile_preserves_non_regular_entries(void)
 	assert(strcmp(buf, "important-data") == 0);
 
 	/* Ordinary stale regular file at slot 3 is replaced cleanly. */
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_yes,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
 						  FS_KIND_EXT4, 3,
 						  1ULL * PAGER_MIB, 16384,
 						  100, &out) == 0);
@@ -2719,23 +2885,20 @@ static void test_swap_target_refresh_updates_encryption_state(void)
 	char p[PAGER_PATH_MAX + 96];
 	snprintf(p, sizeof(p), "%s/self", paths.proc_root);
 	mkdir_tree(p);
-	snprintf(p, sizeof(p), "%s/dev/block/254:0/dm", paths.sys_root);
-	mkdir_tree(p);
-	snprintf(p, sizeof(p), "%s/dev/block/254:0/dm/uuid", paths.sys_root);
-	write_file_str(p, "CRYPT-LUKS2-1234567890abcdef-root\n");
+	create_mock_dm_dev(paths.sys_root, 254, 0, "luks-root",
+			   "CRYPT-LUKS2-1234567890abcdef-root",
+			   "0 2097152 crypt aes-xts-plain64 00000000 0 259:2 32768\n",
+			   "2097152");
 	snprintf(p, sizeof(p), "%s/dev/block/259:1", paths.sys_root);
 	mkdir_tree(p);
 
 	char enc_mnt[256], plain_mnt[256], enc_dir[320], plain_dir[320];
-	char dm_dir[PAGER_PATH_MAX + 32];
 	snprintf(enc_mnt, sizeof(enc_mnt), "%s/enc_mnt", tmp);
 	snprintf(plain_mnt, sizeof(plain_mnt), "%s/plain_mnt", tmp);
 	snprintf(enc_dir, sizeof(enc_dir), "%s/pager", enc_mnt);
 	snprintf(plain_dir, sizeof(plain_dir), "%s/pager", plain_mnt);
-	snprintf(dm_dir, sizeof(dm_dir), "%s/mapper", paths.dev_root);
 	mkdir_tree(enc_dir);
 	mkdir_tree(plain_dir);
-	mkdir_tree(dm_dir);
 
 	char mi[1024];
 	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
@@ -2755,7 +2918,7 @@ static void test_swap_target_refresh_updates_encryption_state(void)
 	assert(enc.encrypted == true);
 	assert(enc.kind == ENC_LUKS2);
 
-	/* 2. Switching swap_dir to unencrypted mount updates enc immediately. */
+	/* 2. Switching swap_dir to unencrypted mount updates enc and refuses disk swap. */
 	snprintf(cfg.swap_dir, sizeof(cfg.swap_dir), "%s", plain_dir);
 	assert(pager_refresh_swap_target(&paths, &cfg, &enc) == 0);
 	assert(enc.encrypted == false);
@@ -2763,24 +2926,25 @@ static void test_swap_target_refresh_updates_encryption_state(void)
 
 	struct pager_fs_ops ops;
 	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, dm_dir);
-	ops.dev_root = paths.dev_root;
+	init_mock_ops(&ops, &ctx);
 
-	/* Must wrap in dm-crypt (and refuse without wrapper) after refresh. */
 	struct pager_managed_file f;
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc,
-						  FS_KIND_EXT4, 0,
-						  1ULL * PAGER_MIB, 16384,
-						  100, &f) == 0);
-	assert(f.encrypted_ephemeral == true);
-	assert(ctx.wrap_calls == 1);
-	assert(pager_deactivate_and_remove_swapfile(&ops, &f) == 0);
-
-	ops.do_wrap_dmcrypt = NULL;
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc,
 						  FS_KIND_EXT4, 0,
 						  1ULL * PAGER_MIB, 16384,
 						  100, &f) == -EOPNOTSUPP);
+	assert(ctx.swapon_calls == 0);
+
+	/* Even with a stale enc.encrypted=true hint, FD verification fails closed. */
+	struct pager_enc_info stale_enc;
+	memset(&stale_enc, 0, sizeof(stale_enc));
+	stale_enc.encrypted = true;
+	stale_enc.kind = ENC_LUKS2;
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &stale_enc,
+						  FS_KIND_EXT4, 0,
+						  1ULL * PAGER_MIB, 16384,
+						  100, &f) == -EOPNOTSUPP);
+	assert(ctx.swapon_calls == 0);
 
 	/* 3. Uncertain/failed mountinfo detection resets enc to fail-closed. */
 	snprintf(cfg.swap_dir, sizeof(cfg.swap_dir), "%s", enc_dir);
@@ -2791,7 +2955,7 @@ static void test_swap_target_refresh_updates_encryption_state(void)
 	assert(pager_refresh_swap_target(&paths, &cfg, &enc) < 0);
 	assert(enc.encrypted == false);
 	assert(enc.kind == ENC_UNKNOWN);
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc,
 						  FS_KIND_EXT4, 0,
 						  1ULL * PAGER_MIB, 16384,
 						  100, &f) == -EOPNOTSUPP);
@@ -2809,10 +2973,10 @@ static void test_escaped_mountpoint_and_swaps_paths(void)
 	char p[PAGER_PATH_MAX + 128];
 	snprintf(p, sizeof(p), "%s/self", paths.proc_root);
 	mkdir_tree(p);
-	snprintf(p, sizeof(p), "%s/dev/block/254:0/dm", paths.sys_root);
-	mkdir_tree(p);
-	snprintf(p, sizeof(p), "%s/dev/block/254:0/dm/uuid", paths.sys_root);
-	write_file_str(p, "CRYPT-LUKS2-1234567890abcdef-root\n");
+	create_mock_dm_dev(paths.sys_root, 254, 0, "luks-root",
+			   "CRYPT-LUKS2-1234567890abcdef-root",
+			   "0 2097152 crypt aes-xts-plain64 00000000 0 259:2 32768\n",
+			   "2097152");
 	snprintf(p, sizeof(p), "%s/dev/block/259:2", paths.sys_root);
 	mkdir_tree(p);
 
@@ -2869,24 +3033,30 @@ static void test_multidevice_btrfs_encryption_detection(void)
 	mkdir_tree(p);
 
 	/* Member 1: dm-0 (253:0), LUKS2 encrypted. */
-	snprintf(p, sizeof(p), "%s/dev/block/253:0/dm", paths.sys_root);
-	mkdir_tree(p);
-	snprintf(p, sizeof(p), "%s/dev/block/253:0/dm/name", paths.sys_root);
-	write_file_str(p, "luks-root\n");
-	snprintf(p, sizeof(p), "%s/dev/block/253:0/dm/uuid", paths.sys_root);
-	write_file_str(p, "CRYPT-LUKS2-1111111111111111-root\n");
+	create_mock_dm_dev(paths.sys_root, 253, 0, "luks-root",
+			   "CRYPT-LUKS2-1111111111111111-root",
+			   "0 2097152 crypt aes-xts-plain64 00000000 0 259:2 32768\n",
+			   "2097152");
 
 	/* Member 2: dm-1 (253:1), LUKS2 encrypted. */
-	snprintf(p, sizeof(p), "%s/dev/block/253:1/dm", paths.sys_root);
-	mkdir_tree(p);
-	snprintf(p, sizeof(p), "%s/dev/block/253:1/dm/name", paths.sys_root);
-	write_file_str(p, "luks-extra\n");
-	snprintf(p, sizeof(p), "%s/dev/block/253:1/dm/uuid", paths.sys_root);
-	write_file_str(p, "CRYPT-LUKS2-2222222222222222-extra\n");
+	create_mock_dm_dev(paths.sys_root, 253, 1, "luks-extra",
+			   "CRYPT-LUKS2-2222222222222222-extra",
+			   "0 2097152 crypt aes-xts-plain64 00000000 0 259:3 32768\n",
+			   "2097152");
 
 	/* Member 3: vda2 (252:2), unencrypted. */
 	snprintf(p, sizeof(p), "%s/dev/block/252:2", paths.sys_root);
 	mkdir_tree(p);
+
+	/* Member 4: dm-2 (253:2), dm-crypt backed by loop0 (7:0) -> rejected. */
+	create_mock_dm_dev(paths.sys_root, 253, 2, "luks-loop",
+			   "CRYPT-LUKS2-3333333333333333-loop",
+			   "0 2097152 crypt aes-xts-plain64 00000000 0 7:0 32768\n",
+			   "2097152");
+	snprintf(p, sizeof(p), "%s/dev/block/253:2/slaves/loop0", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/dev/block/253:2/slaves/loop0/dev", paths.sys_root);
+	write_file_str(p, "7:0\n");
 
 	char btrfs_mnt[256], swap_dir[320];
 	snprintf(btrfs_mnt, sizeof(btrfs_mnt), "%s/btrfs_mnt", tmp);
@@ -2916,7 +3086,20 @@ static void test_multidevice_btrfs_encryption_detection(void)
 	assert(enc.encrypted == true);
 	assert(enc.kind == ENC_LUKS2);
 
-	/* 2. Adding an unencrypted member (vda2) flips Btrfs to unencrypted. */
+	/* 2. Adding a loop-backed dm-crypt member flips Btrfs to rejected. */
+	snprintf(p, sizeof(p), "%s/fs/btrfs/%s/devices/dm-2", paths.sys_root, uuid);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/fs/btrfs/%s/devices/dm-2/dev", paths.sys_root, uuid);
+	write_file_str(p, "253:2\n");
+	assert(pager_detect_encryption(&paths, swap_dir, &enc) == 0);
+	assert(enc.encrypted == false);
+	assert(enc.kind == ENC_NONE);
+	snprintf(p, sizeof(p), "%s/fs/btrfs/%s/devices/dm-2/dev", paths.sys_root, uuid);
+	assert(unlink(p) == 0);
+	snprintf(p, sizeof(p), "%s/fs/btrfs/%s/devices/dm-2", paths.sys_root, uuid);
+	assert(rmdir(p) == 0);
+
+	/* 3. Adding an unencrypted member (vda2) flips Btrfs to unencrypted. */
 	snprintf(p, sizeof(p), "%s/fs/btrfs/%s/devices/vda2", paths.sys_root, uuid);
 	mkdir_tree(p);
 	snprintf(p, sizeof(p), "%s/fs/btrfs/%s/devices/vda2/dev", paths.sys_root, uuid);
@@ -2929,7 +3112,7 @@ static void test_multidevice_btrfs_encryption_detection(void)
 	rm_rf_temp(tmp);
 }
 
-static void test_adopted_dm_backing_from_sysfs_and_preserve_dir_mode(void)
+static void test_preserve_dir_mode_and_foreign_dm_untouched(void)
 {
 	char tmp[128];
 	make_temp_dir(tmp, sizeof(tmp));
@@ -2938,23 +3121,15 @@ static void test_adopted_dm_backing_from_sysfs_and_preserve_dir_mode(void)
 	pager_paths_init(&paths, tmp);
 	mkdir_tree(paths.proc_root);
 
-	char old_dir[256], new_dir[256], old_f0[320], new_f0[320];
-	snprintf(old_dir, sizeof(old_dir), "%s/old-swap", tmp);
+	char new_dir[256];
 	snprintf(new_dir, sizeof(new_dir), "%s/new-swap", tmp);
-	snprintf(old_f0, sizeof(old_f0), "%s/swapfile0", old_dir);
-	snprintf(new_f0, sizeof(new_f0), "%s/swapfile0", new_dir);
-	mkdir_tree(old_dir);
 	mkdir_tree(new_dir);
-	write_file_str(old_f0, "real-backing");
-	write_file_str(new_f0, "unrelated-file");
 
 	/* Pre-existing directory permissions must not be modified by ensure_swap_dir. */
 	assert(chmod(new_dir, 0755) == 0);
 	struct pager_fs_ops ops;
 	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, NULL);
-	ops.dev_root = paths.dev_root;
-	ops.sys_root = paths.sys_root;
+	init_mock_ops(&ops, &ctx);
 
 	enum pager_fs_kind kind = FS_KIND_UNKNOWN;
 	assert(pager_ensure_swap_dir(&ops, new_dir, &kind) == 0);
@@ -2970,10 +3145,12 @@ static void test_adopted_dm_backing_from_sysfs_and_preserve_dir_mode(void)
 	assert(stat(fresh_dir, &st) == 0);
 	assert((st.st_mode & 0777) == 0700);
 
-	/* Active dm-0 is backed by old_dir/swapfile0 even though config now points to new_dir. */
-	create_mock_dm_loop_sysfs(paths.sys_root, "dm-0", "aurora-swap0",
-				  "CRYPT-PLAIN-aurora-swap0", "loop0", old_f0);
+	/* Foreign /dev/dm-0 named aurora-swap0 is NEVER adopted or modified. */
 	char p[PAGER_PATH_MAX + 64];
+	snprintf(p, sizeof(p), "%s/class/block/dm-0/dm", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/class/block/dm-0/dm/name", paths.sys_root);
+	write_file_str(p, "aurora-swap0\n");
 	snprintf(p, sizeof(p), "%s/swaps", paths.proc_root);
 	write_file_str(p,
 		"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
@@ -2981,90 +3158,11 @@ static void test_adopted_dm_backing_from_sysfs_and_preserve_dir_mode(void)
 
 	struct pager_swaps_snapshot swaps;
 	assert(pager_read_swaps(&paths, new_dir, &swaps) == 0);
-	assert(swaps.count == 1 && swaps.entries[0].is_managed);
+	assert(swaps.count == 1 && !swaps.entries[0].is_managed);
 
 	struct pager_managed_file adopted[PAGER_MAX_SWAPFILES];
-	assert(pager_adopt_active_swapfiles(&paths, new_dir, &swaps, 100,
-					    adopted, PAGER_MAX_SWAPFILES) == 1);
-	assert(strcmp(adopted[0].backing_path, old_f0) == 0);
-	assert(pager_deactivate_and_remove_swapfile(&ops, &adopted[0]) == 0);
-	assert(stat(old_f0, &st) < 0 && errno == ENOENT);
-	assert(stat(new_f0, &st) == 0);
-
-	/* Without verifiable sysfs loop backing, backing_path remains empty (no guessed unlink). */
-	create_mock_dm_loop_sysfs(paths.sys_root, "dm-2", "aurora-swap1",
-				  "CRYPT-PLAIN-aurora-swap1", NULL, NULL);
-	write_file_str(p,
-		"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
-		"/dev/dm-2\tpartition\t1048576\t\t0\t\t49\n");
-	assert(pager_read_swaps(&paths, new_dir, &swaps) == 0);
-	assert(pager_adopt_active_swapfiles(&paths, new_dir, &swaps, 100,
-					    adopted, PAGER_MAX_SWAPFILES) == 1);
-	assert(adopted[0].backing_path[0] == '\0');
-
-	rm_rf_temp(tmp);
-}
-
-static void test_dm_ownership_guard_preserves_unrelated_mappings(void)
-{
-	char tmp[128];
-	make_temp_dir(tmp, sizeof(tmp));
-
-	struct pager_paths paths;
-	pager_paths_init(&paths, tmp);
-	mkdir_tree(paths.swap_dir);
-	char dm_dir[PAGER_PATH_MAX + 64];
-	snprintf(dm_dir, sizeof(dm_dir), "%s/mapper", paths.dev_root);
-	mkdir_tree(dm_dir);
-
-	struct pager_config cfg;
-	pager_config_defaults(&cfg);
-	snprintf(cfg.swap_dir, sizeof(cfg.swap_dir), "%s", paths.swap_dir);
-
-	struct pager_enc_info enc_no;
-	memset(&enc_no, 0, sizeof(enc_no));
-	enc_no.encrypted = false;
-	enc_no.kind = ENC_NONE;
-
-	struct pager_fs_ops ops;
-	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, dm_dir);
-	ops.dev_root = paths.dev_root;
-	ops.sys_root = paths.sys_root;
-
-	/* Unrelated user mapping named aurora-swap2 backed by /var/user-vol.img. */
-	char dm2_node[PAGER_PATH_MAX + 96];
-	snprintf(dm2_node, sizeof(dm2_node), "%s/mapper/aurora-swap2", paths.dev_root);
-	write_file_str(dm2_node, "user-volume");
-	create_mock_dm_loop_sysfs(paths.sys_root, "dm-5", "aurora-swap2",
-				  "CRYPT-PLAIN-aurora-swap2", "loop5",
-				  "/var/user-vol.img");
-
-	struct pager_swaps_snapshot empty_swaps;
-	memset(&empty_swaps, 0, sizeof(empty_swaps));
-
-	/* Orphan sweep MUST NOT close the unrelated mapping. */
-	assert(pager_cleanup_orphan_swapfiles(&ops, paths.swap_dir, &empty_swaps) == 0);
-	assert(ctx.unwrap_calls == 0);
-
-	/* Creating slot 2 MUST return -EBUSY without closing the unrelated mapping. */
-	struct pager_managed_file created;
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_no,
-						  FS_KIND_EXT4, 2,
-						  1ULL * PAGER_MIB, 16384,
-						  100, &created) == -EBUSY);
-	assert(ctx.unwrap_calls == 0);
-
-	/* Genuine pager-owned stale mapping backed by <swap_dir>/swapfile2 IS closed. */
-	char expected_backing[PAGER_PATH_MAX + 32];
-	snprintf(expected_backing, sizeof(expected_backing), "%s/swapfile2",
-		 paths.swap_dir);
-	create_mock_dm_loop_sysfs(paths.sys_root, "dm-5", "aurora-swap2",
-				  "CRYPT-PLAIN-aurora-swap2", "loop5",
-				  expected_backing);
-	assert(pager_cleanup_orphan_swapfiles(&ops, paths.swap_dir, &empty_swaps) == 1);
-	assert(ctx.unwrap_calls == 1);
-	assert(strcmp(ctx.last_unwrap_dm, "aurora-swap2") == 0);
+	assert(pager_adopt_active_swapfiles(new_dir, &swaps, 100,
+					    adopted, PAGER_MAX_SWAPFILES) == 0);
 
 	rm_rf_temp(tmp);
 }
@@ -3122,30 +3220,7 @@ static void test_instance_lock_prevents_concurrent_daemon(void)
 	rm_rf_temp(tmp);
 }
 
-static int mock_wrap_dmcrypt_with_mapper_node(void *vctx,
-					      const char *backing_path,
-					      int index,
-					      char *dm_name_out,
-					      size_t dm_name_sz,
-					      char *loop_out,
-					      size_t loop_sz,
-					      char *active_out,
-					      size_t active_sz)
-{
-	int rc = mock_wrap_dmcrypt(vctx, backing_path, index, dm_name_out,
-				   dm_name_sz, loop_out, loop_sz, active_out,
-				   active_sz);
-	if (rc == 0) {
-		struct mock_fs_ctx *c = (struct mock_fs_ctx *)vctx;
-		char mapper_node[PAGER_PATH_MAX + 64];
-		snprintf(mapper_node, sizeof(mapper_node), "%s/aurora-swap%d",
-			 c->mock_dm_dir, index);
-		write_file_str(mapper_node, "mapped");
-	}
-	return rc;
-}
-
-static void test_fail_dm_unwrap_error_preserves_backing_file_and_btrfs_probe(void)
+static void test_probed_btrfs_sets_nocow_and_swapon_failure_cleans_up(void)
 {
 	char tmp[128];
 	make_temp_dir(tmp, sizeof(tmp));
@@ -3153,50 +3228,39 @@ static void test_fail_dm_unwrap_error_preserves_backing_file_and_btrfs_probe(voi
 	struct pager_paths paths;
 	pager_paths_init(&paths, tmp);
 	mkdir_tree(paths.swap_dir);
-	char dm_dir[PAGER_PATH_MAX + 64];
-	snprintf(dm_dir, sizeof(dm_dir), "%s/mapper", paths.dev_root);
-	mkdir_tree(dm_dir);
+	setup_mock_luks2_mount(&paths, tmp, "btrfs");
 
 	struct pager_config cfg;
 	pager_config_defaults(&cfg);
 	snprintf(cfg.swap_dir, sizeof(cfg.swap_dir), "%s", paths.swap_dir);
 
-	struct pager_enc_info enc_no;
-	memset(&enc_no, 0, sizeof(enc_no));
-	enc_no.encrypted = false;
-	enc_no.kind = ENC_NONE;
+	struct pager_enc_info enc_yes;
+	assert(pager_detect_encryption(&paths, cfg.swap_dir, &enc_yes) == 0);
+	assert(enc_yes.encrypted == true);
 
 	struct pager_fs_ops ops;
 	struct mock_fs_ctx ctx;
-	init_mock_ops(&ops, &ctx, dm_dir);
-	ops.dev_root = paths.dev_root;
-	ops.sys_root = paths.sys_root;
+	init_mock_ops(&ops, &ctx);
 
 	/* 1. Probed Btrfs (fs_kind=UNKNOWN) must invoke do_set_nocow. */
 	ctx.mock_fs_kind = FS_KIND_BTRFS;
 	struct pager_managed_file f;
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_no,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
 						  FS_KIND_UNKNOWN, 0,
 						  1ULL * PAGER_MIB, 16384,
 						  100, &f) == 0);
 	assert(ctx.nocow_calls == 1);
 	assert(pager_deactivate_and_remove_swapfile(&ops, &f) == 0);
 
-	/*
-	 * 2. If swapon fails on an ephemeral dm-crypt swapfile AND unwrap fails
-	 *    while /dev/mapper/aurora-swap1 still exists, preserve backing file.
-	 */
+	/* 2. Failed swapon removes the newly created swapfile cleanly. */
 	ctx.mock_fs_kind = FS_KIND_EXT4;
 	ctx.fail_swapon = 1;
-	ctx.fail_unwrap = 1;
-	ops.do_wrap_dmcrypt = mock_wrap_dmcrypt_with_mapper_node;
-
-	assert(pager_create_and_activate_swapfile(&ops, &cfg, &enc_no,
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
 						  FS_KIND_EXT4, 1,
 						  1ULL * PAGER_MIB, 16384,
-						  100, &f) < 0);
+						  100, &f) == -EINVAL);
 	struct stat st;
-	assert(stat(f.backing_path, &st) == 0);
+	assert(stat(f.backing_path, &st) < 0 && errno == ENOENT);
 
 	rm_rf_temp(tmp);
 }
@@ -3214,31 +3278,30 @@ int main(void)
 	RUN_TEST(test_policy_hysteresis_and_oom_safe_swapoff);
 	RUN_TEST(test_tuning_wkdm_fallback_zram_and_mglru);
 	RUN_TEST(test_orphan_cleanup_and_adoption);
-	RUN_TEST(test_encrypted_swap_listed_as_dm_node);
-	RUN_TEST(test_detached_dm_swap_adopted_after_service_restart);
+	RUN_TEST(test_dm_swaps_stay_strictly_external);
 	RUN_TEST(test_similar_dm_swaps_stay_external);
 	RUN_TEST(test_status_json_file_and_socket);
 	RUN_TEST(test_metrics_parsers_and_swap_dir);
 	RUN_TEST(test_ram_backed_fs_rejected);
-	RUN_TEST(test_swapoff_external_stale_dm_recovery);
+	RUN_TEST(test_swapoff_external_direct_recovery_and_inode_guard);
 	RUN_TEST(test_detached_separate_var_mount_adoption_after_restart);
 	RUN_TEST(test_tight_disk_zram_fallback_policy);
 	RUN_TEST(test_zram_fallback_setup_skips_zram0_and_disables_zswap);
 	RUN_TEST(test_startup_baseline_swapfile_precreation);
 	RUN_TEST(test_shrink_floor_keeps_last_swapfile);
-	RUN_TEST(test_deletion_safety_unwrap_failure_and_shrink_race);
+	RUN_TEST(test_deletion_safety_read_failed_shrink_race_and_inode_guard);
 	RUN_TEST(test_detached_zram_recognized_after_service_restart);
 	RUN_TEST(test_baseline_failure_activates_zram_fallback);
+	RUN_TEST(test_zram_fallback_strict_guards);
 	RUN_TEST(test_symlinked_swap_dir_tracking_and_ramfs_check);
 	RUN_TEST(test_create_swapfile_preserves_non_regular_entries);
 	RUN_TEST(test_swap_target_refresh_updates_encryption_state);
 	RUN_TEST(test_escaped_mountpoint_and_swaps_paths);
 	RUN_TEST(test_multidevice_btrfs_encryption_detection);
-	RUN_TEST(test_adopted_dm_backing_from_sysfs_and_preserve_dir_mode);
-	RUN_TEST(test_dm_ownership_guard_preserves_unrelated_mappings);
+	RUN_TEST(test_preserve_dir_mode_and_foreign_dm_untouched);
 	RUN_TEST(test_readonly_disk_and_disk_full_zram_fallback);
 	RUN_TEST(test_instance_lock_prevents_concurrent_daemon);
-	RUN_TEST(test_fail_dm_unwrap_error_preserves_backing_file_and_btrfs_probe);
+	RUN_TEST(test_probed_btrfs_sets_nocow_and_swapon_failure_cleans_up);
 	printf("All %d C tests passed.\n", tests_run);
 	return 0;
 }

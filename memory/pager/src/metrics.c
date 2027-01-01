@@ -255,61 +255,7 @@ static bool parse_managed_index(const char *path, const char *swap_dir, int *idx
 		    parse_managed_index_in_dir(path, resolved, idx_out))
 			return true;
 	}
-
-	/* Ephemeral dm-crypt managed swap device: /dev/mapper/aurora-swap<N> */
-	const char *dm_prefix = "/dev/mapper/aurora-swap";
-	size_t plen = strlen(dm_prefix);
-	if (strncmp(path, dm_prefix, plen) == 0 && isdigit((unsigned char)path[plen])) {
-		char *end = NULL;
-		long v = strtol(path + plen, &end, 10);
-		if (end && *end == '\0' && v >= 0 && v < PAGER_MAX_SWAPFILES) {
-			*idx_out = (int)v;
-			return true;
-		}
-	}
 	return false;
-}
-
-/*
- * /dev/mapper/<name> is a symlink to /dev/dm-<K>, and /proc/swaps shows the
- * target.  When aurora-pagerd runs inside a systemd mount namespace
- * (PrivateTmp/ProtectHome/etc.), stopping the old PID detaches its /dev
- * vfsmount so the kernel formats the active swap path as /dm-<K> instead of
- * /dev/dm-<K>.  Put the mapper name back for the pager's own mappings.  The
- * daemon deactivates and unlinks what matches, so only its exact names do.
- */
-static void resolve_managed_dm_path(const struct pager_paths *paths,
-				    char *path, size_t path_sz)
-{
-	char p[2 * PAGER_PATH_MAX + 32], name[PAGER_NAME_MAX], own[PAGER_NAME_MAX];
-	const char *dev = NULL;
-
-	if (strncmp(path, "/dev/dm-", 8) == 0)
-		dev = path + strlen("/dev/");
-	else if (strncmp(path, "/dm-", 4) == 0)
-		dev = path + 1;
-	if (!dev || !isdigit((unsigned char)dev[3]))
-		return;
-	for (const char *q = dev + 3; *q != '\0'; q++) {
-		if (!isdigit((unsigned char)*q))
-			return;
-	}
-	snprintf(p, sizeof(p), "%s/class/block/%s/dm/name", paths->sys_root, dev);
-	/* Not read_small_file(): it trims spaces, which a mapping name may have. */
-	FILE *fp = fopen(p, "re");
-	if (!fp)
-		return;
-	size_t len = fread(name, 1, sizeof(name) - 1, fp);
-	fclose(fp);
-	name[len] = '\0';
-
-	for (int i = 0; i < PAGER_MAX_SWAPFILES; i++) {
-		snprintf(own, sizeof(own), "aurora-swap%d\n", i);
-		if (strcmp(name, own) == 0) {
-			snprintf(path, path_sz, "/dev/mapper/aurora-swap%d", i);
-			return;
-		}
-	}
 }
 
 static bool find_swap_dir_mountpoint(const struct pager_paths *paths,
@@ -499,7 +445,6 @@ int pager_read_swaps(const struct pager_paths *paths,
 			   fname, type, &size_kib, &used_kib, &prio) != 5)
 			continue;
 		pager_unescape_proc_path(fname);
-		resolve_managed_dm_path(paths, fname, sizeof(fname));
 		resolve_detached_zram_path(type, fname, sizeof(fname));
 		resolve_detached_swapfile_path(paths, swap_dir, type,
 					       fname, sizeof(fname));
@@ -512,12 +457,42 @@ int pager_read_swaps(const struct pager_paths *paths,
 		e->priority = prio;
 		e->managed_index = -1;
 
+		bool is_zram_dev = false;
 		if (strncmp(fname, "/dev/zram", 9) == 0 &&
 		    isdigit((unsigned char)fname[9])) {
+			is_zram_dev = true;
+			for (const char *zp = fname + 9; *zp != '\0'; zp++) {
+				if (!isdigit((unsigned char)*zp)) {
+					is_zram_dev = false;
+					break;
+				}
+			}
+		}
+		if (is_zram_dev) {
 			e->is_zram = true;
 			out->has_zram = true;
 			out->zram_total_bytes += e->size_bytes;
 			out->zram_used_bytes += e->used_bytes;
+
+			/*
+			 * Inspect /sys/block/<zramN>/backing_dev to detect
+			 * disk-writeback zram devices. Only RAM-only zram
+			 * devices (backing_dev absent or "none") qualify as
+			 * safe fallback swap on unencrypted hosts.
+			 */
+			const char *zname = fname + 5; /* "zram<N>" */
+			char bd_path[PAGER_PATH_MAX + 96];
+			char bd_val[128];
+			snprintf(bd_path, sizeof(bd_path), "%s/block/%.32s/backing_dev",
+				 paths->sys_root, zname);
+			if (read_small_file(bd_path, bd_val, sizeof(bd_val)) == 0 &&
+			    bd_val[0] != '\0' && strcmp(bd_val, "none") != 0) {
+				e->zram_has_backing_dev = true;
+				out->has_zram_writeback = true;
+			} else {
+				out->has_ram_only_zram = true;
+				out->ram_only_zram_total_bytes += e->size_bytes;
+			}
 		}
 		if (parse_managed_index(fname, swap_dir, &e->managed_index)) {
 			e->is_managed = true;

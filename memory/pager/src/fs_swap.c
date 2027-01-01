@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Filesystem-safe swapfile creation (Btrfs NOCOW non-snapshotted subvolume,
- * ext4/xfs contiguous allocation), native SWAPSPACE2 formatting, block-layer
- * encryption detection (LUKS2 / dm-crypt / dm-inlinecrypt), and optional
- * ephemeral random-key dm-crypt wrapping for unencrypted filesystems.
+ * Filesystem-safe direct swapfile creation (Btrfs NOCOW non-snapshotted
+ * subvolume, ext4/xfs contiguous allocation), native SWAPSPACE2 formatting,
+ * block-layer encryption detection (LUKS2 / dm-crypt / dm-inlinecrypt), and
+ * fallback zram activation when disk swap is unavailable or unencrypted.
  */
 #define _GNU_SOURCE
 #include "pager.h"
@@ -15,7 +15,6 @@
 #include <limits.h>
 #include <linux/dm-ioctl.h>
 #include <linux/fs.h>
-#include <linux/loop.h>
 #include <linux/magic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +44,9 @@
 #endif
 #ifndef RAMFS_MAGIC
 #define RAMFS_MAGIC 0x858458f6U
+#endif
+#ifndef OVERLAYFS_SUPER_MAGIC
+#define OVERLAYFS_SUPER_MAGIC 0x794c7630U
 #endif
 
 #ifndef FS_COMPR_FL
@@ -120,6 +122,8 @@ enum pager_fs_kind pager_classify_fs_magic(unsigned long magic)
 		return FS_KIND_TMPFS;
 	case RAMFS_MAGIC:
 		return FS_KIND_RAMFS;
+	case OVERLAYFS_SUPER_MAGIC:
+		return FS_KIND_OVERLAY;
 	default:
 		return FS_KIND_OTHER;
 	}
@@ -258,131 +262,6 @@ static int default_create_subvol(void *ctx, const char *path)
 	return run_cmd_quiet(argv);
 }
 
-static int default_wrap_dmcrypt(void *ctx, const char *backing_path, int index,
-				char *dm_name_out, size_t dm_name_sz,
-				char *loop_out, size_t loop_sz,
-				char *active_out, size_t active_sz)
-{
-	(void)ctx;
-	int ctl = open("/dev/loop-control", O_RDWR | O_CLOEXEC);
-	if (ctl < 0)
-		return -errno;
-	int loop_nr = ioctl(ctl, LOOP_CTL_GET_FREE);
-	int saved = errno;
-	close(ctl);
-	if (loop_nr < 0)
-		return -saved;
-
-	snprintf(loop_out, loop_sz, "/dev/loop%d", loop_nr);
-	int lfd = open(loop_out, O_RDWR | O_CLOEXEC);
-	if (lfd < 0)
-		return -errno;
-
-	int bfd = open(backing_path, O_RDWR | O_CLOEXEC);
-	if (bfd < 0) {
-		saved = errno;
-		close(lfd);
-		return -saved;
-	}
-
-#ifdef LOOP_CONFIGURE
-	struct loop_config lcfg;
-	memset(&lcfg, 0, sizeof(lcfg));
-	lcfg.fd = (uint32_t)bfd;
-	lcfg.info.lo_flags = LO_FLAGS_AUTOCLEAR | LO_FLAGS_DIRECT_IO;
-	if (ioctl(lfd, LOOP_CONFIGURE, &lcfg) < 0) {
-		if (errno == ENOTTY) {
-			if (ioctl(lfd, LOOP_SET_FD, bfd) < 0) {
-				saved = errno;
-				close(bfd);
-				close(lfd);
-				return -saved;
-			}
-			struct loop_info64 li;
-			memset(&li, 0, sizeof(li));
-			li.lo_flags = LO_FLAGS_AUTOCLEAR | LO_FLAGS_DIRECT_IO;
-			if (ioctl(lfd, LOOP_SET_STATUS64, &li) < 0) {
-				li.lo_flags = LO_FLAGS_AUTOCLEAR;
-				(void)ioctl(lfd, LOOP_SET_STATUS64, &li);
-			}
-		} else {
-			/* Retry without DIRECT_IO if the underlying fs rejects it. */
-			lcfg.info.lo_flags = LO_FLAGS_AUTOCLEAR;
-			if (ioctl(lfd, LOOP_CONFIGURE, &lcfg) < 0) {
-				saved = errno;
-				close(bfd);
-				close(lfd);
-				return -saved;
-			}
-		}
-	}
-	close(bfd);
-#else
-	if (ioctl(lfd, LOOP_SET_FD, bfd) < 0) {
-		saved = errno;
-		close(bfd);
-		close(lfd);
-		return -saved;
-	}
-	close(bfd);
-
-	struct loop_info64 li;
-	memset(&li, 0, sizeof(li));
-	li.lo_flags = LO_FLAGS_AUTOCLEAR | LO_FLAGS_DIRECT_IO;
-	if (ioctl(lfd, LOOP_SET_STATUS64, &li) < 0) {
-		/* Retry without DIRECT_IO if the underlying fs rejects it. */
-		li.lo_flags = LO_FLAGS_AUTOCLEAR;
-		(void)ioctl(lfd, LOOP_SET_STATUS64, &li);
-	}
-#endif
-
-	snprintf(dm_name_out, dm_name_sz, "aurora-swap%d", index);
-	snprintf(active_out, active_sz, "/dev/mapper/%s", dm_name_out);
-
-	/*
-	 * Do not pass --allow-discards: forwarding BLKDISCARD through dm-crypt
-	 * and loop triggers FALLOC_FL_PUNCH_HOLE on the fallocate()'d backing
-	 * file. Ephemeral swapfile blocks are freed via unlink() on swapoff.
-	 */
-	const char *argv[] = {
-		"cryptsetup", "open", "--batch-mode",
-		"--type", "plain",
-		"--cipher", "aes-xts-plain64",
-		"--key-size", "256",
-		"--key-file", "/dev/urandom",
-		loop_out, dm_name_out,
-		NULL,
-	};
-	int rc = run_cmd_quiet(argv);
-	/*
-	 * Once dm-crypt holds the loop device open, closing lfd lets
-	 * LO_FLAGS_AUTOCLEAR detach the loop device automatically when
-	 * cryptsetup closes the mapping.
-	 */
-	if (rc < 0)
-		(void)ioctl(lfd, LOOP_CLR_FD, 0);
-	close(lfd);
-	return rc;
-}
-
-static int default_unwrap_dmcrypt(void *ctx, const char *dm_name,
-				  const char *loop_path)
-{
-	(void)ctx;
-	(void)loop_path;
-	int rc = 0;
-	/*
-	 * Loop devices are configured with LO_FLAGS_AUTOCLEAR in
-	 * default_wrap_dmcrypt(), so closing the dm-crypt target detaches the
-	 * backing loop device atomically without racing on a recycled /dev/loopN.
-	 */
-	if (dm_name && dm_name[0] != '\0') {
-		const char *argv[] = { "cryptsetup", "close", "--batch-mode", dm_name, NULL };
-		rc = run_cmd_quiet(argv);
-	}
-	return rc;
-}
-
 static int default_statfs_kind(void *ctx, const char *path,
 			       enum pager_fs_kind *kind_out)
 {
@@ -403,211 +282,13 @@ static int ops_statfs_kind(const struct pager_fs_ops *ops, const char *path,
 	return default_statfs_kind(NULL, path, kind_out);
 }
 
-static const char *ops_dev_root(const struct pager_fs_ops *ops)
-{
-	return (ops && ops->dev_root && ops->dev_root[0] != '\0') ?
-	       ops->dev_root : "/dev";
-}
-
-static const char *ops_sys_root(const struct pager_fs_ops *ops)
-{
-	return (ops && ops->sys_root && ops->sys_root[0] != '\0') ?
-	       ops->sys_root : "/sys";
-}
-
-static int read_sys_line(const char *path, char *buf, size_t bufsz);
-static bool dm_table_is_encrypted(const struct pager_paths *paths,
-				  const char *dm_name,
-				  enum pager_enc_kind *kind_out);
-
-static bool find_dm_sysfs_dir(const char *sys_root,
-			      const char *dm_name,
-			      char *dir_out,
-			      size_t dir_sz)
-{
-	if (!sys_root || !dm_name || dm_name[0] == '\0')
-		return false;
-
-	char block_dir[PAGER_PATH_MAX + 32];
-	snprintf(block_dir, sizeof(block_dir), "%s/class/block", sys_root);
-	DIR *dir = opendir(block_dir);
-	if (!dir)
-		return false;
-
-	bool found = false;
-	struct dirent *de;
-	while ((de = readdir(dir)) != NULL) {
-		if (strncmp(de->d_name, "dm-", 3) != 0 ||
-		    !isdigit((unsigned char)de->d_name[3]))
-			continue;
-		bool all_digits = true;
-		for (const char *p = de->d_name + 3; *p != '\0'; p++) {
-			if (!isdigit((unsigned char)*p)) {
-				all_digits = false;
-				break;
-			}
-		}
-		if (!all_digits)
-			continue;
-
-		char name_path[PAGER_PATH_MAX + 320];
-		char val[PAGER_NAME_MAX + 16];
-		snprintf(name_path, sizeof(name_path), "%s/%s/dm/name",
-			 block_dir, de->d_name);
-		if (read_sys_line(name_path, val, sizeof(val)) == 0 &&
-		    strcmp(val, dm_name) == 0) {
-			int n = snprintf(dir_out, dir_sz, "%s/%s",
-					 block_dir, de->d_name);
-			if (n > 0 && (size_t)n < dir_sz)
-				found = true;
-			break;
-		}
-	}
-	closedir(dir);
-	return found;
-}
-
-static bool resolve_dm_loop_backing_file(const char *sys_root,
-					 const char *dm_name,
-					 char *backing_out,
-					 size_t backing_sz,
-					 bool *deleted_out)
-{
-	if (deleted_out)
-		*deleted_out = false;
-	if (!backing_out || backing_sz == 0)
-		return false;
-	backing_out[0] = '\0';
-
-	char dm_dir[PAGER_PATH_MAX + 96];
-	if (!find_dm_sysfs_dir(sys_root, dm_name, dm_dir, sizeof(dm_dir)))
-		return false;
-
-	char slaves_dir[PAGER_PATH_MAX + 128];
-	snprintf(slaves_dir, sizeof(slaves_dir), "%s/slaves", dm_dir);
-	DIR *dir = opendir(slaves_dir);
-	if (!dir)
-		return false;
-
-	char loop_name[256];
-	loop_name[0] = '\0';
-	int slave_count = 0;
-	struct dirent *de;
-	while ((de = readdir(dir)) != NULL) {
-		if (de->d_name[0] == '.')
-			continue;
-		slave_count++;
-		if (slave_count > 1)
-			break;
-		if (strncmp(de->d_name, "loop", 4) != 0 ||
-		    !isdigit((unsigned char)de->d_name[4])) {
-			slave_count = 2;
-			break;
-		}
-		bool all_digits = true;
-		for (const char *p = de->d_name + 4; *p != '\0'; p++) {
-			if (!isdigit((unsigned char)*p)) {
-				all_digits = false;
-				break;
-			}
-		}
-		if (!all_digits) {
-			slave_count = 2;
-			break;
-		}
-		snprintf(loop_name, sizeof(loop_name), "%s", de->d_name);
-	}
-	closedir(dir);
-	if (slave_count != 1 || loop_name[0] == '\0')
-		return false;
-
-	char bf_path[PAGER_PATH_MAX + 320];
-	char bf_val[PAGER_PATH_MAX + 32];
-	snprintf(bf_path, sizeof(bf_path), "%s/class/block/%s/loop/backing_file",
-		 sys_root, loop_name);
-	if (read_sys_line(bf_path, bf_val, sizeof(bf_val)) != 0 ||
-	    bf_val[0] != '/')
-		return false;
-
-	size_t blen = strlen(bf_val);
-	static const char del_suffix[] = " (deleted)";
-	size_t dlen = sizeof(del_suffix) - 1;
-	if (blen > dlen && strcmp(bf_val + blen - dlen, del_suffix) == 0) {
-		bf_val[blen - dlen] = '\0';
-		if (deleted_out)
-			*deleted_out = true;
-	}
-
-	if (strlen(bf_val) >= backing_sz)
-		return false;
-	snprintf(backing_out, backing_sz, "%s", bf_val);
-	return true;
-}
-
-static bool dm_mapping_belongs_to_pager(const struct pager_fs_ops *ops,
-					const char *dm_name,
-					const char *expected_backing_path)
-{
-	if (!dm_name || dm_name[0] == '\0' ||
-	    !expected_backing_path || expected_backing_path[0] != '/')
-		return false;
-
-	const char *sys_root = ops_sys_root(ops);
-	char dm_dir[PAGER_PATH_MAX + 96];
-	if (!find_dm_sysfs_dir(sys_root, dm_name, dm_dir, sizeof(dm_dir)))
-		return false;
-
-	/* Verify plain dm-crypt mapping rather than an unrelated DM/LUKS volume. */
-	char uuid_path[PAGER_PATH_MAX + 128];
-	char uuid_val[256];
-	snprintf(uuid_path, sizeof(uuid_path), "%s/dm/uuid", dm_dir);
-	if (read_sys_line(uuid_path, uuid_val, sizeof(uuid_val)) == 0 &&
-	    uuid_val[0] != '\0') {
-		if (strncasecmp(uuid_val, "CRYPT-PLAIN-", 12) != 0)
-			return false;
-	} else {
-		struct pager_paths tmp_paths;
-		memset(&tmp_paths, 0, sizeof(tmp_paths));
-		snprintf(tmp_paths.dev_root, sizeof(tmp_paths.dev_root), "%s",
-			 ops_dev_root(ops));
-		enum pager_enc_kind dm_kind = ENC_UNKNOWN;
-		if (!dm_table_is_encrypted(&tmp_paths, dm_name, &dm_kind) ||
-		    dm_kind != ENC_DM_CRYPT)
-			return false;
-	}
-
-	char actual_backing[PAGER_PATH_MAX];
-	if (!resolve_dm_loop_backing_file(sys_root, dm_name,
-					  actual_backing,
-					  sizeof(actual_backing), NULL))
-		return false;
-
-	if (strcmp(actual_backing, expected_backing_path) == 0)
-		return true;
-
-	char canon_actual[PAGER_PATH_MAX];
-	char canon_expected[PAGER_PATH_MAX];
-	if (pager_resolve_swap_dir(actual_backing, canon_actual,
-				   sizeof(canon_actual)) &&
-	    pager_resolve_swap_dir(expected_backing_path, canon_expected,
-				   sizeof(canon_expected)) &&
-	    strcmp(canon_actual, canon_expected) == 0)
-		return true;
-
-	return false;
-}
-
 void pager_fs_ops_default(struct pager_fs_ops *ops)
 {
 	memset(ops, 0, sizeof(*ops));
-	ops->dev_root = "/dev";
-	ops->sys_root = "/sys";
 	ops->do_swapon = default_swapon;
 	ops->do_swapoff = default_swapoff;
 	ops->do_set_nocow = default_set_nocow;
 	ops->do_create_subvol = default_create_subvol;
-	ops->do_wrap_dmcrypt = default_wrap_dmcrypt;
-	ops->do_unwrap_dmcrypt = default_unwrap_dmcrypt;
 	ops->do_statfs_kind = default_statfs_kind;
 }
 
@@ -668,7 +349,7 @@ int pager_ensure_swap_dir(const struct pager_fs_ops *ops,
 		return sfs_rc;
 	if (fs_kind_out)
 		*fs_kind_out = kind;
-	if (pager_fs_is_ram_backed(kind))
+	if (pager_fs_is_unsupported(kind))
 		return -EOPNOTSUPP;
 
 	struct stat st;
@@ -711,7 +392,7 @@ int pager_ensure_swap_dir(const struct pager_fs_ops *ops,
 	if (ops_statfs_kind(ops, target, &kind) == 0) {
 		if (fs_kind_out)
 			*fs_kind_out = kind;
-		if (pager_fs_is_ram_backed(kind))
+		if (pager_fs_is_unsupported(kind))
 			return -EOPNOTSUPP;
 	}
 
@@ -800,7 +481,8 @@ int pager_swapon_priority(int file_index, int base_priority)
 	return prio;
 }
 
-int pager_create_and_activate_swapfile(const struct pager_fs_ops *ops,
+int pager_create_and_activate_swapfile(const struct pager_paths *paths,
+				       const struct pager_fs_ops *ops,
 				       const struct pager_config *cfg,
 				       const struct pager_enc_info *enc,
 				       enum pager_fs_kind fs_kind,
@@ -810,7 +492,7 @@ int pager_create_and_activate_swapfile(const struct pager_fs_ops *ops,
 				       int64_t now_sec,
 				       struct pager_managed_file *out)
 {
-	if (!ops || !ops->do_swapon || !cfg || !out || file_index < 0 ||
+	if (!paths || !ops || !ops->do_swapon || !cfg || !out || file_index < 0 ||
 	    file_index >= PAGER_MAX_SWAPFILES)
 		return -EINVAL;
 	if (page_size == 0)
@@ -824,15 +506,46 @@ int pager_create_and_activate_swapfile(const struct pager_fs_ops *ops,
 	if (!pager_resolve_swap_dir(cfg->swap_dir, resolved_dir, sizeof(resolved_dir)))
 		snprintf(resolved_dir, sizeof(resolved_dir), "%s", cfg->swap_dir);
 
-	/* Never place swapfiles onto RAM-backed filesystems (tmpfs/ramfs). */
+	/* Never place swapfiles onto RAM-backed or overlay filesystems. */
 	enum pager_fs_kind effective_fs = fs_kind;
 	if (effective_fs == FS_KIND_UNKNOWN) {
 		enum pager_fs_kind probed = FS_KIND_UNKNOWN;
 		if (ops_statfs_kind(ops, resolved_dir, &probed) == 0)
 			effective_fs = probed;
 	}
-	if (pager_fs_is_ram_backed(effective_fs))
+	if (pager_fs_is_unsupported(effective_fs))
 		return -EOPNOTSUPP;
+
+	/*
+	 * Fail-closed encryption check: only activate direct swapfiles when
+	 * the backing filesystem is verified block-layer encrypted (never
+	 * plaintext and never over loop).
+	 */
+	if (!pager_disk_swap_allowed(cfg, enc))
+		return -EOPNOTSUPP;
+
+	int dirfd = open(resolved_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (dirfd < 0)
+		return -errno;
+
+	struct stat dir_st;
+	if (fstat(dirfd, &dir_st) < 0) {
+		int saved = errno;
+		close(dirfd);
+		return -saved;
+	}
+	if (!S_ISDIR(dir_st.st_mode)) {
+		close(dirfd);
+		return -ENOTDIR;
+	}
+
+	/* Verify backing encryption directly on dirfd before creating any file. */
+	struct pager_enc_info fd_enc;
+	int vrc = pager_verify_fd_encrypted(paths, dirfd, ops, resolved_dir, &fd_enc);
+	if (vrc < 0 || !pager_disk_swap_allowed(cfg, &fd_enc)) {
+		close(dirfd);
+		return -EOPNOTSUPP;
+	}
 
 	memset(out, 0, sizeof(*out));
 	out->index = file_index;
@@ -840,35 +553,13 @@ int pager_create_and_activate_swapfile(const struct pager_fs_ops *ops,
 	out->priority = pager_swapon_priority(file_index, cfg->base_priority);
 	out->created_at_sec = now_sec;
 
+	char fname[32];
+	snprintf(fname, sizeof(fname), "swapfile%d", file_index);
 	int bn = snprintf(out->backing_path, sizeof(out->backing_path),
-			  "%s/swapfile%d", resolved_dir, file_index);
-	if (bn < 0 || (size_t)bn >= sizeof(out->backing_path))
+			  "%s/%s", resolved_dir, fname);
+	if (bn < 0 || (size_t)bn >= sizeof(out->backing_path)) {
+		close(dirfd);
 		return -ENAMETOOLONG;
-
-	/*
-	 * Close any stale ephemeral dm-crypt mapping left behind at this slot
-	 * (e.g. after external `swapoff -a`) before unlinking and recreating.
-	 * Verify mapping ownership via sysfs before closing and never unlink
-	 * the backing file if closing an existing mapping fails.
-	 */
-	{
-		char stale_dm[PAGER_PATH_MAX + 64];
-		snprintf(stale_dm, sizeof(stale_dm), "%s/mapper/aurora-swap%d",
-			 ops_dev_root(ops), file_index);
-		struct stat dm_st;
-		if (stat(stale_dm, &dm_st) == 0) {
-			if (!ops->do_unwrap_dmcrypt)
-				return -EBUSY;
-			char stale_name[PAGER_NAME_MAX];
-			snprintf(stale_name, sizeof(stale_name), "aurora-swap%d",
-				 file_index);
-			if (!dm_mapping_belongs_to_pager(ops, stale_name,
-							 out->backing_path))
-				return -EBUSY;
-			int urc = ops->do_unwrap_dmcrypt(ops->ctx, stale_name, NULL);
-			if (urc < 0 && stat(stale_dm, &dm_st) == 0)
-				return urc;
-		}
 	}
 
 	/*
@@ -876,21 +567,67 @@ int pager_create_and_activate_swapfile(const struct pager_fs_ops *ops,
 	 * unlink or replace symlinks, directories, or special files.
 	 */
 	struct stat existing_st;
-	if (lstat(out->backing_path, &existing_st) == 0) {
-		if (!S_ISREG(existing_st.st_mode))
+	if (fstatat(dirfd, fname, &existing_st, AT_SYMLINK_NOFOLLOW) == 0) {
+		if (!S_ISREG(existing_st.st_mode)) {
+			close(dirfd);
 			return -EEXIST;
-		if (unlink(out->backing_path) < 0 && errno != ENOENT)
-			return -errno;
+		}
+		if (unlinkat(dirfd, fname, 0) < 0 && errno != ENOENT) {
+			int saved = errno;
+			close(dirfd);
+			return -saved;
+		}
 	} else if (errno != ENOENT) {
-		return -errno;
+		int saved = errno;
+		close(dirfd);
+		return -saved;
 	}
 
-	int fd = open(out->backing_path,
-		      O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | O_CLOEXEC, 0600);
-	if (fd < 0)
-		return -errno;
+	int fd = openat(dirfd, fname,
+			O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		int saved = errno;
+		close(dirfd);
+		return -saved;
+	}
 
 	int rc = 0;
+	struct stat file_st;
+	if (fstat(fd, &file_st) < 0) {
+		rc = -errno;
+		goto fail_fd;
+	}
+	if (!S_ISREG(file_st.st_mode) || file_st.st_dev != dir_st.st_dev) {
+		rc = -EOPNOTSUPP;
+		goto fail_fd;
+	}
+
+	/*
+	 * Bind the encryption and filesystem verification directly to the
+	 * opened swapfile FD to eliminate path-based TOCTOU races.
+	 */
+	if (strcmp(paths->sys_root, "/sys") == 0) {
+		struct statfs fsfs;
+		if (fstatfs(fd, &fsfs) < 0) {
+			rc = -errno;
+			goto fail_fd;
+		}
+		enum pager_fs_kind fd_fs =
+			pager_classify_fs_magic((unsigned long)fsfs.f_type);
+		if (pager_fs_is_unsupported(fd_fs)) {
+			rc = -EOPNOTSUPP;
+			goto fail_fd;
+		}
+		if (fd_fs == FS_KIND_BTRFS)
+			effective_fs = FS_KIND_BTRFS;
+	}
+
+	vrc = pager_verify_fd_encrypted(paths, fd, ops, out->backing_path, &fd_enc);
+	if (vrc < 0 || !pager_disk_swap_allowed(cfg, &fd_enc)) {
+		rc = -EOPNOTSUPP;
+		goto fail_fd;
+	}
+
 	if (fchmod(fd, 0600) < 0) {
 		rc = -errno;
 		goto fail_fd;
@@ -912,117 +649,72 @@ int pager_create_and_activate_swapfile(const struct pager_fs_ops *ops,
 		goto fail_fd;
 	}
 
-	bool need_wrap = (!enc || !enc->encrypted || enc->kind == ENC_UNKNOWN) &&
-			 cfg->encrypt_unencrypted != ENCRYPT_MODE_NEVER;
-	if (need_wrap && !ops->do_wrap_dmcrypt &&
-	    cfg->encrypt_unencrypted == ENCRYPT_MODE_REQUIRE) {
+	char label[16];
+	snprintf(label, sizeof(label), "aurora-swap%d", file_index);
+
+	rc = pager_write_swap_header(fd, size_bytes, page_size, label);
+	if (rc == 0 && fsync(fd) < 0)
+		rc = -errno;
+	if (rc < 0)
+		goto fail_fd;
+
+	/* Verify directory entry still points to the exact verified inode. */
+	struct stat post_st;
+	if (fstatat(dirfd, fname, &post_st, AT_SYMLINK_NOFOLLOW) < 0 ||
+	    !S_ISREG(post_st.st_mode) ||
+	    post_st.st_dev != file_st.st_dev ||
+	    post_st.st_ino != file_st.st_ino ||
+	    post_st.st_nlink != 1) {
 		rc = -EOPNOTSUPP;
 		goto fail_fd;
 	}
 
-	char label[16];
-	snprintf(label, sizeof(label), "aurora-swap%d", file_index);
-
-	if (need_wrap && ops->do_wrap_dmcrypt) {
-		if (fsync(fd) < 0) {
-			rc = -errno;
-			goto fail_fd;
-		}
-		close(fd);
-		fd = -1;
-
-		rc = ops->do_wrap_dmcrypt(ops->ctx, out->backing_path, file_index,
-					  out->dm_name, sizeof(out->dm_name),
-					  out->loop_path, sizeof(out->loop_path),
-					  out->active_path, sizeof(out->active_path));
-		if (rc == 0) {
-			out->encrypted_ephemeral = true;
-			int dmfd = open(out->active_path, O_RDWR | O_CLOEXEC);
-			if (dmfd < 0) {
-				rc = -errno;
-				goto fail_dm;
-			}
-			rc = pager_write_swap_header(dmfd, size_bytes, page_size, label);
-			if (rc == 0 && fsync(dmfd) < 0)
-				rc = -errno;
-			close(dmfd);
-			if (rc < 0)
-				goto fail_dm;
-		} else if (cfg->encrypt_unencrypted == ENCRYPT_MODE_REQUIRE) {
-			goto fail_unlink;
-		} else {
-			/* Auto fallback when cryptsetup/loop unavailable. */
-			fprintf(stderr,
-				"aurora-pagerd: warning: ephemeral dm-crypt unavailable (%s); using direct swapfile\n",
-				strerror(-rc));
-			out->dm_name[0] = '\0';
-			out->loop_path[0] = '\0';
-			fd = open(out->backing_path, O_RDWR | O_CLOEXEC);
-			if (fd < 0) {
-				rc = -errno;
-				goto fail_unlink;
-			}
-			rc = pager_write_swap_header(fd, size_bytes, page_size, label);
-			if (rc == 0 && fsync(fd) < 0)
-				rc = -errno;
-			close(fd);
-			fd = -1;
-			if (rc < 0)
-				goto fail_unlink;
-			snprintf(out->active_path, sizeof(out->active_path), "%s",
-				 out->backing_path);
-		}
-	} else {
-		rc = pager_write_swap_header(fd, size_bytes, page_size, label);
-		if (rc == 0 && fsync(fd) < 0)
-			rc = -errno;
-		close(fd);
-		fd = -1;
-		if (rc < 0)
-			goto fail_unlink;
-		snprintf(out->active_path, sizeof(out->active_path), "%s",
-			 out->backing_path);
-	}
+	close(fd);
+	fd = -1;
+	out->backing_dev = (uint64_t)file_st.st_dev;
+	out->backing_ino = (uint64_t)file_st.st_ino;
+	snprintf(out->active_path, sizeof(out->active_path), "%s",
+		 out->backing_path);
 
 	int flags = SWAP_FLAG_PREFER |
 		    ((out->priority << SWAP_FLAG_PRIO_SHIFT) & SWAP_FLAG_PRIO_MASK);
-	/*
-	 * Ephemeral plain dm-crypt swapfiles over loop must not enable swapon
-	 * discard: BLKDISCARD translates into FALLOC_FL_PUNCH_HOLE on the
-	 * fallocate()'d backing file, collapsing its allocated size to 0 and
-	 * skewing policy disk free-space accounting. Blocks are reclaimed via
-	 * unlink() on swapoff.
-	 */
-	if (cfg->discard && !out->encrypted_ephemeral)
+	if (cfg->discard)
 		flags |= SWAP_FLAG_DISCARD | SWAP_FLAG_DISCARD_ONCE;
 
 	rc = ops->do_swapon(ops->ctx, out->active_path, flags);
-	if (rc < 0) {
-		if (out->encrypted_ephemeral)
-			goto fail_dm;
+	if (rc < 0)
 		goto fail_unlink;
-	}
+	close(dirfd);
 	return 0;
 
-fail_dm:
-	if (ops->do_unwrap_dmcrypt) {
-		int urc = ops->do_unwrap_dmcrypt(ops->ctx, out->dm_name,
-						 out->loop_path);
-		if (urc < 0 && out->dm_name[0] != '\0') {
-			char dm_dev[PAGER_PATH_MAX + 64];
-			snprintf(dm_dev, sizeof(dm_dev), "%s/mapper/%s",
-				 ops_dev_root(ops), out->dm_name);
-			struct stat dm_st;
-			if (stat(dm_dev, &dm_st) == 0)
-				return rc;
-		}
-	}
 fail_fd:
 	if (fd >= 0)
 		close(fd);
 fail_unlink:
-	(void)unlink(out->backing_path);
+	(void)unlinkat(dirfd, fname, 0);
+	close(dirfd);
 	return rc;
+}
+
+static int unlink_if_owned(const char *path,
+			   uint64_t expected_dev,
+			   uint64_t expected_ino)
+{
+	if (!path || path[0] == '\0')
+		return 0;
+
+	struct stat st;
+	if (lstat(path, &st) < 0)
+		return (errno == ENOENT) ? 0 : -errno;
+	if (!S_ISREG(st.st_mode))
+		return 0;
+	if (expected_ino != 0 &&
+	    ((uint64_t)st.st_dev != expected_dev ||
+	     (uint64_t)st.st_ino != expected_ino))
+		return 0;
+	if (unlink(path) < 0 && errno != ENOENT)
+		return -errno;
+	return 0;
 }
 
 int pager_deactivate_and_remove_swapfile(const struct pager_fs_ops *ops,
@@ -1035,21 +727,13 @@ int pager_deactivate_and_remove_swapfile(const struct pager_fs_ops *ops,
 	if (rc < 0)
 		return rc;
 
-	if (f->encrypted_ephemeral && ops->do_unwrap_dmcrypt) {
-		int urc = ops->do_unwrap_dmcrypt(ops->ctx, f->dm_name, f->loop_path);
-		if (urc < 0)
-			return urc;
-	}
-
-	if (f->backing_path[0] != '\0') {
-		if (unlink(f->backing_path) < 0 && errno != ENOENT)
-			return -errno;
-	}
-	return 0;
+	return unlink_if_owned(f->backing_path, f->backing_dev, f->backing_ino);
 }
 
 static bool swap_is_active(const struct pager_swaps_snapshot *swaps,
-			   const char *path, int index)
+			   const char *path,
+			   const struct stat *candidate_st,
+			   int index)
 {
 	for (size_t i = 0; i < swaps->count; i++) {
 		if (strcmp(swaps->entries[i].path, path) == 0)
@@ -1057,17 +741,21 @@ static bool swap_is_active(const struct pager_swaps_snapshot *swaps,
 		if (swaps->entries[i].is_managed &&
 		    swaps->entries[i].managed_index == index)
 			return true;
+		if (candidate_st && swaps->entries[i].path[0] == '/') {
+			struct stat est;
+			if (stat(swaps->entries[i].path, &est) == 0 &&
+			    est.st_dev == candidate_st->st_dev &&
+			    est.st_ino == candidate_st->st_ino)
+				return true;
+		}
 	}
 	return false;
 }
 
-int pager_cleanup_orphan_swapfiles(const struct pager_fs_ops *ops,
-				   const char *swap_dir,
+int pager_cleanup_orphan_swapfiles(const char *swap_dir,
 				   const struct pager_swaps_snapshot *swaps)
 {
 	int removed = 0;
-	bool closed_dm[PAGER_MAX_SWAPFILES] = {false};
-	const char *dev_root = ops_dev_root(ops);
 
 	if (!swaps || swaps->read_failed)
 		return 0;
@@ -1076,93 +764,56 @@ int pager_cleanup_orphan_swapfiles(const struct pager_fs_ops *ops,
 	if (!pager_resolve_swap_dir(swap_dir, resolved_dir, sizeof(resolved_dir)))
 		snprintf(resolved_dir, sizeof(resolved_dir), "%s", swap_dir);
 
-	DIR *dir = opendir(resolved_dir);
-	if (!dir && errno != ENOENT)
+	int dirfd = open(resolved_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (dirfd < 0) {
+		if (errno == ENOENT)
+			return 0;
 		return -errno;
-
-	if (dir) {
-		struct dirent *de;
-		while ((de = readdir(dir)) != NULL) {
-			if (strncmp(de->d_name, "swapfile", 8) != 0 ||
-			    !isdigit((unsigned char)de->d_name[8]))
-				continue;
-			if (de->d_name[8] == '0' && de->d_name[9] != '\0')
-				continue;
-			char *end = NULL;
-			long idx = strtol(de->d_name + 8, &end, 10);
-			if (!end || *end != '\0' || idx < 0 || idx >= PAGER_MAX_SWAPFILES)
-				continue;
-
-			char full[PAGER_PATH_MAX + 280];
-			snprintf(full, sizeof(full), "%s/%s", resolved_dir, de->d_name);
-			if (swap_is_active(swaps, full, (int)idx))
-				continue;
-
-			struct stat fst;
-			if (lstat(full, &fst) != 0 || !S_ISREG(fst.st_mode))
-				continue;
-
-			/* If a stale ephemeral dm-crypt node exists for this slot, verify and close it first. */
-			char dm_dev[PAGER_PATH_MAX + 64];
-			snprintf(dm_dev, sizeof(dm_dev), "%s/mapper/aurora-swap%ld",
-				 dev_root, idx);
-			struct stat st;
-			if (stat(dm_dev, &st) == 0) {
-				if (!ops || !ops->do_unwrap_dmcrypt)
-					continue;
-				char dm_name[PAGER_NAME_MAX];
-				snprintf(dm_name, sizeof(dm_name), "aurora-swap%ld", idx);
-				if (!dm_mapping_belongs_to_pager(ops, dm_name, full))
-					continue;
-				int urc = ops->do_unwrap_dmcrypt(ops->ctx, dm_name, NULL);
-				if (urc < 0 && stat(dm_dev, &st) == 0)
-					continue;
-				closed_dm[idx] = true;
-			}
-
-			if (unlink(full) == 0)
-				removed++;
-		}
-		closedir(dir);
 	}
 
-	/*
-	 * Sweep any stale ephemeral dm-crypt mappings whose backing swapfile
-	 * was already removed (e.g. after external `swapoff -a` + restart).
-	 */
-	for (int idx = 0; idx < PAGER_MAX_SWAPFILES; idx++) {
-		if (closed_dm[idx] || swap_is_active(swaps, "", idx))
+	DIR *dir = fdopendir(dirfd);
+	if (!dir) {
+		int saved = errno;
+		close(dirfd);
+		return -saved;
+	}
+
+	struct dirent *de;
+	while ((de = readdir(dir)) != NULL) {
+		if (strncmp(de->d_name, "swapfile", 8) != 0 ||
+		    !isdigit((unsigned char)de->d_name[8]))
 			continue;
-		char dm_dev[PAGER_PATH_MAX + 64];
-		snprintf(dm_dev, sizeof(dm_dev), "%s/mapper/aurora-swap%d",
-			 dev_root, idx);
-		struct stat st;
-		if (stat(dm_dev, &st) == 0 && ops && ops->do_unwrap_dmcrypt) {
-			char dm_name[PAGER_NAME_MAX];
-			char expected_backing[PAGER_PATH_MAX + 32];
-			snprintf(dm_name, sizeof(dm_name), "aurora-swap%d", idx);
-			snprintf(expected_backing, sizeof(expected_backing),
-				 "%s/swapfile%d", resolved_dir, idx);
-			if (!dm_mapping_belongs_to_pager(ops, dm_name,
-							 expected_backing))
-				continue;
-			if (ops->do_unwrap_dmcrypt(ops->ctx, dm_name, NULL) == 0)
-				removed++;
-		}
+		if (de->d_name[8] == '0' && de->d_name[9] != '\0')
+			continue;
+		char *end = NULL;
+		long idx = strtol(de->d_name + 8, &end, 10);
+		if (!end || *end != '\0' || idx < 0 || idx >= PAGER_MAX_SWAPFILES)
+			continue;
+
+		struct stat fst;
+		if (fstatat(dirfd, de->d_name, &fst, AT_SYMLINK_NOFOLLOW) != 0 ||
+		    !S_ISREG(fst.st_mode))
+			continue;
+
+		char full[PAGER_PATH_MAX + 280];
+		snprintf(full, sizeof(full), "%s/%s", resolved_dir, de->d_name);
+		if (swap_is_active(swaps, full, &fst, (int)idx))
+			continue;
+
+		if (unlinkat(dirfd, de->d_name, 0) == 0)
+			removed++;
 	}
+	closedir(dir);
 	return removed;
 }
 
-size_t pager_adopt_active_swapfiles(const struct pager_paths *paths,
-				    const char *swap_dir,
+size_t pager_adopt_active_swapfiles(const char *swap_dir,
 				    const struct pager_swaps_snapshot *swaps,
 				    int64_t now_sec,
 				    struct pager_managed_file *files,
 				    size_t max_files)
 {
 	(void)swap_dir;
-	const char *sys_root = (paths && paths->sys_root[0] != '\0') ?
-			       paths->sys_root : "/sys";
 
 	size_t count = 0;
 	for (size_t i = 0; i < swaps->count && count < max_files; i++) {
@@ -1178,21 +829,11 @@ size_t pager_adopt_active_swapfiles(const struct pager_paths *paths,
 		f->priority = e->priority;
 		f->created_at_sec = now_sec;
 		snprintf(f->active_path, sizeof(f->active_path), "%s", e->path);
-		if (strncmp(e->path, "/dev/mapper/aurora-swap", 23) == 0) {
-			f->encrypted_ephemeral = true;
-			snprintf(f->dm_name, sizeof(f->dm_name),
-				 "aurora-swap%d", e->managed_index);
-			char backing[PAGER_PATH_MAX];
-			bool deleted = false;
-			if (resolve_dm_loop_backing_file(sys_root, f->dm_name,
-							 backing, sizeof(backing),
-							 &deleted) && !deleted) {
-				snprintf(f->backing_path, sizeof(f->backing_path),
-					 "%s", backing);
-			}
-		} else {
-			snprintf(f->backing_path, sizeof(f->backing_path),
-				 "%s", e->path);
+		snprintf(f->backing_path, sizeof(f->backing_path), "%s", e->path);
+		struct stat st;
+		if (lstat(e->path, &st) == 0 && S_ISREG(st.st_mode)) {
+			f->backing_dev = (uint64_t)st.st_dev;
+			f->backing_ino = (uint64_t)st.st_ino;
 		}
 	}
 
@@ -1209,8 +850,7 @@ size_t pager_adopt_active_swapfiles(const struct pager_paths *paths,
 	return count;
 }
 
-void pager_sync_managed_files(const struct pager_fs_ops *ops,
-			      struct pager_managed_file *files,
+void pager_sync_managed_files(struct pager_managed_file *files,
 			      size_t *file_count,
 			      const struct pager_swaps_snapshot *swaps,
 			      int shrinking_index,
@@ -1219,7 +859,6 @@ void pager_sync_managed_files(const struct pager_fs_ops *ops,
 	if (!files || !file_count || !swaps || swaps->read_failed)
 		return;
 
-	const char *dev_root = ops_dev_root(ops);
 	size_t i = 0;
 	while (i < *file_count) {
 		if (shrinking_index >= 0 && files[i].index == shrinking_index) {
@@ -1240,34 +879,12 @@ void pager_sync_managed_files(const struct pager_fs_ops *ops,
 		}
 		if (!found && !dry_run) {
 			/*
-			 * Swapfile was externally deactivated (e.g. `swapoff -a`): close
-			 * any ephemeral dm-crypt mapping and unlink the backing file so
-			 * the slot can be recreated cleanly. Never unlink if closing an
-			 * existing dm-crypt mapping fails.
+			 * Swapfile was externally deactivated (e.g. `swapoff -a`):
+			 * unlink only if device+inode still match our swapfile.
 			 */
-			if (files[i].encrypted_ephemeral && ops && ops->do_unwrap_dmcrypt) {
-				const char *dm = files[i].dm_name;
-				char fallback_dm[PAGER_NAME_MAX];
-				if (!dm || dm[0] == '\0') {
-					snprintf(fallback_dm, sizeof(fallback_dm),
-						 "aurora-swap%d", files[i].index);
-					dm = fallback_dm;
-				}
-				int urc = ops->do_unwrap_dmcrypt(ops->ctx, dm,
-								 files[i].loop_path);
-				if (urc < 0) {
-					char dm_dev[PAGER_PATH_MAX + 64];
-					snprintf(dm_dev, sizeof(dm_dev), "%s/mapper/%s",
-						 dev_root, dm);
-					struct stat st;
-					if (stat(dm_dev, &st) == 0) {
-						i++;
-						continue;
-					}
-				}
-			}
-			if (files[i].backing_path[0] != '\0')
-				(void)unlink(files[i].backing_path);
+			(void)unlink_if_owned(files[i].backing_path,
+					      files[i].backing_dev,
+					      files[i].backing_ino);
 
 			memmove(&files[i], &files[i + 1],
 				(*file_count - i - 1) * sizeof(files[0]));
@@ -1278,7 +895,8 @@ void pager_sync_managed_files(const struct pager_fs_ops *ops,
 	}
 }
 
-int pager_ensure_baseline_swapfile(const struct pager_fs_ops *ops,
+int pager_ensure_baseline_swapfile(const struct pager_paths *paths,
+				   const struct pager_fs_ops *ops,
 				   const struct pager_config *cfg,
 				   const struct pager_enc_info *enc,
 				   const struct pager_metrics *m,
@@ -1288,7 +906,7 @@ int pager_ensure_baseline_swapfile(const struct pager_fs_ops *ops,
 				   struct pager_managed_file *files,
 				   size_t *file_count)
 {
-	if (!ops || !cfg || !m || !files || !file_count)
+	if (!paths || !ops || !cfg || !m || !files || !file_count)
 		return -EINVAL;
 	if (zram_fallback_active || !pager_needs_baseline_swapfile(cfg, m, *file_count))
 		return 0;
@@ -1303,11 +921,11 @@ int pager_ensure_baseline_swapfile(const struct pager_fs_ops *ops,
 		*fs_kind_inout = fs_kind;
 	if (drc < 0)
 		return drc;
-	if (pager_fs_is_ram_backed(fs_kind))
+	if (pager_fs_is_unsupported(fs_kind))
 		return -EOPNOTSUPP;
 
 	struct pager_managed_file created;
-	int crc = pager_create_and_activate_swapfile(ops, cfg, enc, fs_kind, 0,
+	int crc = pager_create_and_activate_swapfile(paths, ops, cfg, enc, fs_kind, 0,
 						     want, m->page_size,
 						     now_sec, &created);
 	if (crc < 0)
@@ -1353,10 +971,256 @@ static int read_sys_line(const char *path, char *buf, size_t bufsz)
 	return 0;
 }
 
+#define PAGER_LOOP_MAJOR 7U
+
+static uint64_t pager_huge_encode_dev(unsigned int maj, unsigned int min)
+{
+	return ((uint64_t)(min) & 0xffULL) |
+	       (((uint64_t)(maj) & 0xfffULL) << 8) |
+	       (((uint64_t)(min) & ~0xffULL) << 12);
+}
+
+static bool is_loop_dev_node(const struct pager_paths *paths,
+			     unsigned int maj, unsigned int min)
+{
+	if (maj == PAGER_LOOP_MAJOR)
+		return true;
+
+	char p[PAGER_PATH_MAX + 128];
+	struct stat st;
+	snprintf(p, sizeof(p), "%s/dev/block/%u:%u/loop", paths->sys_root, maj, min);
+	if (stat(p, &st) == 0)
+		return true;
+
+	snprintf(p, sizeof(p), "%s/dev/block/%u:%u/uevent", paths->sys_root, maj, min);
+	FILE *fp = fopen(p, "re");
+	if (fp) {
+		char line[256];
+		while (fgets(line, sizeof(line), fp)) {
+			if (strncmp(line, "DEVNAME=loop", 12) == 0) {
+				fclose(fp);
+				return true;
+			}
+		}
+		fclose(fp);
+	}
+	return false;
+}
+
+static bool dev_has_loop_ancestry(const struct pager_paths *paths,
+				  unsigned int maj, unsigned int min,
+				  int depth)
+{
+	if (depth > 16)
+		return true;
+	if (is_loop_dev_node(paths, maj, min))
+		return true;
+
+	char p[PAGER_PATH_MAX + 128];
+	char val[128];
+	struct stat st;
+
+	snprintf(p, sizeof(p), "%s/dev/block/%u:%u/partition", paths->sys_root, maj, min);
+	if (stat(p, &st) == 0) {
+		snprintf(p, sizeof(p), "%s/dev/block/%u:%u/../dev", paths->sys_root, maj, min);
+		if (read_sys_line(p, val, sizeof(val)) != 0)
+			return true;
+		unsigned int pmaj = 0, pmin = 0;
+		if (sscanf(val, "%u:%u", &pmaj, &pmin) != 2)
+			return true;
+		if (pmaj != maj || pmin != min) {
+			if (dev_has_loop_ancestry(paths, pmaj, pmin, depth + 1))
+				return true;
+		}
+	}
+
+	snprintf(p, sizeof(p), "%s/dev/block/%u:%u/slaves", paths->sys_root, maj, min);
+	DIR *dir = opendir(p);
+	if (!dir)
+		return false;
+
+	bool has_loop = false;
+	struct dirent *de;
+	while ((de = readdir(dir)) != NULL) {
+		if (de->d_name[0] == '.')
+			continue;
+		if (strncmp(de->d_name, "loop", 4) == 0 &&
+		    isdigit((unsigned char)de->d_name[4])) {
+			has_loop = true;
+			break;
+		}
+		char devfile[PAGER_PATH_MAX + 400];
+		snprintf(devfile, sizeof(devfile), "%s/%s/dev", p, de->d_name);
+		if (read_sys_line(devfile, val, sizeof(val)) != 0) {
+			has_loop = true;
+			break;
+		}
+		unsigned int smaj = 0, smin = 0;
+		if (sscanf(val, "%u:%u", &smaj, &smin) != 2) {
+			has_loop = true;
+			break;
+		}
+		if (dev_has_loop_ancestry(paths, smaj, smin, depth + 1)) {
+			has_loop = true;
+			break;
+		}
+	}
+	closedir(dir);
+	return has_loop;
+}
+
+static bool dm_target_is_active_crypt(const char *target_type,
+				      const char *params,
+				      bool *saw_inline_inout)
+{
+	if (!target_type)
+		return false;
+	if (strcmp(target_type, "inlinecrypt") == 0) {
+		if (saw_inline_inout)
+			*saw_inline_inout = true;
+		return true;
+	}
+	if (strcmp(target_type, "crypt") != 0)
+		return false;
+
+	if (!params)
+		return false;
+	while (*params && isspace((unsigned char)*params))
+		params++;
+	if (*params == '\0')
+		return false;
+
+	char cipher[64];
+	size_t clen = 0;
+	while (params[clen] && !isspace((unsigned char)params[clen]) &&
+	       clen + 1 < sizeof(cipher)) {
+		cipher[clen] = params[clen];
+		clen++;
+	}
+	cipher[clen] = '\0';
+	if (clen == 0 ||
+	    strcasecmp(cipher, "cipher_null") == 0 ||
+	    strncasecmp(cipher, "cipher_null-", 12) == 0 ||
+	    strcasecmp(cipher, "null") == 0 ||
+	    strncasecmp(cipher, "null-", 5) == 0)
+		return false;
+	return true;
+}
+
+static bool read_dev_sectors(const struct pager_paths *paths,
+			     unsigned int maj, unsigned int min,
+			     uint64_t *sectors_out)
+{
+	char p[PAGER_PATH_MAX + 128];
+	char val[64];
+	snprintf(p, sizeof(p), "%s/dev/block/%u:%u/size", paths->sys_root, maj, min);
+	if (read_sys_line(p, val, sizeof(val)) != 0 || val[0] == '\0')
+		return false;
+	char *end = NULL;
+	errno = 0;
+	unsigned long long v = strtoull(val, &end, 10);
+	if (errno != 0 || !end || end == val || *end != '\0')
+		return false;
+	*sectors_out = (uint64_t)v;
+	return true;
+}
+
+static void refine_dm_enc_kind(const struct pager_paths *paths,
+			       unsigned int maj, unsigned int min,
+			       bool saw_inline,
+			       enum pager_enc_kind *kind_out)
+{
+	if (!kind_out)
+		return;
+	if (saw_inline) {
+		*kind_out = ENC_DM_INLINECRYPT;
+		return;
+	}
+	char p[PAGER_PATH_MAX + 128];
+	char uuid[256];
+	snprintf(p, sizeof(p), "%s/dev/block/%u:%u/dm/uuid", paths->sys_root, maj, min);
+	if (read_sys_line(p, uuid, sizeof(uuid)) == 0 &&
+	    strncasecmp(uuid, "CRYPT-LUKS2-", 12) == 0) {
+		*kind_out = ENC_LUKS2;
+		return;
+	}
+	*kind_out = ENC_DM_CRYPT;
+}
+
+/*
+ * Test-harness DM table parser (ONLY used when --root overrides dev_root away
+ * from /dev). Enforces the exact same full-coverage, active crypt/inlinecrypt,
+ * non-null-cipher rules as the live DM_TABLE_STATUS ioctl path.
+ */
+static bool mock_dm_table_is_encrypted(const struct pager_paths *paths,
+				       unsigned int maj, unsigned int min,
+				       bool have_dev_sectors,
+				       uint64_t dev_sectors,
+				       enum pager_enc_kind *kind_out)
+{
+	char p[PAGER_PATH_MAX + 128];
+	snprintf(p, sizeof(p), "%s/dev/block/%u:%u/dm/table",
+		 paths->sys_root, maj, min);
+	FILE *fp = fopen(p, "re");
+	if (!fp)
+		return false;
+
+	uint64_t expected_sector = 0;
+	uint32_t target_count = 0;
+	bool saw_inline = false;
+	char line[1024];
+
+	while (fgets(line, sizeof(line), fp)) {
+		char *s = line;
+		while (*s && isspace((unsigned char)*s))
+			s++;
+		if (*s == '\0' || *s == '#')
+			continue;
+
+		unsigned long long start = 0, len = 0;
+		char ttype[DM_MAX_TYPE_NAME];
+		int consumed = 0;
+		if (sscanf(s, "%llu %llu %15s%n", &start, &len, ttype, &consumed) != 3) {
+			fclose(fp);
+			return false;
+		}
+		if (len == 0 || (uint64_t)start != expected_sector ||
+		    (uint64_t)len > UINT64_MAX - expected_sector) {
+			fclose(fp);
+			return false;
+		}
+		const char *params = s + consumed;
+		if (!dm_target_is_active_crypt(ttype, params, &saw_inline)) {
+			fclose(fp);
+			return false;
+		}
+		expected_sector += (uint64_t)len;
+		target_count++;
+	}
+	fclose(fp);
+
+	if (target_count == 0 || expected_sector == 0)
+		return false;
+	if (have_dev_sectors && (dev_sectors == 0 || expected_sector != dev_sectors))
+		return false;
+
+	refine_dm_enc_kind(paths, maj, min, saw_inline, kind_out);
+	return true;
+}
+
 static bool dm_table_is_encrypted(const struct pager_paths *paths,
-				  const char *dm_name,
+				  unsigned int maj, unsigned int min,
 				  enum pager_enc_kind *kind_out)
 {
+	uint64_t dev_sectors = 0;
+	bool have_dev_sectors = read_dev_sectors(paths, maj, min, &dev_sectors);
+
+	if (strcmp(paths->dev_root, "/dev") != 0) {
+		return mock_dm_table_is_encrypted(paths, maj, min,
+						  have_dev_sectors, dev_sectors,
+						  kind_out);
+	}
+
 	char ctl_path[PAGER_PATH_MAX + 32];
 	snprintf(ctl_path, sizeof(ctl_path), "%s/mapper/control", paths->dev_root);
 
@@ -1364,6 +1228,7 @@ static bool dm_table_is_encrypted(const struct pager_paths *paths,
 	if (fd < 0)
 		return false;
 
+	uint64_t expected_dev = pager_huge_encode_dev(maj, min);
 	unsigned char buf[16384];
 	memset(buf, 0, sizeof(buf));
 	struct dm_ioctl *dmi = (struct dm_ioctl *)buf;
@@ -1372,43 +1237,79 @@ static bool dm_table_is_encrypted(const struct pager_paths *paths,
 	dmi->version[2] = 0;
 	dmi->data_size = sizeof(buf);
 	dmi->data_start = sizeof(*dmi);
-	if (strlen(dm_name) >= sizeof(dmi->name)) {
-		close(fd);
-		return false;
-	}
-	memcpy(dmi->name, dm_name, strlen(dm_name) + 1);
+	dmi->flags = DM_STATUS_TABLE_FLAG;
+	dmi->dev = expected_dev;
 
 	int rc = ioctl(fd, DM_TABLE_STATUS, dmi);
+	if (rc < 0) {
+		/* Fallback lookup by dm/name, then verify returned dmi->dev matches maj:min. */
+		char np[PAGER_PATH_MAX + 128];
+		char dm_name[DM_NAME_LEN];
+		snprintf(np, sizeof(np), "%s/dev/block/%u:%u/dm/name",
+			 paths->sys_root, maj, min);
+		if (read_sys_line(np, dm_name, sizeof(dm_name)) == 0 &&
+		    dm_name[0] != '\0') {
+			memset(buf, 0, sizeof(buf));
+			dmi->version[0] = DM_VERSION_MAJOR;
+			dmi->data_size = sizeof(buf);
+			dmi->data_start = sizeof(*dmi);
+			dmi->flags = DM_STATUS_TABLE_FLAG;
+			snprintf(dmi->name, sizeof(dmi->name), "%s", dm_name);
+			rc = ioctl(fd, DM_TABLE_STATUS, dmi);
+		}
+	}
 	close(fd);
-	if (rc < 0 || dmi->target_count == 0)
+	if (rc < 0 || dmi->target_count == 0 ||
+	    !(dmi->flags & DM_ACTIVE_PRESENT_FLAG) ||
+	    (dmi->flags & DM_BUFFER_FULL_FLAG) ||
+	    dmi->dev != expected_dev)
 		return false;
 
 	uint32_t limit = (dmi->data_size <= sizeof(buf)) ?
 			 dmi->data_size : (uint32_t)sizeof(buf);
 	uint32_t offset = dmi->data_start;
+	uint64_t expected_sector = 0;
 	bool saw_inline = false;
+
 	for (uint32_t i = 0; i < dmi->target_count; i++) {
 		if (offset < dmi->data_start ||
 		    offset + sizeof(struct dm_target_spec) > limit)
 			return false;
 		const struct dm_target_spec *spec =
 			(const struct dm_target_spec *)(buf + offset);
-		if (strcmp(spec->target_type, "inlinecrypt") == 0) {
-			saw_inline = true;
-		} else if (strcmp(spec->target_type, "crypt") != 0) {
+		if (spec->length == 0 ||
+		    spec->sector_start != expected_sector ||
+		    spec->length > UINT64_MAX - expected_sector)
 			return false;
+
+		uint32_t param_start = offset + (uint32_t)sizeof(struct dm_target_spec);
+		uint32_t param_end = limit;
+		if (i + 1 < dmi->target_count) {
+			if (spec->next == 0 || spec->next > limit - dmi->data_start)
+				return false;
+			uint32_t next_off = dmi->data_start + spec->next;
+			if (next_off <= param_start || next_off > limit)
+				return false;
+			param_end = next_off;
 		}
-		if (spec->next == 0)
-			break;
-		if (spec->next > limit - dmi->data_start)
+		const char *params = (const char *)(buf + param_start);
+		if (!memchr(params, '\0', param_end - param_start))
 			return false;
-		uint32_t next_off = dmi->data_start + spec->next;
-		if (next_off <= offset)
+
+		if (!dm_target_is_active_crypt(spec->target_type, params, &saw_inline))
 			return false;
-		offset = next_off;
+		expected_sector += spec->length;
+
+		if (i + 1 < dmi->target_count)
+			offset = dmi->data_start + spec->next;
 	}
-	if (kind_out)
-		*kind_out = saw_inline ? ENC_DM_INLINECRYPT : ENC_DM_CRYPT;
+
+	if (expected_sector == 0)
+		return false;
+	if (have_dev_sectors && (dev_sectors == 0 || expected_sector != dev_sectors))
+		return false;
+
+	refine_dm_enc_kind(paths, maj, min, saw_inline, kind_out);
 	return true;
 }
 
@@ -1420,40 +1321,30 @@ static bool dev_majmin_is_encrypted(const struct pager_paths *paths,
 	if (depth > 16)
 		return false;
 
+	/* Reject any block stack with loop ancestry (prevents OOM reclaim deadlocks). */
+	if (dev_has_loop_ancestry(paths, maj, min, 0))
+		return false;
+
 	char p[PAGER_PATH_MAX + 128];
 	char val[256];
 
-	/* 1. Check /sys/dev/block/<maj>:<min>/dm/uuid */
-	snprintf(p, sizeof(p), "%s/dev/block/%u:%u/dm/uuid", paths->sys_root, maj, min);
-	if (read_sys_line(p, val, sizeof(val)) == 0 && val[0] != '\0') {
-		if (strncasecmp(val, "CRYPT-LUKS2-", 12) == 0) {
-			*kind_out = ENC_LUKS2;
-			return true;
-		}
-		if (strncasecmp(val, "CRYPT-", 6) == 0) {
-			*kind_out = ENC_DM_CRYPT;
-			return true;
-		}
-		if (strncasecmp(val, "INLINECRYPT-", 12) == 0 ||
-		    strcasestr(val, "inlinecrypt") != NULL) {
-			*kind_out = ENC_DM_INLINECRYPT;
-			return true;
-		}
-	}
-
-	/* 2. Check /sys/dev/block/<maj>:<min>/dm/name via DM_TABLE_STATUS ioctl */
+	/*
+	 * 1. Inspect the active DM table directly (DM_TABLE_STATUS). Never
+	 * trust dm/uuid labels alone without verifying active crypt/inlinecrypt
+	 * target coverage across the full device.
+	 */
 	snprintf(p, sizeof(p), "%s/dev/block/%u:%u/dm/name", paths->sys_root, maj, min);
-	if (read_sys_line(p, val, sizeof(val)) == 0 && val[0] != '\0') {
+	struct stat st;
+	if (stat(p, &st) == 0) {
 		enum pager_enc_kind dm_kind = ENC_UNKNOWN;
-		if (dm_table_is_encrypted(paths, val, &dm_kind)) {
+		if (dm_table_is_encrypted(paths, maj, min, &dm_kind)) {
 			*kind_out = dm_kind;
 			return true;
 		}
 	}
 
-	/* 3. If it's a partition, check its parent block device. */
+	/* 2. If it's a partition, verify its parent block device. */
 	snprintf(p, sizeof(p), "%s/dev/block/%u:%u/partition", paths->sys_root, maj, min);
-	struct stat st;
 	if (stat(p, &st) == 0) {
 		snprintf(p, sizeof(p), "%s/dev/block/%u:%u/../dev", paths->sys_root, maj, min);
 		if (read_sys_line(p, val, sizeof(val)) == 0) {
@@ -1467,7 +1358,7 @@ static bool dev_majmin_is_encrypted(const struct pager_paths *paths,
 		}
 	}
 
-	/* 4. Check slaves/ entries — encrypted iff >=1 slave and EVERY slave is encrypted. */
+	/* 3. Check slaves/ entries — encrypted iff >=1 slave and EVERY slave is encrypted. */
 	snprintf(p, sizeof(p), "%s/dev/block/%u:%u/slaves", paths->sys_root, maj, min);
 	DIR *dir = opendir(p);
 	if (!dir)
@@ -1507,6 +1398,28 @@ static bool dev_majmin_is_encrypted(const struct pager_paths *paths,
 		*kind_out = first_kind;
 		return true;
 	}
+	return false;
+}
+
+static bool fstype_is_unsupported(const char *fstype)
+{
+	if (!fstype || fstype[0] == '\0')
+		return true;
+	if (strcmp(fstype, "overlay") == 0 ||
+	    strcmp(fstype, "overlayfs") == 0 ||
+	    strcmp(fstype, "tmpfs") == 0 ||
+	    strcmp(fstype, "ramfs") == 0 ||
+	    strcmp(fstype, "nfs") == 0 ||
+	    strcmp(fstype, "nfs4") == 0 ||
+	    strcmp(fstype, "cifs") == 0 ||
+	    strcmp(fstype, "smb3") == 0 ||
+	    strcmp(fstype, "9p") == 0 ||
+	    strcmp(fstype, "virtiofs") == 0 ||
+	    strcmp(fstype, "ecryptfs") == 0 ||
+	    strcmp(fstype, "squashfs") == 0 ||
+	    strcmp(fstype, "fuse") == 0 ||
+	    strncmp(fstype, "fuse.", 5) == 0)
+		return true;
 	return false;
 }
 
@@ -1595,13 +1508,36 @@ static bool lookup_mount_source(const struct pager_paths *paths,
 				    minor(rst.st_dev) != best_min)
 					return false;
 			} else {
-				struct statfs sfs_res, sfs_mp;
+				struct statfs sfs_res;
 				if (major(rst.st_dev) != 0 ||
 				    statfs(resolved, &sfs_res) != 0 ||
-				    sfs_res.f_type != BTRFS_SUPER_MAGIC ||
-				    statfs(best_mp, &sfs_mp) != 0 ||
-				    memcmp(&sfs_res.f_fsid, &sfs_mp.f_fsid,
-					   sizeof(sfs_res.f_fsid)) != 0)
+				    sfs_res.f_type != BTRFS_SUPER_MAGIC)
+					return false;
+				/*
+				 * Btrfs mixes the subvolume id into statfs().f_fsid;
+				 * compare the invariant filesystem UUID via
+				 * BTRFS_IOC_FS_INFO so subvolumes under an
+				 * encrypted Btrfs mount still match cleanly.
+				 */
+				int fd_res = open(resolved, O_RDONLY | O_CLOEXEC);
+				int fd_mp = open(best_mp, O_RDONLY | O_CLOEXEC);
+				if (fd_res < 0 || fd_mp < 0) {
+					if (fd_res >= 0)
+						close(fd_res);
+					if (fd_mp >= 0)
+						close(fd_mp);
+					return false;
+				}
+				struct pager_btrfs_fs_info_args fi_res, fi_mp;
+				memset(&fi_res, 0, sizeof(fi_res));
+				memset(&fi_mp, 0, sizeof(fi_mp));
+				int rc_res = ioctl(fd_res, PAGER_BTRFS_IOC_FS_INFO, &fi_res);
+				int rc_mp = ioctl(fd_mp, PAGER_BTRFS_IOC_FS_INFO, &fi_mp);
+				close(fd_res);
+				close(fd_mp);
+				if (rc_res != 0 || rc_mp != 0 ||
+				    memcmp(fi_res.fsid, fi_mp.fsid,
+					   sizeof(fi_res.fsid)) != 0)
 					return false;
 			}
 		}
@@ -1708,11 +1644,80 @@ static bool read_btrfs_member_majmin(const struct pager_paths *paths,
 	return false;
 }
 
+static int verify_btrfs_devices_dir(const struct pager_paths *paths,
+				    const char *devices_dir,
+				    uint64_t expected_devices,
+				    enum pager_enc_kind *kind_out,
+				    char *detail_out,
+				    size_t detail_sz)
+{
+	DIR *dir = opendir(devices_dir);
+	if (!dir) {
+		snprintf(detail_out, detail_sz,
+			 "btrfs sysfs devices unreadable");
+		return -1;
+	}
+
+	uint64_t member_count = 0;
+	enum pager_enc_kind first_kind = ENC_UNKNOWN;
+	struct dirent *de;
+	while ((de = readdir(dir)) != NULL) {
+		if (de->d_name[0] == '.')
+			continue;
+		unsigned int dmaj = 0, dmin = 0;
+		if (!read_btrfs_member_majmin(paths, devices_dir, de->d_name,
+					      &dmaj, &dmin)) {
+			snprintf(detail_out, detail_sz,
+				 "btrfs member %.48s device number unreadable",
+				 de->d_name);
+			closedir(dir);
+			return -1;
+		}
+		member_count++;
+		if (dev_has_loop_ancestry(paths, dmaj, dmin, 0)) {
+			snprintf(detail_out, detail_sz,
+				 "btrfs member %.48s (%u:%u) has loop ancestry",
+				 de->d_name, dmaj, dmin);
+			closedir(dir);
+			return 0;
+		}
+		enum pager_enc_kind mk = ENC_UNKNOWN;
+		if (!dev_majmin_is_encrypted(paths, dmaj, dmin, 0, &mk)) {
+			snprintf(detail_out, detail_sz,
+				 "btrfs member %.48s (%u:%u) unencrypted",
+				 de->d_name, dmaj, dmin);
+			closedir(dir);
+			return 0;
+		}
+		if (first_kind == ENC_UNKNOWN)
+			first_kind = mk;
+	}
+	closedir(dir);
+
+	if (member_count == 0 ||
+	    (expected_devices > 0 && member_count < expected_devices)) {
+		snprintf(detail_out, detail_sz,
+			 "btrfs device count mismatch (%llu/%llu verified)",
+			 (unsigned long long)member_count,
+			 (unsigned long long)expected_devices);
+		return -1;
+	}
+
+	if (kind_out)
+		*kind_out = first_kind;
+	snprintf(detail_out, detail_sz,
+		 "btrfs (%llu device%s) backed by %s",
+		 (unsigned long long)member_count,
+		 (member_count == 1) ? "" : "s",
+		 pager_enc_kind_str(first_kind));
+	return 1;
+}
+
 /*
  * Check every backing block device of a Btrfs filesystem via
  * <sys_root>/fs/btrfs/<uuid>/devices/.  Returns:
  *   1 if every member device is encrypted (*kind_out set),
- *   0 if at least one member device is unencrypted (detail_out populated),
+ *   0 if at least one member device is unencrypted or loop-backed (detail_out populated),
  *  -1 if Btrfs device membership could not be verified (caller must fail closed
  *     on live systems).
  */
@@ -1817,59 +1822,138 @@ static int check_btrfs_devices_encrypted(const struct pager_paths *paths,
 		return -1;
 	}
 
-	DIR *dir = opendir(devices_dir);
-	if (!dir) {
-		snprintf(detail_out, detail_sz,
-			 "btrfs sysfs devices unreadable");
-		return -1;
+	return verify_btrfs_devices_dir(paths, devices_dir, expected_devices,
+					kind_out, detail_out, detail_sz);
+}
+
+int pager_verify_fd_encrypted(const struct pager_paths *paths,
+			      int fd,
+			      const struct pager_fs_ops *ops,
+			      const char *path_hint,
+			      struct pager_enc_info *out)
+{
+	if (!paths || fd < 0 || !out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	out->kind = ENC_UNKNOWN;
+
+	struct stat st;
+	if (fstat(fd, &st) < 0) {
+		snprintf(out->detail, sizeof(out->detail), "fstat failed");
+		return -errno;
 	}
 
-	uint64_t member_count = 0;
-	enum pager_enc_kind first_kind = ENC_UNKNOWN;
-	struct dirent *de;
-	while ((de = readdir(dir)) != NULL) {
-		if (de->d_name[0] == '.')
-			continue;
-		unsigned int dmaj = 0, dmin = 0;
-		if (!read_btrfs_member_majmin(paths, devices_dir, de->d_name,
-					      &dmaj, &dmin)) {
-			snprintf(detail_out, detail_sz,
-				 "btrfs member %.48s device number unreadable",
-				 de->d_name);
-			closedir(dir);
-			return -1;
+	struct statfs sfs;
+	if (fstatfs(fd, &sfs) < 0) {
+		snprintf(out->detail, sizeof(out->detail), "fstatfs failed");
+		return -errno;
+	}
+
+	/*
+	 * Mock --root harness: host filesystem is tmpfs/ext4 rather than the
+	 * simulated mount, so validate via mock statfs + mock mountinfo/sysfs.
+	 */
+	if (strcmp(paths->sys_root, "/sys") != 0) {
+		if (ops && path_hint) {
+			enum pager_fs_kind mk = FS_KIND_UNKNOWN;
+			if (ops_statfs_kind(ops, path_hint, &mk) == 0 &&
+			    pager_fs_is_unsupported(mk)) {
+				out->kind = ENC_NONE;
+				out->encrypted = false;
+				snprintf(out->detail, sizeof(out->detail),
+					 "unsupported filesystem %s",
+					 pager_fs_kind_str(mk));
+				return 0;
+			}
 		}
-		member_count++;
-		enum pager_enc_kind mk = ENC_UNKNOWN;
-		if (!dev_majmin_is_encrypted(paths, dmaj, dmin, 0, &mk)) {
-			snprintf(detail_out, detail_sz,
-				 "btrfs member %.48s (%u:%u) unencrypted",
-				 de->d_name, dmaj, dmin);
-			closedir(dir);
+		if (!path_hint)
+			return -EINVAL;
+		return pager_detect_encryption(paths, path_hint, out);
+	}
+
+	enum pager_fs_kind fs_kind = pager_classify_fs_magic((unsigned long)sfs.f_type);
+	if (pager_fs_is_unsupported(fs_kind)) {
+		out->kind = ENC_NONE;
+		out->encrypted = false;
+		snprintf(out->detail, sizeof(out->detail),
+			 "unsupported filesystem %s", pager_fs_kind_str(fs_kind));
+		return 0;
+	}
+
+	if (fs_kind == FS_KIND_BTRFS) {
+		struct pager_btrfs_fs_info_args fi;
+		memset(&fi, 0, sizeof(fi));
+		if (ioctl(fd, PAGER_BTRFS_IOC_FS_INFO, &fi) < 0) {
+			snprintf(out->detail, sizeof(out->detail),
+				 "btrfs fs info ioctl failed");
+			return -errno;
+		}
+		char uuid[40];
+		format_uuid_lower(fi.fsid, uuid);
+		char devices_dir[PAGER_PATH_MAX + 96];
+		snprintf(devices_dir, sizeof(devices_dir),
+			 "%s/fs/btrfs/%s/devices", paths->sys_root, uuid);
+
+		enum pager_enc_kind btrfs_kind = ENC_UNKNOWN;
+		char btrfs_detail[128];
+		btrfs_detail[0] = '\0';
+		int brc = verify_btrfs_devices_dir(paths, devices_dir,
+						   fi.num_devices, &btrfs_kind,
+						   btrfs_detail,
+						   sizeof(btrfs_detail));
+		if (brc == 1) {
+			out->kind = btrfs_kind;
+			out->encrypted = true;
+			snprintf(out->detail, sizeof(out->detail), "%s", btrfs_detail);
 			return 0;
 		}
-		if (first_kind == ENC_UNKNOWN)
-			first_kind = mk;
+		if (brc == 0) {
+			out->kind = ENC_NONE;
+			out->encrypted = false;
+			snprintf(out->detail, sizeof(out->detail), "%s", btrfs_detail);
+			return 0;
+		}
+		out->kind = ENC_UNKNOWN;
+		out->encrypted = false;
+		snprintf(out->detail, sizeof(out->detail), "%s",
+			 btrfs_detail[0] ? btrfs_detail :
+			 "btrfs backing devices unverifiable");
+		return -EIO;
 	}
-	closedir(dir);
 
-	if (member_count == 0 ||
-	    (expected_devices > 0 && member_count < expected_devices)) {
-		snprintf(detail_out, detail_sz,
-			 "btrfs device count mismatch (%llu/%llu verified)",
-			 (unsigned long long)member_count,
-			 (unsigned long long)expected_devices);
-		return -1;
+	unsigned int maj = major(st.st_dev);
+	unsigned int min = minor(st.st_dev);
+	if (maj == 0) {
+		out->kind = ENC_NONE;
+		out->encrypted = false;
+		snprintf(out->detail, sizeof(out->detail),
+			 "non-block filesystem (dev %u:%u)", maj, min);
+		return 0;
 	}
 
-	if (kind_out)
-		*kind_out = first_kind;
-	snprintf(detail_out, detail_sz,
-		 "btrfs (%llu device%s) backed by %s",
-		 (unsigned long long)member_count,
-		 (member_count == 1) ? "" : "s",
-		 pager_enc_kind_str(first_kind));
-	return 1;
+	snprintf(out->mount_source, sizeof(out->mount_source), "block:%u:%u", maj, min);
+	if (dev_has_loop_ancestry(paths, maj, min, 0)) {
+		out->kind = ENC_NONE;
+		out->encrypted = false;
+		snprintf(out->detail, sizeof(out->detail),
+			 "block device %u:%u has loop ancestry", maj, min);
+		return 0;
+	}
+
+	enum pager_enc_kind kind = ENC_UNKNOWN;
+	if (dev_majmin_is_encrypted(paths, maj, min, 0, &kind)) {
+		out->kind = kind;
+		out->encrypted = true;
+		snprintf(out->detail, sizeof(out->detail),
+			 "block device %u:%u backed by %s", maj, min,
+			 pager_enc_kind_str(kind));
+	} else {
+		out->kind = ENC_NONE;
+		out->encrypted = false;
+		snprintf(out->detail, sizeof(out->detail),
+			 "block device %u:%u unencrypted", maj, min);
+	}
+	return 0;
 }
 
 int pager_detect_encryption(const struct pager_paths *paths,
@@ -1882,15 +1966,68 @@ int pager_detect_encryption(const struct pager_paths *paths,
 	char src[PAGER_PATH_MAX];
 	char fstype[64];
 	unsigned int mount_maj = 0, mount_min = 0;
+	bool have_mount = lookup_mount_source(paths, swap_dir, src, sizeof(src),
+					      fstype, sizeof(fstype),
+					      &mount_maj, &mount_min);
 
-	if (!lookup_mount_source(paths, swap_dir, src, sizeof(src),
-				 fstype, sizeof(fstype),
-				 &mount_maj, &mount_min)) {
+	if (strcmp(paths->sys_root, "/sys") == 0) {
+		/*
+		 * Live host: bind encryption verification directly to an opened
+		 * directory FD of swap_dir (or its deepest existing ancestor).
+		 */
+		char probe[PAGER_PATH_MAX];
+		if (!pager_resolve_swap_dir(swap_dir, probe, sizeof(probe)))
+			snprintf(probe, sizeof(probe), "%s", swap_dir);
+		while (strlen(probe) > 1) {
+			struct stat st;
+			if (stat(probe, &st) == 0 && S_ISDIR(st.st_mode))
+				break;
+			char *slash = strrchr(probe, '/');
+			if (!slash || slash == probe) {
+				snprintf(probe, sizeof(probe), "/");
+				break;
+			}
+			*slash = '\0';
+		}
+		int dfd = open(probe, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		if (dfd < 0) {
+			snprintf(out->detail, sizeof(out->detail),
+				 "cannot open swap directory ancestor");
+			return -errno;
+		}
+		int vrc = pager_verify_fd_encrypted(paths, dfd, NULL, probe, out);
+		close(dfd);
+		if (have_mount) {
+			if (fstype_is_unsupported(fstype)) {
+				out->kind = ENC_NONE;
+				out->encrypted = false;
+				snprintf(out->mount_source, sizeof(out->mount_source),
+					 "%s", src);
+				snprintf(out->detail, sizeof(out->detail),
+					 "unsupported filesystem %.24s", fstype);
+				return 0;
+			}
+			if (src[0] != '\0')
+				snprintf(out->mount_source, sizeof(out->mount_source),
+					 "%s", src);
+		}
+		return vrc;
+	}
+
+	if (!have_mount) {
 		snprintf(out->detail, sizeof(out->detail), "mountinfo lookup failed");
 		return -ENOENT;
 	}
 
 	snprintf(out->mount_source, sizeof(out->mount_source), "%s", src);
+
+	if (fstype_is_unsupported(fstype)) {
+		out->kind = ENC_NONE;
+		out->encrypted = false;
+		snprintf(out->detail, sizeof(out->detail),
+			 "unsupported filesystem %.24s", fstype);
+		return 0;
+	}
 
 	unsigned int blk_maj = mount_maj;
 	unsigned int blk_min = mount_min;
@@ -1952,6 +2089,14 @@ int pager_detect_encryption(const struct pager_paths *paths,
 		return 0;
 	}
 
+	if (dev_has_loop_ancestry(paths, blk_maj, blk_min, 0)) {
+		out->kind = ENC_NONE;
+		out->encrypted = false;
+		snprintf(out->detail, sizeof(out->detail),
+			 "%.64s (%u:%u) has loop ancestry", src, blk_maj, blk_min);
+		return 0;
+	}
+
 	enum pager_enc_kind kind = ENC_UNKNOWN;
 	if (dev_majmin_is_encrypted(paths, blk_maj, blk_min, 0, &kind)) {
 		out->kind = kind;
@@ -1981,6 +2126,52 @@ int pager_refresh_swap_target(const struct pager_paths *paths,
 	return pager_detect_encryption(paths, cfg->swap_dir, enc_out);
 }
 
+static bool zram_candidate_is_unused(const struct pager_paths *paths, int cand)
+{
+	char p[PAGER_PATH_MAX + 96];
+	char val[128];
+
+	snprintf(p, sizeof(p), "%s/block/zram%d/disksize", paths->sys_root, cand);
+	if (read_sys_line(p, val, sizeof(val)) != 0 || strcmp(val, "0") != 0)
+		return false;
+
+	/* Never touch a user-configured zram device with initstate != 0. */
+	snprintf(p, sizeof(p), "%s/block/zram%d/initstate", paths->sys_root, cand);
+	if (read_sys_line(p, val, sizeof(val)) == 0 &&
+	    val[0] != '\0' && strcmp(val, "0") != 0)
+		return false;
+
+	/* Never touch a zram device already bound to a disk backing_dev. */
+	snprintf(p, sizeof(p), "%s/block/zram%d/backing_dev", paths->sys_root, cand);
+	if (read_sys_line(p, val, sizeof(val)) == 0 &&
+	    val[0] != '\0' && strcmp(val, "none") != 0)
+		return false;
+
+	return true;
+}
+
+static int disable_and_verify_zswap(const struct pager_paths *paths)
+{
+	char zp[PAGER_PATH_MAX + 96];
+	char val[32];
+	snprintf(zp, sizeof(zp), "%s/module/zswap/parameters/enabled",
+		 paths->sys_root);
+
+	struct stat st;
+	if (stat(zp, &st) < 0)
+		return (errno == ENOENT) ? 0 : -errno;
+
+	int wrc = write_sys_str_fs(zp, "N");
+	int rrc = read_sys_line(zp, val, sizeof(val));
+	if (rrc < 0)
+		return (wrc < 0) ? wrc : rrc;
+
+	if (val[0] == 'N' || val[0] == 'n' || val[0] == '0')
+		return 0;
+
+	return (wrc < 0) ? wrc : -EIO;
+}
+
 int pager_setup_zram_fallback(const struct pager_paths *paths,
 			      const struct pager_fs_ops *ops,
 			      uint64_t size_bytes,
@@ -1997,19 +2188,16 @@ int pager_setup_zram_fallback(const struct pager_paths *paths,
 		return -EINVAL;
 
 	/*
-	 * Always allocate or reuse a non-zero zram device (/dev/zram1+) so
-	 * activating fallback swap never synthesizes dev-zram0.swap and
-	 * triggers Conflicts=dev-zram0.swap in aurora-pagerd.service.
+	 * Always allocate or reuse an unused, RAM-only non-zero zram device
+	 * (/dev/zram1+) so fallback activation never touches user-owned zram0
+	 * or synthesizes dev-zram0.swap.
 	 */
 	int zram_id = -1;
 	char p[PAGER_PATH_MAX + 96];
 	char val[64];
 
 	for (int cand = 1; cand <= 7; cand++) {
-		snprintf(p, sizeof(p), "%s/block/zram%d/disksize",
-			 paths->sys_root, cand);
-		if (read_sys_line(p, val, sizeof(val)) == 0 &&
-		    strcmp(val, "0") == 0) {
+		if (zram_candidate_is_unused(paths, cand)) {
 			zram_id = cand;
 			break;
 		}
@@ -2045,9 +2233,8 @@ int pager_setup_zram_fallback(const struct pager_paths *paths,
 	snprintf(comp_path, sizeof(comp_path), "%s/block/zram%d/comp_algorithm",
 		 paths->sys_root, zram_id);
 
-	/* Never clobber an already-configured zram device. */
-	if (read_sys_line(ds_path, val, sizeof(val)) != 0 ||
-	    strcmp(val, "0") != 0)
+	/* Never clobber an already-configured or writeback-backed zram device. */
+	if (!zram_candidate_is_unused(paths, zram_id))
 		return -EBUSY;
 
 	static const char *const algos[] = { "zstd", "lzo-rle", "lz4" };
@@ -2118,15 +2305,30 @@ int pager_activate_zram_fallback(const struct pager_paths *paths,
 	if (!paths || !ops || !m)
 		return -EINVAL;
 
-	/* Always disable zswap before/with zram to prevent double compression. */
-	char zp[PAGER_PATH_MAX + 96];
-	snprintf(zp, sizeof(zp), "%s/module/zswap/parameters/enabled",
-		 paths->sys_root);
-	(void)write_sys_str_fs(zp, "N");
+	/*
+	 * Disable zswap and verify it is actually off before activating or
+	 * accepting zram fallback so we never stack zswap over zram.
+	 */
+	int zrc = disable_and_verify_zswap(paths);
+	if (zrc < 0)
+		return zrc;
 
-	/* Idempotent if zram is already active (e.g. after service restart). */
-	if (m->swaps.has_zram)
+	/*
+	 * Only treat an already-active zram as satisfying fallback when it is
+	 * RAM-only (no disk backing_dev writeback). Never mutate or swapoff a
+	 * user-owned zram device.
+	 */
+	if (m->swaps.has_ram_only_zram) {
+		struct pager_swaps_snapshot live_swaps;
+		struct pager_zswap_metrics live_zswap;
+		if (pager_read_swaps(paths, "", &live_swaps) < 0 ||
+		    !live_swaps.has_ram_only_zram)
+			return -EIO;
+		(void)pager_read_zswap(paths, &live_zswap);
+		if (live_zswap.sysfs_present && live_zswap.enabled)
+			return -EIO;
 		return 0;
+	}
 
 	uint64_t ps = m->page_size ? m->page_size : 4096ULL;
 	if (size_bytes == 0)
@@ -2134,7 +2336,44 @@ int pager_activate_zram_fallback(const struct pager_paths *paths,
 	if (size_bytes == 0)
 		return -EINVAL;
 
-	return pager_setup_zram_fallback(paths, ops, size_bytes, ps, dev_out, dev_sz);
+	char created_dev[PAGER_PATH_MAX + 32];
+	created_dev[0] = '\0';
+	int rc = pager_setup_zram_fallback(paths, ops, size_bytes, ps,
+					   created_dev, sizeof(created_dev));
+	if (rc < 0)
+		return rc;
+
+	/*
+	 * Verify BOTH /proc/swaps (confirming an active RAM-only zram device)
+	 * and zswap disabled state before reporting fallback healthy.
+	 */
+	struct pager_swaps_snapshot post_swaps;
+	struct pager_zswap_metrics post_zswap;
+	int s_rc = pager_read_swaps(paths, "", &post_swaps);
+	(void)pager_read_zswap(paths, &post_zswap);
+	if (s_rc < 0 || !post_swaps.has_ram_only_zram ||
+	    (post_zswap.sysfs_present && post_zswap.enabled)) {
+		/*
+		 * Only reset the device if it did not become active in
+		 * /proc/swaps; never force swapoff under memory pressure.
+		 */
+		if (s_rc == 0 && !post_swaps.has_zram) {
+			const char *base = strrchr(created_dev, '/');
+			base = base ? base + 1 : created_dev;
+			if (strncmp(base, "zram", 4) == 0 &&
+			    isdigit((unsigned char)base[4])) {
+				char reset_path[PAGER_PATH_MAX + 96];
+				snprintf(reset_path, sizeof(reset_path),
+					 "%s/block/%.32s/reset", paths->sys_root, base);
+				(void)write_sys_str_fs(reset_path, "1");
+			}
+		}
+		return -EIO;
+	}
+
+	if (dev_out && dev_sz > 0)
+		snprintf(dev_out, dev_sz, "%s", created_dev);
+	return 0;
 }
 
 int pager_ensure_baseline_or_zram_fallback(const struct pager_paths *paths,
@@ -2163,7 +2402,7 @@ int pager_ensure_baseline_or_zram_fallback(const struct pager_paths *paths,
 	if (fallback_active || !pager_needs_baseline_swapfile(cfg, m, *file_count))
 		return 0;
 
-	int brc = pager_ensure_baseline_swapfile(ops, cfg, enc, m, fs_kind_inout,
+	int brc = pager_ensure_baseline_swapfile(paths, ops, cfg, enc, m, fs_kind_inout,
 						 fallback_active, now_sec,
 						 files, file_count);
 	if (brc == 1)
@@ -2174,10 +2413,10 @@ int pager_ensure_baseline_or_zram_fallback(const struct pager_paths *paths,
 		*baseline_err_out = err;
 
 	/*
-	 * Baseline swapfile creation failed despite disk-swap mode (e.g.
-	 * missing cryptsetup under encrypt_unencrypted=require, unwritable
-	 * swap_dir, or exhausted headroom). Activate fallback zram with zswap
-	 * disabled so the system never runs with zero swap.
+	 * Baseline swapfile creation failed (for example, unencrypted backing
+	 * filesystem, unwritable swap_dir, or exhausted headroom). Attempt
+	 * fallback RAM-only zram with zswap disabled; if that also fails,
+	 * return the error so the daemon surfaces an explicit degraded state.
 	 */
 	int zrc = pager_activate_zram_fallback(paths, ops, m, 0,
 					       zram_dev_out, zram_dev_sz);
