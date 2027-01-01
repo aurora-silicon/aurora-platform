@@ -272,6 +272,8 @@ class MemoryPagerTests(unittest.TestCase):
             mock = tdir / 'root'
             (mock / 'proc' / 'pressure').mkdir(parents=True)
             (mock / 'proc' / 'self').mkdir(parents=True)
+            (mock / 'proc' / 'sys' / 'kernel').mkdir(parents=True)
+            (mock / 'proc' / 'sys' / 'kernel' / 'osrelease').write_text('7.4.0-aurora30\n')
             (mock / 'sys' / 'module' / 'zswap' / 'parameters').mkdir(parents=True)
             (mock / 'sys' / 'kernel' / 'debug' / 'zswap').mkdir(parents=True)
             (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm').mkdir(parents=True)
@@ -592,6 +594,8 @@ class MemoryPagerTests(unittest.TestCase):
             mock = tdir / 'root'
             (mock / 'proc' / 'self').mkdir(parents=True)
             (mock / 'proc' / 'pressure').mkdir(parents=True)
+            (mock / 'proc' / 'sys' / 'kernel').mkdir(parents=True)
+            (mock / 'proc' / 'sys' / 'kernel' / 'osrelease').write_text('7.4.0-aurora30\n')
             (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm').mkdir(parents=True)
             (mock / 'sys' / 'dev' / 'block' / '259:1').mkdir(parents=True)
             (mock / 'run' / 'aurora-pagerd').mkdir(parents=True)
@@ -764,6 +768,8 @@ class MemoryPagerTests(unittest.TestCase):
             swap_dir = mock / 'var' / 'swap' / 'aurora-pager'
             (mock / 'proc' / 'self').mkdir(parents=True)
             (mock / 'proc' / 'pressure').mkdir(parents=True)
+            (mock / 'proc' / 'sys' / 'kernel').mkdir(parents=True)
+            (mock / 'proc' / 'sys' / 'kernel' / 'osrelease').write_text('7.4.0-aurora30\n')
             (mock / 'sys' / 'dev' / 'block' / '259:1').mkdir(parents=True)
             (mock / 'run' / 'aurora-pagerd').mkdir(parents=True)
             swap_dir.mkdir(parents=True)
@@ -831,6 +837,98 @@ class MemoryPagerTests(unittest.TestCase):
                     proc.stdout.close()
                 if proc.stderr:
                     proc.stderr.close()
+
+    def test_old_kernel_keeps_zswap_disabled_and_legacy_unencrypted_warning(self):
+        cc = _find_cc()
+        if not cc:
+            self.skipTest('C compiler (cc/gcc) is not installed')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            binary = tdir / 'aurora-pagerd'
+            subprocess.run(
+                ['make', '-s', '-C', str(PAGER_DIR), f'CC={cc}',
+                 f'BUILDDIR={tdir}', 'all'],
+                check=True,
+            )
+
+            mock = tdir / 'root'
+            swap_dir = mock / 'var' / 'swap' / 'aurora-pager'
+            (mock / 'proc' / 'self').mkdir(parents=True)
+            (mock / 'proc' / 'pressure').mkdir(parents=True)
+            (mock / 'proc' / 'sys' / 'kernel').mkdir(parents=True)
+            (mock / 'sys' / 'module' / 'zswap' / 'parameters').mkdir(parents=True)
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm').mkdir(parents=True)
+            (mock / 'run' / 'aurora-pagerd').mkdir(parents=True)
+            swap_dir.mkdir(parents=True)
+
+            # Encrypted LUKS2 root, but kernel 7.4.0-aurora29 lacks the zswap fix.
+            (mock / 'proc' / 'sys' / 'kernel' / 'osrelease').write_text('7.4.0-aurora29\n')
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'name').write_text('luks-root\n')
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'uuid').write_text('CRYPT-LUKS2-1234-root\n')
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'table').write_text(
+                '0 2097152 crypt aes-xts-plain64 00000000 0 259:2 32768\n'
+            )
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'size').write_text('2097152\n')
+            (mock / 'proc' / 'self' / 'mountinfo').write_text(
+                f'10 1 254:0 / {mock} rw,relatime - ext4 /dev/mapper/luks-root rw\n'
+            )
+            (mock / 'proc' / 'meminfo').write_text(
+                'MemTotal:        8388608 kB\n'
+                'MemFree:         4194304 kB\n'
+                'MemAvailable:    6291456 kB\n'
+                'SwapTotal:             0 kB\n'
+                'SwapFree:              0 kB\n'
+            )
+            (mock / 'proc' / 'pressure' / 'memory').write_text(
+                'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
+                'full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
+            )
+            (mock / 'proc' / 'swaps').write_text(
+                'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
+            )
+            (mock / 'proc' / 'crypto').write_text('name : wkdm\ntype : acomp\n')
+            zswap_en = mock / 'sys' / 'module' / 'zswap' / 'parameters' / 'enabled'
+            zswap_en.write_text('Y\n')
+
+            conf = tdir / 'pager.conf'
+            conf.write_text(
+                f'swap_dir = {swap_dir}\n'
+                'apply_vm_tuning = false\n'
+                'mlock_daemon = false\n'
+            )
+
+            res = subprocess.run(
+                [str(binary), 'daemon', '--root', str(mock), '--config', str(conf), '--once'],
+                capture_output=True, text=True, check=True,
+            )
+            data = json.loads(res.stdout)
+            self.assertEqual(zswap_en.read_text().strip(), 'N')
+            self.assertEqual(data['zswap']['kernel_release'], '7.4.0-aurora29')
+            self.assertFalse(data['zswap']['kernel_supported'])
+            self.assertTrue(data['zswap']['skipped_for_kernel'])
+            self.assertTrue(data['memory']['zram_fallback_needed'])
+            self.assertEqual(list(swap_dir.glob('swapfile*')), [])
+
+            # Adopted swapfile on an unencrypted root surfaces legacy_unencrypted_swap_active.
+            (mock / 'proc' / 'sys' / 'kernel' / 'osrelease').write_text('7.4.0-aurora30\n')
+            (mock / 'sys' / 'dev' / 'block' / '259:9').mkdir(parents=True)
+            (mock / 'proc' / 'self' / 'mountinfo').write_text(
+                f'11 1 259:9 / {mock} rw,relatime - ext4 /dev/nvme0n1p9 rw\n'
+            )
+            legacy_sf = swap_dir / 'swapfile0'
+            legacy_sf.write_bytes(b'\x00' * 16384)
+            (mock / 'proc' / 'swaps').write_text(
+                'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
+                f'{legacy_sf}\tfile\t\t1048576\t\t4096\t\t50\n'
+            )
+            res2 = subprocess.run(
+                [str(binary), 'daemon', '--root', str(mock), '--config', str(conf), '--once', '--dry-run'],
+                capture_output=True, text=True, check=True,
+            )
+            data2 = json.loads(res2.stdout)
+            self.assertTrue(data2['managed_swap']['legacy_unencrypted_swap_active'])
+            self.assertIn('unencrypted', res2.stderr)
 
 if __name__ == '__main__':
     unittest.main()

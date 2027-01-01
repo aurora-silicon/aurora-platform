@@ -42,6 +42,18 @@ static void write_file_str(const char *path, const char *content)
 	close(fd);
 }
 
+static void write_test_swapfile(const char *path, int idx, uint64_t page_size)
+{
+	int fd = open(path, O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600);
+	assert(fd >= 0);
+	uint64_t sz = 16ULL * page_size;
+	assert(ftruncate(fd, (off_t)sz) == 0);
+	char label[16];
+	snprintf(label, sizeof(label), "aurora-swap%d", idx);
+	assert(pager_write_swap_header(fd, sz, page_size, label) == 0);
+	close(fd);
+}
+
 static void read_file_str(const char *path, char *buf, size_t sz)
 {
 	int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -121,15 +133,24 @@ static int mock_swapon(void *vctx, const char *path, int flags)
 	if (c->fail_swapon)
 		return -EINVAL;
 	if (c->mock_swaps_file[0] != '\0') {
-		const char *base = strrchr(path, '/');
-		base = base ? base + 1 : path;
-		char listed[PAGER_PATH_MAX];
+		char resolved[PAGER_PATH_MAX];
+		const char *effective = path;
+		if (strncmp(path, "/proc/self/fd/", 14) == 0) {
+			ssize_t rl = readlink(path, resolved, sizeof(resolved) - 1);
+			if (rl > 0) {
+				resolved[rl] = '\0';
+				effective = resolved;
+			}
+		}
+		const char *base = strrchr(effective, '/');
+		base = base ? base + 1 : effective;
+		char listed[PAGER_PATH_MAX + 16];
 		const char *type = "file";
 		if (strncmp(base, "zram", 4) == 0) {
-			snprintf(listed, sizeof(listed), "/dev/%s", base);
+			snprintf(listed, sizeof(listed), "/dev/%.64s", base);
 			type = "partition";
 		} else {
-			snprintf(listed, sizeof(listed), "%s", path);
+			snprintf(listed, sizeof(listed), "%s", effective);
 		}
 		int prio = (flags & SWAP_FLAG_PRIO_MASK) >> SWAP_FLAG_PRIO_SHIFT;
 		FILE *fp = fopen(c->mock_swaps_file, "ae");
@@ -352,6 +373,7 @@ static void test_sizing_and_disk_guardrails(void)
 	memset(&m, 0, sizeof(m));
 	m.monotonic_sec = 100;
 	m.page_size = 16384;
+	m.kernel_zswap_safe = true;
 	m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
 	m.mem.mem_available_bytes = 600ULL * PAGER_MIB; /* < 15% -> WARN */
 	m.mem.swap_total_bytes = 0;
@@ -761,6 +783,7 @@ static void test_policy_growth_and_psi_zswap(void)
 	struct pager_metrics m;
 	memset(&m, 0, sizeof(m));
 	m.page_size = 16384;
+	m.kernel_zswap_safe = true;
 	m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
 	m.mem.mem_available_bytes = 5ULL * PAGER_GIB;
 	m.psi.available = true;
@@ -837,6 +860,7 @@ static void test_policy_growth_and_psi_zswap(void)
 	memset(&m, 0, sizeof(m));
 	m.monotonic_sec = 50;
 	m.page_size = 16384;
+	m.kernel_zswap_safe = true;
 	m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
 	m.mem.mem_available_bytes = 4ULL * PAGER_GIB;
 	m.zswap.enabled = true;
@@ -864,6 +888,7 @@ static void test_policy_growth_and_psi_zswap(void)
 	memset(&m, 0, sizeof(m));
 	m.monotonic_sec = 70;
 	m.page_size = 4096;
+	m.kernel_zswap_safe = true;
 	m.mem.mem_total_bytes = 32ULL * PAGER_GIB;
 	m.mem.mem_available_bytes = 16ULL * PAGER_GIB;
 	m.mem.swap_total_bytes = 32ULL * PAGER_GIB;
@@ -916,6 +941,7 @@ static void test_policy_grow_cooldown_and_critical_bypass(void)
 	pager_policy_init(&st);
 	memset(&m, 0, sizeof(m));
 	m.page_size = 16384;
+	m.kernel_zswap_safe = true;
 	m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
 	m.mem.mem_available_bytes = 1000ULL * PAGER_MIB; /* ~12.2% -> WARN */
 	m.mem.swap_total_bytes = 1ULL * PAGER_GIB;
@@ -986,6 +1012,7 @@ static void test_policy_grow_cooldown_and_critical_bypass(void)
 	pager_policy_init(&st);
 	memset(&m, 0, sizeof(m));
 	m.page_size = 16384;
+	m.kernel_zswap_safe = true;
 	m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
 	m.mem.mem_available_bytes = 3ULL * PAGER_GIB;    /* healthy 37.5% */
 	m.mem.swap_total_bytes = 1ULL * PAGER_GIB;
@@ -1056,6 +1083,7 @@ static void test_policy_hysteresis_and_oom_safe_swapoff(void)
 	struct pager_metrics m;
 	memset(&m, 0, sizeof(m));
 	m.page_size = 16384;
+	m.kernel_zswap_safe = true;
 	m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
 	m.mem.mem_available_bytes = 2ULL * PAGER_GIB;
 	m.mem.swap_total_bytes = 3ULL * PAGER_GIB;
@@ -1183,6 +1211,7 @@ static void test_tuning_wkdm_fallback_zram_and_mglru(void)
 
 	struct pager_metrics m;
 	memset(&m, 0, sizeof(m));
+	m.kernel_zswap_safe = true;
 	m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
 
 	struct pager_tuning_report rep;
@@ -1331,6 +1360,9 @@ static void test_orphan_cleanup_and_adoption(void)
 {
 	char tmp[128];
 	make_temp_dir(tmp, sizeof(tmp));
+	struct pager_paths paths;
+	pager_paths_init(&paths, tmp);
+	mkdir_tree(paths.sys_root);
 	char swap_dir[256];
 	snprintf(swap_dir, sizeof(swap_dir), "%s/swap", tmp);
 	mkdir_tree(swap_dir);
@@ -1339,8 +1371,8 @@ static void test_orphan_cleanup_and_adoption(void)
 	snprintf(f0, sizeof(f0), "%s/swapfile0", swap_dir);
 	snprintf(f1, sizeof(f1), "%s/swapfile1", swap_dir);
 	snprintf(userf, sizeof(userf), "%s/user-keep", swap_dir);
-	write_file_str(f0, "active");
-	write_file_str(f1, "orphan");
+	write_test_swapfile(f0, 0, 16384);
+	write_test_swapfile(f1, 1, 16384);
 	write_file_str(userf, "keep");
 
 	struct pager_swaps_snapshot swaps;
@@ -1353,7 +1385,7 @@ static void test_orphan_cleanup_and_adoption(void)
 	swaps.entries[0].is_managed = true;
 	swaps.entries[0].managed_index = 0;
 
-	int removed = pager_cleanup_orphan_swapfiles(swap_dir, &swaps);
+	int removed = pager_cleanup_orphan_swapfiles(&paths, swap_dir, &swaps);
 	assert(removed == 1);
 
 	struct stat st, f0_st;
@@ -1745,6 +1777,7 @@ static void test_ram_backed_fs_rejected(void)
 		memset(&m, 0, sizeof(m));
 		m.monotonic_sec = 50;
 		m.page_size = 16384;
+		m.kernel_zswap_safe = true;
 		m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
 		m.mem.mem_available_bytes = 300ULL * PAGER_MIB; /* CRITICAL */
 		m.disk.available = true;
@@ -1862,7 +1895,7 @@ static void test_detached_separate_var_mount_adoption_after_restart(void)
 	assert(swaps.entries[2].is_managed == false);
 
 	/* Orphan cleanup keeps active swapfile0; adoption picks it up cleanly. */
-	assert(pager_cleanup_orphan_swapfiles(paths.swap_dir, &swaps) == 0);
+	assert(pager_cleanup_orphan_swapfiles(&paths, paths.swap_dir, &swaps) == 0);
 	struct stat st;
 	assert(stat(f0, &st) == 0);
 
@@ -1913,6 +1946,7 @@ static void test_tight_disk_zram_fallback_policy(void)
 	/* 1. Healthy 8 GB Mac: plenty of free disk -> no zram fallback needed. */
 	memset(&m, 0, sizeof(m));
 	m.page_size = 16384;
+	m.kernel_zswap_safe = true;
 	m.mem.mem_total_bytes = ram_m2;
 	m.disk.available = true;
 	m.disk.fs_kind = FS_KIND_BTRFS;
@@ -1977,6 +2011,7 @@ static void test_tight_disk_zram_fallback_policy(void)
 	/* 7. 32 GiB Mac with tight disk (5 GiB budget < 8 GiB cap) -> 8 GiB zram. */
 	memset(&m, 0, sizeof(m));
 	m.page_size = 16384;
+	m.kernel_zswap_safe = true;
 	m.mem.mem_total_bytes = 32ULL * PAGER_GIB;
 	m.disk.available = true;
 	m.disk.fs_kind = FS_KIND_EXT4;
@@ -2080,6 +2115,7 @@ static void test_zram_fallback_setup_skips_zram0_and_disables_zswap(void)
 	cfg.apply_vm_tuning = false;
 	struct pager_metrics m;
 	memset(&m, 0, sizeof(m));
+	m.kernel_zswap_safe = true;
 	m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
 	m.swaps.has_zram = true;
 	m.zswap.enabled = true;
@@ -2152,6 +2188,7 @@ static void test_startup_baseline_swapfile_precreation(void)
 	memset(&m, 0, sizeof(m));
 	m.monotonic_sec = 100;
 	m.page_size = 16384;
+	m.kernel_zswap_safe = true;
 	m.mem.mem_total_bytes = 2ULL * PAGER_GIB;
 	m.mem.mem_available_bytes = 1500ULL * PAGER_MIB;
 	m.zswap.enabled = true;
@@ -2264,6 +2301,7 @@ static void test_shrink_floor_keeps_last_swapfile(void)
 	struct pager_metrics m;
 	memset(&m, 0, sizeof(m));
 	m.page_size = 16384;
+	m.kernel_zswap_safe = true;
 	m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
 	m.mem.mem_available_bytes = 6ULL * PAGER_GIB;
 	m.mem.swap_total_bytes = 3ULL * PAGER_GIB;
@@ -2356,7 +2394,7 @@ static void test_deletion_safety_read_failed_shrink_race_and_inode_guard(void)
 	pager_sync_managed_files(files, &file_count, &failed_swaps, -1, false);
 	assert(file_count == 1);
 	assert(stat(files[0].backing_path, &st) == 0);
-	assert(pager_cleanup_orphan_swapfiles(paths.swap_dir, &failed_swaps) == 0);
+	assert(pager_cleanup_orphan_swapfiles(&paths, paths.swap_dir, &failed_swaps) == 0);
 	assert(stat(files[0].backing_path, &st) == 0);
 
 	/* 2. Active shrink worker slot (shrinking_index == 0) is skipped by sync. */
@@ -2429,6 +2467,7 @@ static void test_detached_zram_recognized_after_service_restart(void)
 	struct pager_metrics m;
 	memset(&m, 0, sizeof(m));
 	m.page_size = 16384;
+	m.kernel_zswap_safe = true;
 	m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
 	m.mem.swap_total_bytes = swaps.zram_total_bytes;
 	m.disk.available = true;
@@ -2524,6 +2563,7 @@ static void test_baseline_failure_activates_zram_fallback(void)
 	memset(&m, 0, sizeof(m));
 	m.monotonic_sec = 100;
 	m.page_size = 16384;
+	m.kernel_zswap_safe = true;
 	m.mem.mem_total_bytes = 2ULL * PAGER_MIB;
 	m.mem.mem_available_bytes = 1ULL * PAGER_MIB;
 	m.zswap.enabled = true;
@@ -2765,8 +2805,8 @@ static void test_symlinked_swap_dir_tracking_and_ramfs_check(void)
 	char live_file[384], orphan_file[384];
 	snprintf(live_file, sizeof(live_file), "%s/swapfile0", real_dir);
 	snprintf(orphan_file, sizeof(orphan_file), "%s/swapfile1", real_dir);
-	write_file_str(live_file, "live");
-	write_file_str(orphan_file, "orphan");
+	write_test_swapfile(live_file, 0, 16384);
+	write_test_swapfile(orphan_file, 1, 16384);
 
 	char swaps_path[PAGER_PATH_MAX + 32];
 	char swaps_body[1024];
@@ -2784,7 +2824,7 @@ static void test_symlinked_swap_dir_tracking_and_ramfs_check(void)
 	assert(swaps.entries[0].managed_index == 0);
 
 	/* Orphan sweep must delete swapfile1 only and preserve active swapfile0. */
-	assert(pager_cleanup_orphan_swapfiles(link_dir, &swaps) == 1);
+	assert(pager_cleanup_orphan_swapfiles(&paths, link_dir, &swaps) == 1);
 	struct stat st;
 	assert(stat(live_file, &st) == 0);
 	assert(stat(orphan_file, &st) < 0 && errno == ENOENT);
@@ -2864,12 +2904,22 @@ static void test_create_swapfile_preserves_non_regular_entries(void)
 	read_file_str(target_file, buf, sizeof(buf));
 	assert(strcmp(buf, "important-data") == 0);
 
-	/* Ordinary stale regular file at slot 3 is replaced cleanly. */
+	/* Foreign regular file at slot 3 MUST be refused (-EEXIST) and preserved! */
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
+						  FS_KIND_EXT4, 3,
+						  1ULL * PAGER_MIB, 16384,
+						  100, &out) == -EEXIST);
+	read_file_str(reg3, buf, sizeof(buf));
+	assert(strcmp(buf, "stale-regular-file") == 0);
+
+	/* Genuine stale aurora-swap3 SWAPSPACE2 regular file is replaced cleanly. */
+	write_test_swapfile(reg3, 3, 16384);
 	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
 						  FS_KIND_EXT4, 3,
 						  1ULL * PAGER_MIB, 16384,
 						  100, &out) == 0);
 	assert(ctx.swapon_calls == 1);
+	assert(strncmp(ctx.last_swapon_path, "/proc/self/fd/", 14) == 0);
 	assert(pager_deactivate_and_remove_swapfile(&ops, &out) == 0);
 
 	rm_rf_temp(tmp);
@@ -3175,6 +3225,7 @@ static void test_readonly_disk_and_disk_full_zram_fallback(void)
 	struct pager_metrics m;
 	memset(&m, 0, sizeof(m));
 	m.page_size = 16384;
+	m.kernel_zswap_safe = true;
 	m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
 	m.mem.mem_available_bytes = 4ULL * PAGER_GIB;
 	m.disk.available = true;
@@ -3265,6 +3316,539 @@ static void test_probed_btrfs_sets_nocow_and_swapon_failure_cleans_up(void)
 	rm_rf_temp(tmp);
 }
 
+static void test_kernel_zswap_version_gate_and_fallback(void)
+{
+	/* Strict version gate matrix for bf48a9b4fc64 (>= 7.4.0-aurora30 or >= 7.5). */
+	assert(pager_kernel_supports_zswap(NULL) == false);
+	assert(pager_kernel_supports_zswap("") == false);
+	assert(pager_kernel_supports_zswap("not-a-kernel") == false);
+	assert(pager_kernel_supports_zswap("6.19.0-aurora99") == false);
+	assert(pager_kernel_supports_zswap("7.3.11-aurora50") == false);
+	assert(pager_kernel_supports_zswap("7.4.0") == false);
+	assert(pager_kernel_supports_zswap("7.4.0-rc7") == false);
+	assert(pager_kernel_supports_zswap("7.4.0-aurora0") == false);
+	assert(pager_kernel_supports_zswap("7.4.0-aurora29") == false);
+	assert(pager_kernel_supports_zswap("7.4.0-aurora29.fc44.aarch64") == false);
+	assert(pager_kernel_supports_zswap("7.4.0-aurora30foo") == false);
+	assert(pager_kernel_supports_zswap("7.4.0-aurora-nightly") == false);
+	assert(pager_kernel_supports_zswap("7.4.1") == false);
+
+	assert(pager_kernel_supports_zswap("7.4.0-aurora30") == true);
+	assert(pager_kernel_supports_zswap("7.4.0-aurora30.fc44.aarch64") == true);
+	assert(pager_kernel_supports_zswap("7.4.0-aurora30-1-ARCH") == true);
+	assert(pager_kernel_supports_zswap("7.4.0-aurora31+dirty") == true);
+	assert(pager_kernel_supports_zswap("7.4.1-aurora1") == true);
+	assert(pager_kernel_supports_zswap("7.5.0") == true);
+	assert(pager_kernel_supports_zswap("7.5.0-rc1") == true);
+	assert(pager_kernel_supports_zswap("8.0.0") == true);
+
+	/* Mock root without osrelease fails closed; old osrelease keeps zswap off. */
+	char tmp[128];
+	make_temp_dir(tmp, sizeof(tmp));
+	struct pager_paths paths;
+	pager_paths_init(&paths, tmp);
+
+	char p[PAGER_PATH_MAX + 128];
+	snprintf(p, sizeof(p), "%s/sys/kernel", paths.proc_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/module/zswap/parameters", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/module/zswap/parameters/enabled", paths.sys_root);
+	write_file_str(p, "Y\n");
+	snprintf(p, sizeof(p), "%s/crypto", paths.proc_root);
+	write_file_str(p, "name : wkdm\ntype : acomp\n");
+
+	char rel[128];
+	assert(pager_read_kernel_release(&paths, rel, sizeof(rel)) < 0);
+
+	snprintf(p, sizeof(p), "%s/sys/kernel/osrelease", paths.proc_root);
+	write_file_str(p, "7.4.0-aurora29\n");
+	assert(pager_read_kernel_release(&paths, rel, sizeof(rel)) == 0);
+	assert(strcmp(rel, "7.4.0-aurora29") == 0);
+	assert(pager_kernel_supports_zswap(rel) == false);
+
+	struct pager_config cfg;
+	pager_config_defaults(&cfg);
+	cfg.apply_vm_tuning = false;
+
+	struct pager_metrics m;
+	memset(&m, 0, sizeof(m));
+	m.page_size = 16384;
+	m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
+	m.mem.mem_available_bytes = 256ULL * PAGER_MIB;
+	m.disk.available = true;
+	m.disk.fs_kind = FS_KIND_EXT4;
+	m.disk.total_bytes = 100ULL * PAGER_GIB;
+	m.disk.avail_bytes = 60ULL * PAGER_GIB;
+	m.zswap.sysfs_present = true;
+	m.zswap.enabled = true;
+	snprintf(m.kernel_release, sizeof(m.kernel_release), "%s", rel);
+	m.kernel_zswap_safe = false;
+
+	/* Both ZSWAP_MODE_AUTO and ZSWAP_MODE_ENABLE must refuse zswap on old kernel. */
+	struct pager_tuning_report rep;
+	for (int mode = 0; mode < 2; mode++) {
+		cfg.zswap_mode = (mode == 0) ? ZSWAP_MODE_AUTO : ZSWAP_MODE_ENABLE;
+		snprintf(p, sizeof(p), "%s/module/zswap/parameters/enabled", paths.sys_root);
+		write_file_str(p, "Y\n");
+		assert(pager_apply_tuning(&paths, &cfg, &m, &rep) == 0);
+		assert(rep.zswap_skipped_for_kernel == true);
+		assert(rep.zswap_configured == false);
+		char val[16];
+		read_file_str(p, val, sizeof(val));
+		assert(strcmp(val, "N") == 0);
+	}
+
+	/* Old kernel stays on RAM-only zram and does not create disk swapfiles. */
+	cfg.zswap_mode = ZSWAP_MODE_AUTO;
+	uint64_t zram_sz = 0;
+	assert(pager_kernel_blocks_zswap(&cfg, &m) == true);
+	assert(pager_needs_zram_fallback(&cfg, &m, 0, &zram_sz) == true);
+	assert(zram_sz == 8ULL * PAGER_GIB);
+	assert(pager_needs_baseline_swapfile(&cfg, &m, 0) == false);
+
+	struct pager_policy_state pol;
+	pager_policy_init(&pol);
+	struct pager_action act;
+	m.monotonic_sec = 50;
+	pager_policy_evaluate(&pol, &cfg, &m, NULL, 0, false, &act);
+	assert(act.kind == ACTION_NONE);
+
+	/* Fixed kernel 7.4.0-aurora30 enables zswap cleanly. */
+	snprintf(p, sizeof(p), "%s/sys/kernel/osrelease", paths.proc_root);
+	write_file_str(p, "7.4.0-aurora30\n");
+	assert(pager_read_kernel_release(&paths, rel, sizeof(rel)) == 0);
+	assert(pager_kernel_supports_zswap(rel) == true);
+	m.kernel_zswap_safe = true;
+	m.zswap.enabled = false;
+	assert(pager_apply_tuning(&paths, &cfg, &m, &rep) == 0);
+	assert(rep.zswap_skipped_for_kernel == false);
+	assert(rep.zswap_configured == true);
+	char val[16];
+	snprintf(p, sizeof(p), "%s/module/zswap/parameters/enabled", paths.sys_root);
+	read_file_str(p, val, sizeof(val));
+	assert(strcmp(val, "Y") == 0);
+
+	rm_rf_temp(tmp);
+}
+
+static void test_zswap_enable_mode_still_respects_zram(void)
+{
+	char tmp[128];
+	make_temp_dir(tmp, sizeof(tmp));
+	struct pager_paths paths;
+	pager_paths_init(&paths, tmp);
+
+	char p[PAGER_PATH_MAX + 128];
+	snprintf(p, sizeof(p), "%s/module/zswap/parameters", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/module/zswap/parameters/enabled", paths.sys_root);
+	write_file_str(p, "Y\n");
+	snprintf(p, sizeof(p), "%s/crypto", paths.proc_root);
+	mkdir_tree(paths.proc_root);
+	write_file_str(p, "name : wkdm\ntype : acomp\n");
+
+	struct pager_config cfg;
+	pager_config_defaults(&cfg);
+	cfg.zswap_mode = ZSWAP_MODE_ENABLE;
+	cfg.apply_vm_tuning = false;
+
+	struct pager_metrics m;
+	memset(&m, 0, sizeof(m));
+	m.kernel_zswap_safe = true;
+	m.mem.mem_total_bytes = 8ULL * PAGER_GIB;
+	m.swaps.has_zram = true;
+	m.zswap.enabled = true;
+
+	struct pager_tuning_report rep;
+	assert(pager_apply_tuning(&paths, &cfg, &m, &rep) == 0);
+	assert(rep.zswap_skipped_for_zram == true);
+	assert(rep.zswap_configured == false);
+	char val[16];
+	snprintf(p, sizeof(p), "%s/module/zswap/parameters/enabled", paths.sys_root);
+	read_file_str(p, val, sizeof(val));
+	assert(strcmp(val, "N") == 0);
+
+	rm_rf_temp(tmp);
+}
+
+static void test_dm_cipher_allowlist(void)
+{
+	/* Accepted classic ciphers */
+	assert(pager_dm_cipher_is_allowed("aes-xts-plain64") == true);
+	assert(pager_dm_cipher_is_allowed("aes-cbc-essiv:sha256") == true);
+	assert(pager_dm_cipher_is_allowed("serpent-xts-plain64") == true);
+	assert(pager_dm_cipher_is_allowed("twofish-xts-plain64") == true);
+	assert(pager_dm_cipher_is_allowed("camellia-xts-plain64") == true);
+	assert(pager_dm_cipher_is_allowed("sm4-xts-plain64") == true);
+	assert(pager_dm_cipher_is_allowed("xchacha12,aes-adiantum-plain64") == true);
+	assert(pager_dm_cipher_is_allowed("xchacha20,aes-adiantum-plain64") == true);
+
+	/* Accepted crypto-API (capi:) ciphers */
+	assert(pager_dm_cipher_is_allowed("capi:xts(aes)-plain64") == true);
+	assert(pager_dm_cipher_is_allowed("capi:cbc(aes)-essiv:sha256") == true);
+	assert(pager_dm_cipher_is_allowed("capi:adiantum(xchacha12,aes)-plain64") == true);
+	assert(pager_dm_cipher_is_allowed("capi:adiantum(xchacha20,aes,nhpoly1305)-plain64") == true);
+	assert(pager_dm_cipher_is_allowed("capi:gcm(aes)-random") == true);
+	assert(pager_dm_cipher_is_allowed("capi:rfc7539(chacha20,poly1305)-random") == true);
+	assert(pager_dm_cipher_is_allowed("capi:rfc4106(gcm(aes))-random") == true);
+	assert(pager_dm_cipher_is_allowed("capi:essiv(cbc(aes),sha256)-plain64") == true);
+	assert(pager_dm_cipher_is_allowed("capi:authenc(hmac(sha256),xts(aes))-random") == true);
+	assert(pager_dm_cipher_is_allowed("capi:authenc(hmac(sha256),cbc(aes))-random") == true);
+	assert(pager_dm_cipher_is_allowed("capi:aegis128-random") == true);
+
+	/* Rejected null, ECB, nested null, and unknown ciphers */
+	assert(pager_dm_cipher_is_allowed(NULL) == false);
+	assert(pager_dm_cipher_is_allowed("") == false);
+	assert(pager_dm_cipher_is_allowed("cipher_null") == false);
+	assert(pager_dm_cipher_is_allowed("cipher_null-ecb") == false);
+	assert(pager_dm_cipher_is_allowed("null") == false);
+	assert(pager_dm_cipher_is_allowed("null-xts-plain64") == false);
+	assert(pager_dm_cipher_is_allowed("aes-ecb-plain64") == false);
+	assert(pager_dm_cipher_is_allowed("capi:ecb(cipher_null)-plain64") == false);
+	assert(pager_dm_cipher_is_allowed("capi:xts(cipher_null)-plain64") == false);
+	assert(pager_dm_cipher_is_allowed("capi:cbc(null)-plain64") == false);
+	assert(pager_dm_cipher_is_allowed("capi:ecb(aes)-plain64") == false);
+	assert(pager_dm_cipher_is_allowed("capi:authenc(hmac(sha256),ecb(cipher_null))-random") == false);
+	assert(pager_dm_cipher_is_allowed("capi:authenc(hmac(sha256),xts(cipher_null))-random") == false);
+	assert(pager_dm_cipher_is_allowed("capi:essiv(ecb(cipher_null),sha256)-plain64") == false);
+	assert(pager_dm_cipher_is_allowed("capi:xts(aes)-") == false);
+	assert(pager_dm_cipher_is_allowed("unknown-xts-plain64") == false);
+}
+
+static void test_unlink_if_owned_zero_ino_and_dir_permissions(void)
+{
+	char tmp[128];
+	make_temp_dir(tmp, sizeof(tmp));
+
+	struct pager_paths paths;
+	pager_paths_init(&paths, tmp);
+	mkdir_tree(paths.swap_dir);
+	setup_mock_luks2_mount(&paths, tmp, "ext4");
+
+	struct pager_config cfg;
+	pager_config_defaults(&cfg);
+	snprintf(cfg.swap_dir, sizeof(cfg.swap_dir), "%s", paths.swap_dir);
+
+	struct pager_enc_info enc_yes;
+	assert(pager_detect_encryption(&paths, cfg.swap_dir, &enc_yes) == 0);
+	assert(enc_yes.encrypted == true);
+
+	struct pager_fs_ops ops;
+	struct mock_fs_ctx ctx;
+	init_mock_ops(&ops, &ctx);
+
+	/* 1. unlink_if_owned via deactivate/sync with backing_ino == 0 must preserve file. */
+	char target[PAGER_PATH_MAX];
+	int tn = snprintf(target, sizeof(target), "%s/swapfile0", paths.swap_dir);
+	assert(tn > 0 && (size_t)tn < sizeof(target));
+	write_file_str(target, "preserve-when-ino-zero");
+
+	struct pager_managed_file f;
+	memset(&f, 0, sizeof(f));
+	f.index = 0;
+	snprintf(f.active_path, sizeof(f.active_path), "%s", target);
+	snprintf(f.backing_path, sizeof(f.backing_path), "%s", target);
+	f.backing_dev = 0;
+	f.backing_ino = 0;
+
+	assert(pager_deactivate_and_remove_swapfile(&ops, &f) == 0);
+	struct stat st;
+	assert(stat(target, &st) == 0);
+
+	/* 2. Group-writable or world-writable swap_dir MUST be refused (-EPERM). */
+	assert(chmod(paths.swap_dir, 0770) == 0);
+	enum pager_fs_kind fk = FS_KIND_EXT4;
+	assert(pager_ensure_swap_dir(&ops, paths.swap_dir, &fk) == -EPERM);
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
+						  FS_KIND_EXT4, 1,
+						  1ULL * PAGER_MIB, 16384,
+						  100, &f) == -EPERM);
+	struct pager_swaps_snapshot empty_swaps;
+	memset(&empty_swaps, 0, sizeof(empty_swaps));
+	assert(pager_cleanup_orphan_swapfiles(&paths, paths.swap_dir, &empty_swaps) == -EPERM);
+
+	assert(chmod(paths.swap_dir, 0707) == 0);
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
+						  FS_KIND_EXT4, 1,
+						  1ULL * PAGER_MIB, 16384,
+						  100, &f) == -EPERM);
+
+	/* 3. Tightened 0700 swap_dir succeeds and activates via /proc/self/fd/<n>. */
+	assert(chmod(paths.swap_dir, 0700) == 0);
+	assert(pager_create_and_activate_swapfile(&paths, &ops, &cfg, &enc_yes,
+						  FS_KIND_EXT4, 1,
+						  1ULL * PAGER_MIB, 16384,
+						  100, &f) == 0);
+	assert(strncmp(ctx.last_swapon_path, "/proc/self/fd/", 14) == 0);
+	assert(pager_deactivate_and_remove_swapfile(&ops, &f) == 0);
+
+	rm_rf_temp(tmp);
+}
+
+static void test_orphan_sweep_header_and_loop_protection(void)
+{
+	char tmp[128];
+	make_temp_dir(tmp, sizeof(tmp));
+
+	struct pager_paths paths;
+	pager_paths_init(&paths, tmp);
+	mkdir_tree(paths.swap_dir);
+	mkdir_tree(paths.sys_root);
+
+	/* swapfile0: ordinary non-swap file -> MUST be preserved. */
+	char f0[PAGER_PATH_MAX + 32];
+	snprintf(f0, sizeof(f0), "%s/swapfile0", paths.swap_dir);
+	write_file_str(f0, "not-a-swapfile-user-data");
+
+	/* swapfile1: genuine SWAPSPACE2 with wrong index label -> MUST be preserved. */
+	char f1[PAGER_PATH_MAX + 32];
+	snprintf(f1, sizeof(f1), "%s/swapfile1", paths.swap_dir);
+	write_test_swapfile(f1, 2, 16384);
+
+	/* swapfile2: genuine orphan aurora-swap2 -> MUST be removed. */
+	char f2[PAGER_PATH_MAX + 32];
+	snprintf(f2, sizeof(f2), "%s/swapfile2", paths.swap_dir);
+	write_test_swapfile(f2, 2, 16384);
+
+	/* swapfile3: genuine aurora-swap3 attached to loop0 -> MUST be preserved! */
+	char f3[PAGER_PATH_MAX + 32];
+	snprintf(f3, sizeof(f3), "%s/swapfile3", paths.swap_dir);
+	write_test_swapfile(f3, 3, 16384);
+	char lp[PAGER_PATH_MAX + 128];
+	snprintf(lp, sizeof(lp), "%s/block/loop0/loop", paths.sys_root);
+	mkdir_tree(lp);
+	snprintf(lp, sizeof(lp), "%s/block/loop0/loop/backing_file", paths.sys_root);
+	write_file_str(lp, f3);
+
+	struct pager_swaps_snapshot empty_swaps;
+	memset(&empty_swaps, 0, sizeof(empty_swaps));
+
+	assert(pager_cleanup_orphan_swapfiles(&paths, paths.swap_dir, &empty_swaps) == 1);
+
+	struct stat st;
+	assert(stat(f0, &st) == 0);
+	assert(stat(f1, &st) == 0);
+	assert(stat(f2, &st) < 0 && errno == ENOENT);
+	assert(stat(f3, &st) == 0);
+
+	/* Also verify pager_swaps_have_legacy_loop detects dm-crypt over loop0. */
+	create_mock_dm_dev(paths.sys_root, 254, 9, "legacy-loop-crypt",
+			   "CRYPT-PLAIN-legacy",
+			   "0 2097152 crypt aes-xts-plain64 0000 0 7:0 0\n",
+			   "2097152");
+	snprintf(lp, sizeof(lp), "%s/dev/block/7:0/loop", paths.sys_root);
+	mkdir_tree(lp);
+	snprintf(lp, sizeof(lp), "%s/dev/block/254:9/slaves/loop0", paths.sys_root);
+	mkdir_tree(lp);
+	snprintf(lp, sizeof(lp), "%s/dev/block/254:9/slaves/loop0/dev", paths.sys_root);
+	write_file_str(lp, "7:0\n");
+
+	struct pager_swaps_snapshot legacy_swaps;
+	memset(&legacy_swaps, 0, sizeof(legacy_swaps));
+	legacy_swaps.count = 1;
+	snprintf(legacy_swaps.entries[0].path, sizeof(legacy_swaps.entries[0].path),
+		 "/dev/mapper/legacy-loop-crypt");
+	snprintf(legacy_swaps.entries[0].type, sizeof(legacy_swaps.entries[0].type),
+		 "partition");
+	assert(pager_swaps_have_legacy_loop(&paths, &legacy_swaps) == true);
+
+	rm_rf_temp(tmp);
+}
+
+static void test_dm_fail_closed_size_suspended_and_unreadable_slaves(void)
+{
+	char tmp[128];
+	make_temp_dir(tmp, sizeof(tmp));
+
+	struct pager_paths paths;
+	pager_paths_init(&paths, tmp);
+	mkdir_tree(paths.swap_dir);
+	char p[PAGER_PATH_MAX + 160];
+	snprintf(p, sizeof(p), "%s/self", paths.proc_root);
+	mkdir_tree(p);
+
+	char mi[1024];
+	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
+	snprintf(mi, sizeof(mi),
+		 "29 1 254:5 / %s rw,relatime - ext4 /dev/mapper/aurora-dm5 rw\n",
+		 tmp);
+	write_file_str(p, mi);
+
+	/* 1. Missing size file MUST fail closed. */
+	create_mock_dm_dev(paths.sys_root, 254, 5, "aurora-dm5",
+			   "CRYPT-LUKS2-nosize",
+			   "0 2097152 crypt aes-xts-plain64 0000 0 259:2 0\n",
+			   NULL);
+	struct pager_enc_info enc;
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == false);
+
+	/* 2. Zero size file MUST fail closed. */
+	create_mock_dm_dev(paths.sys_root, 254, 5, "aurora-dm5",
+			   "CRYPT-LUKS2-zerosize",
+			   "0 2097152 crypt aes-xts-plain64 0000 0 259:2 0\n",
+			   "0");
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == false);
+
+	/* 3. Valid size passes when dm/suspended is 0. */
+	create_mock_dm_dev(paths.sys_root, 254, 5, "aurora-dm5",
+			   "CRYPT-LUKS2-valid",
+			   "0 2097152 crypt aes-xts-plain64 0000 0 259:2 0\n",
+			   "2097152");
+	snprintf(p, sizeof(p), "%s/dev/block/254:5/dm/suspended", paths.sys_root);
+	write_file_str(p, "0\n");
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == true);
+
+	/* 4. dm/suspended == 1 MUST fail closed. */
+	write_file_str(p, "1\n");
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == false);
+	write_file_str(p, "0\n");
+
+	/* 5. capi:ecb(cipher_null)-plain64 MUST fail closed. */
+	create_mock_dm_dev(paths.sys_root, 254, 5, "aurora-dm5",
+			   "CRYPT-LUKS2-nullcapi",
+			   "0 2097152 crypt capi:ecb(cipher_null)-plain64 0000 0 259:2 0\n",
+			   "2097152");
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == false);
+
+	/* 6. Unreadable slaves/ directory (EACCES) MUST fail closed (non-root test). */
+	if (geteuid() != 0) {
+		create_mock_dm_dev(paths.sys_root, 254, 5, "aurora-dm5",
+				   "CRYPT-LUKS2-valid2",
+				   "0 2097152 crypt aes-xts-plain64 0000 0 259:2 0\n",
+				   "2097152");
+		snprintf(p, sizeof(p), "%s/dev/block/254:5/slaves", paths.sys_root);
+		mkdir_tree(p);
+		assert(chmod(p, 0000) == 0);
+		assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+		assert(enc.encrypted == false);
+		assert(chmod(p, 0755) == 0);
+	}
+
+	rm_rf_temp(tmp);
+}
+
+static void test_zram_unreadable_backing_dev_fails_closed(void)
+{
+	if (geteuid() == 0)
+		return;
+
+	char tmp[128];
+	make_temp_dir(tmp, sizeof(tmp));
+
+	struct pager_paths paths;
+	pager_paths_init(&paths, tmp);
+	mkdir_tree(paths.proc_root);
+	char p[PAGER_PATH_MAX + 128];
+	snprintf(p, sizeof(p), "%s/block/zram1", paths.sys_root);
+	mkdir_tree(p);
+	snprintf(p, sizeof(p), "%s/block/zram1/disksize", paths.sys_root);
+	write_file_str(p, "0\n");
+	snprintf(p, sizeof(p), "%s/block/zram1/backing_dev", paths.sys_root);
+	write_file_str(p, "none\n");
+	assert(chmod(p, 0000) == 0);
+
+	/* 1. pager_read_swaps must NOT treat zram1 with unreadable backing_dev as RAM-only. */
+	char sw[PAGER_PATH_MAX + 32];
+	snprintf(sw, sizeof(sw), "%s/swaps", paths.proc_root);
+	write_file_str(sw,
+		"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+		"/dev/zram1\tpartition\t4194304\t\t0\t\t100\n");
+	struct pager_swaps_snapshot swaps;
+	assert(pager_read_swaps(&paths, paths.swap_dir, &swaps) == 0);
+	assert(swaps.has_zram == true);
+	assert(swaps.has_zram_writeback == true);
+	assert(swaps.has_ram_only_zram == false);
+
+	/* 2. pager_setup_zram_fallback must NOT claim zram1 when backing_dev is unreadable. */
+	struct pager_fs_ops ops;
+	struct mock_fs_ctx ctx;
+	init_mock_ops(&ops, &ctx);
+	char dev_out[PAGER_PATH_MAX + 32];
+	assert(pager_setup_zram_fallback(&paths, &ops, 2ULL * PAGER_MIB, 16384,
+					 dev_out, sizeof(dev_out)) == -ENOENT);
+
+	assert(chmod(p, 0644) == 0);
+	rm_rf_temp(tmp);
+}
+
+static void test_detached_var_decoy_collision_resolution(void)
+{
+	char tmp[128];
+	make_temp_dir(tmp, sizeof(tmp));
+
+	struct pager_paths paths;
+	pager_paths_init(&paths, tmp);
+	char p[PAGER_PATH_MAX + 128];
+	snprintf(p, sizeof(p), "%s/self", paths.proc_root);
+	mkdir_tree(p);
+
+	/* Separate mountpoint <tmp>/mnt_var with swap_dir <tmp>/mnt_var/swap/aurora-pager */
+	char mnt_var[256], swap_dir[320], real_f0[384];
+	snprintf(mnt_var, sizeof(mnt_var), "%s/mnt_var", tmp);
+	snprintf(swap_dir, sizeof(swap_dir), "%s/swap/aurora-pager", mnt_var);
+	mkdir_tree(swap_dir);
+	snprintf(real_f0, sizeof(real_f0), "%s/swapfile0", swap_dir);
+	write_test_swapfile(real_f0, 0, 16384);
+
+	/* Create a non-swap decoy at the shortened relative path <tmp>/decoy_root/... */
+	char decoy_dir[320], decoy_f0[384];
+	snprintf(decoy_dir, sizeof(decoy_dir), "%s/decoy/swap/aurora-pager", tmp);
+	mkdir_tree(decoy_dir);
+	snprintf(decoy_f0, sizeof(decoy_f0), "%s/swapfile0", decoy_dir);
+	write_file_str(decoy_f0, "foreign-decoy-not-swap");
+
+	/* Mountinfo mounts mnt_var at <tmp>/mnt_var while /proc/swaps lists decoy_f0?
+	 * Better: use a nested mountpoint where stripped path equals decoy_f0:
+	 * mountpoint = <tmp>/mnt_var, stripped path = <decoy_f0> is outside; instead
+	 * test mountpoint = <tmp>/var and stripped path = /swap/aurora-pager/swapfile0
+	 * when only real_f0 exists vs when candidate has swap header and decoy exists at
+	 * candidate's stripped path under a subdirectory mount.
+	 */
+	char sub_mnt[192], sub_swap[544], sub_real[576];
+	snprintf(sub_mnt, sizeof(sub_mnt), "%s/prefix", tmp);
+	snprintf(sub_swap, sizeof(sub_swap), "%s%s", sub_mnt, decoy_dir);
+	mkdir_tree(sub_swap);
+	snprintf(sub_real, sizeof(sub_real), "%s/swapfile0", sub_swap);
+	write_test_swapfile(sub_real, 0, 16384);
+
+	char mi[1024];
+	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
+	snprintf(mi, sizeof(mi),
+		 "29 1 254:0 / / rw,relatime - ext4 /dev/mapper/root rw\n"
+		 "45 29 254:1 / %s rw,relatime - ext4 /dev/mapper/var rw\n",
+		 sub_mnt);
+	write_file_str(p, mi);
+
+	char sw[1024];
+	snprintf(p, sizeof(p), "%s/swaps", paths.proc_root);
+	snprintf(sw, sizeof(sw),
+		 "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+		 "%s\tfile\t\t1048576\t\t32768\t\t50\n",
+		 decoy_f0);
+	write_file_str(p, sw);
+
+	/* Even though decoy_f0 exists, real swapfile at sub_real has SWAPSPACE2 header! */
+	struct pager_swaps_snapshot swaps;
+	assert(pager_read_swaps(&paths, sub_swap, &swaps) == 0);
+	assert(swaps.count == 1);
+	assert(swaps.entries[0].is_managed == true);
+	assert(swaps.entries[0].managed_index == 0);
+	assert(strcmp(swaps.entries[0].path, sub_real) == 0);
+
+	struct stat real_st;
+	assert(stat(sub_real, &real_st) == 0);
+	assert(swaps.entries[0].dev == (uint64_t)real_st.st_dev);
+	assert(swaps.entries[0].ino == (uint64_t)real_st.st_ino);
+
+	rm_rf_temp(tmp);
+}
+
 int main(void)
 {
 	printf("Running aurora-pagerd C unit & integration tests:\n");
@@ -3302,6 +3886,14 @@ int main(void)
 	RUN_TEST(test_readonly_disk_and_disk_full_zram_fallback);
 	RUN_TEST(test_instance_lock_prevents_concurrent_daemon);
 	RUN_TEST(test_probed_btrfs_sets_nocow_and_swapon_failure_cleans_up);
+	RUN_TEST(test_kernel_zswap_version_gate_and_fallback);
+	RUN_TEST(test_zswap_enable_mode_still_respects_zram);
+	RUN_TEST(test_dm_cipher_allowlist);
+	RUN_TEST(test_unlink_if_owned_zero_ino_and_dir_permissions);
+	RUN_TEST(test_orphan_sweep_header_and_loop_protection);
+	RUN_TEST(test_dm_fail_closed_size_suspended_and_unreadable_slaves);
+	RUN_TEST(test_zram_unreadable_backing_dev_fails_closed);
+	RUN_TEST(test_detached_var_decoy_collision_resolution);
 	printf("All %d C tests passed.\n", tests_run);
 	return 0;
 }

@@ -37,12 +37,14 @@ int pager_format_status_json(const struct pager_runtime_status *st,
 			     char *buf, size_t bufsz)
 {
 	char esc_reason[256];
+	char esc_krel[160];
 	char esc_enc_src[PAGER_PATH_MAX + 64];
 	char esc_enc_det[256];
 	char esc_comp[128];
 	char esc_fb[128];
 
 	json_escape(st->reason, esc_reason, sizeof(esc_reason));
+	json_escape(st->metrics.kernel_release, esc_krel, sizeof(esc_krel));
 	json_escape(st->enc.mount_source, esc_enc_src, sizeof(esc_enc_src));
 	json_escape(st->enc.detail, esc_enc_det, sizeof(esc_enc_det));
 	json_escape(st->metrics.zswap.compressor[0] ?
@@ -91,6 +93,11 @@ int pager_format_status_json(const struct pager_runtime_status *st,
 		"  },\n"
 		"  \"zswap\": {\n"
 		"    \"enabled\": %s,\n"
+		"    \"kernel_release\": \"%s\",\n"
+		"    \"min_kernel_release\": \"%s\",\n"
+		"    \"kernel_supported\": %s,\n"
+		"    \"skipped_for_kernel\": %s,\n"
+		"    \"skipped_for_zram\": %s,\n"
 		"    \"backingless\": %s,\n"
 		"    \"shrinker_enabled\": %s,\n"
 		"    \"wkdm_available\": %s,\n"
@@ -121,6 +128,8 @@ int pager_format_status_json(const struct pager_runtime_status *st,
 		"    \"total_bytes\": %llu,\n"
 		"    \"used_bytes\": %llu,\n"
 		"    \"swapoff_blocked_oom\": %s,\n"
+		"    \"legacy_unencrypted_swap_active\": %s,\n"
+		"    \"legacy_loop_swap_active\": %s,\n"
 		"    \"files\": [",
 		PAGER_VERSION,
 		pager_pressure_str(st->pressure),
@@ -152,6 +161,11 @@ int pager_format_status_json(const struct pager_runtime_status *st,
 		st->metrics.psi.full_avg10,
 		st->metrics.psi.full_avg60,
 		st->metrics.zswap.enabled ? "true" : "false",
+		esc_krel,
+		PAGER_ZSWAP_MIN_KERNEL_STR,
+		st->metrics.kernel_zswap_safe ? "true" : "false",
+		st->tuning.zswap_skipped_for_kernel ? "true" : "false",
+		st->tuning.zswap_skipped_for_zram ? "true" : "false",
 		(st->metrics.zswap.backingless || st->tuning.zswap_backingless) ? "true" : "false",
 		st->metrics.zswap.shrinker_enabled ? "true" : "false",
 		st->tuning.wkdm_available ? "true" : "false",
@@ -177,7 +191,9 @@ int pager_format_status_json(const struct pager_runtime_status *st,
 		st->file_count,
 		(unsigned long long)st->managed_total_bytes,
 		(unsigned long long)st->managed_used_bytes,
-		st->swapoff_blocked_oom ? "true" : "false");
+		st->swapoff_blocked_oom ? "true" : "false",
+		st->legacy_unencrypted_swap_active ? "true" : "false",
+		st->legacy_loop_swap_active ? "true" : "false");
 
 	if (n < 0 || (size_t)n >= bufsz)
 		return -ENOSPC;
@@ -486,6 +502,17 @@ int pager_print_status_cli(const char *run_dir, bool json_mode)
 	printf("Memory pressure : %s (%s)\n", pressure, reason);
 	if (strstr(buf, "\"degraded_no_swap\": true") != NULL)
 		printf("Degraded state  : NO ACTIVE SWAP (disk swap unavailable and fallback zram inactive)\n");
+	if (strstr(buf, "\"skipped_for_kernel\": true") != NULL ||
+	    strstr(buf, "\"kernel_supported\": false") != NULL) {
+		char krel[128] = "unknown";
+		extract_json_str(buf, "kernel_release", krel, sizeof(krel));
+		printf("zswap gate      : disabled on kernel %s (requires >= %s; staying on zram)\n",
+		       krel[0] ? krel : "unknown", PAGER_ZSWAP_MIN_KERNEL_STR);
+	}
+	if (strstr(buf, "\"legacy_unencrypted_swap_active\": true") != NULL)
+		printf("Legacy warning  : active swapfile(s) on unencrypted backing remain until swapoff or reboot\n");
+	if (strstr(buf, "\"legacy_loop_swap_active\": true") != NULL)
+		printf("Legacy warning  : active loop-backed swap remains (space/reclaim risk until swapoff or reboot)\n");
 	printf("RAM             : %llu MiB available / %llu MiB total\n",
 	       (unsigned long long)(mem_avail / PAGER_MIB),
 	       (unsigned long long)(mem_tot / PAGER_MIB));

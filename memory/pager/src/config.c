@@ -487,6 +487,16 @@ bool pager_disk_swap_allowed(const struct pager_config *cfg,
 	return enc->encrypted && enc->kind != ENC_UNKNOWN;
 }
 
+bool pager_kernel_blocks_zswap(const struct pager_config *cfg,
+			       const struct pager_metrics *m)
+{
+	if (!cfg || !m)
+		return false;
+	if (cfg->zswap_mode == ZSWAP_MODE_DISABLE)
+		return false;
+	return !m->kernel_zswap_safe;
+}
+
 uint64_t pager_compute_max_swap_bytes(const struct pager_config *cfg,
 				      uint64_t mem_total_bytes)
 {
@@ -583,8 +593,6 @@ bool pager_needs_zram_fallback(const struct pager_config *cfg,
 		*zram_size_out = 0;
 	if (!cfg || !m)
 		return false;
-	if (!m->disk.available && !m->disk.encryption_blocked)
-		return false;
 	/* Only accept an active RAM-only zram (without disk backing_dev writeback). */
 	if (m->swaps.has_ram_only_zram)
 		return false;
@@ -592,6 +600,20 @@ bool pager_needs_zram_fallback(const struct pager_config *cfg,
 	uint64_t ps = m->page_size ? m->page_size : 4096ULL;
 	uint64_t baseline = pager_compute_zram_baseline_bytes(m->mem.mem_total_bytes, ps);
 	if (baseline == 0)
+		return false;
+
+	/*
+	 * When the running kernel lacks the zswap zero-folio fix, keep zswap
+	 * disabled and stay on RAM-only zram rather than switching into
+	 * zswap + disk-swapfile mode.
+	 */
+	if (pager_kernel_blocks_zswap(cfg, m)) {
+		if (zram_size_out)
+			*zram_size_out = baseline;
+		return true;
+	}
+
+	if (!m->disk.available && !m->disk.encryption_blocked)
 		return false;
 
 	uint64_t disk_budget = pager_compute_disk_swap_budget_bytes(cfg, m,
@@ -628,6 +650,8 @@ bool pager_needs_baseline_swapfile(const struct pager_config *cfg,
 				   size_t file_count)
 {
 	if (!cfg || !m || file_count > 0 || cfg->max_files == 0)
+		return false;
+	if (pager_kernel_blocks_zswap(cfg, m))
 		return false;
 	if (m->swaps.has_zram || m->mem.swap_total_bytes > 0)
 		return false;

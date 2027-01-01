@@ -57,6 +57,12 @@ pressure management to Aurora Linux:
   no external swap or RAM-only zram is active. Never forces `swapoff()` under
   memory pressure.
 - **Progressive enhancement across kernels.**
+  - **Minimum fixed kernel gate for `zswap`.** Requires a kernel carrying
+    upstream commit `bf48a9b4fc64` (`mm/zswap: drop the stale zswap entry of a
+    zero folio` — `>= 7.4.0-aurora30` or `>= 7.5`). On older kernels (or when
+    the release cannot be verified), `aurora-pagerd` keeps `zswap` disabled and
+    stays on RAM-only `zram` rather than switching into `zswap` + disk-swapfile
+    mode.
   - The service requests the optional `apple-wkdm`, `zstd`, `lz4`, and `zram`
     modules before probing `/proc/crypto`. It tries registered compressors in
     order (`wkdm`, `zstd`, `lz4`) until zswap accepts one (otherwise the kernel
@@ -88,8 +94,8 @@ pressure management to Aurora Linux:
     `OnFailure=aurora-pagerd-zram-fallback.service` in `aurora-pagerd.service`,
     ships `aurora-pagerd-zram-fallback.service` so disabling the pager or a
     startup failure attempts RAM-only fallback zram with `zswap` off on the
-    next boot, and skips enabling `zswap` in `zswap_mode = auto` whenever any
-    `/dev/zram*` swap is still active.
+    next boot, and skips enabling `zswap` (in both `zswap_mode = auto` and
+    `zswap_mode = enable`) whenever any `/dev/zram*` swap is still active.
   - Tunes VM knobs for 16 KiB compressed-memory workloads (`vm.page-cluster=0`,
     `vm.watermark_boost_factor=0`, `vm.watermark_scale_factor=200` for proactive
     `kswapd` headroom, MGLRU `/sys/kernel/mm/lru_gen/enabled=y` with

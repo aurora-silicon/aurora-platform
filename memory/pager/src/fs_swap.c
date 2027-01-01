@@ -15,6 +15,7 @@
 #include <limits.h>
 #include <linux/dm-ioctl.h>
 #include <linux/fs.h>
+#include <linux/loop.h>
 #include <linux/magic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,6 +80,258 @@
 #ifndef BTRFS_PATH_NAME_MAX
 #define BTRFS_PATH_NAME_MAX 4087
 #endif
+
+#ifndef DM_SECURE_DATA_FLAG
+#define DM_SECURE_DATA_FLAG (1U << 16)
+#endif
+
+static void pager_secure_zero(void *ptr, size_t len)
+{
+	volatile unsigned char *p = (volatile unsigned char *)ptr;
+	while (len--)
+		*p++ = 0;
+}
+
+static bool swap_dir_st_is_secure(const struct stat *st, bool require_root)
+{
+	if (!st || !S_ISDIR(st->st_mode))
+		return false;
+	uid_t req_uid = (require_root || geteuid() == 0) ? (uid_t)0 : geteuid();
+	if (st->st_uid != req_uid)
+		return false;
+	if ((st->st_mode & (S_IWGRP | S_IWOTH)) != 0)
+		return false;
+	return true;
+}
+
+static bool swap_dir_fd_is_secure(const struct pager_paths *paths,
+				  int dirfd,
+				  const char *resolved_dir)
+{
+	bool live = (!paths || strcmp(paths->sys_root, "/sys") == 0);
+	struct stat st;
+	if (fstat(dirfd, &st) < 0 || !swap_dir_st_is_secure(&st, live))
+		return false;
+
+	if (live && resolved_dir && resolved_dir[0] == '/') {
+		char cur[PAGER_PATH_MAX];
+		snprintf(cur, sizeof(cur), "%s", resolved_dir);
+		size_t len = strlen(cur);
+		while (len > 1 && cur[len - 1] == '/')
+			cur[--len] = '\0';
+
+		for (;;) {
+			struct stat ast;
+			if (lstat(cur, &ast) < 0 || !swap_dir_st_is_secure(&ast, true))
+				return false;
+			if (strcmp(cur, "/") == 0)
+				break;
+			char *slash = strrchr(cur, '/');
+			if (!slash)
+				break;
+			if (slash == cur)
+				cur[1] = '\0';
+			else
+				*slash = '\0';
+		}
+	}
+	return true;
+}
+
+static int read_sys_line(const char *path, char *buf, size_t bufsz);
+static bool parse_sys_block_majmin(const struct pager_paths *paths,
+				   const char *dev_path,
+				   unsigned int *maj_out,
+				   unsigned int *min_out);
+static bool dev_has_loop_ancestry(const struct pager_paths *paths,
+				  unsigned int maj, unsigned int min,
+				  int depth);
+
+bool pager_file_has_swap_header_fd(int fd, int expected_index)
+{
+	if (fd < 0 || expected_index < 0 || expected_index >= PAGER_MAX_SWAPFILES)
+		return false;
+
+	struct stat st;
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < 4096)
+		return false;
+
+	size_t want = (st.st_size < 65536) ? (size_t)st.st_size : 65536;
+	unsigned char hdr[65536];
+	size_t got = 0;
+	while (got < want) {
+		ssize_t r = pread(fd, hdr + got, want - got, (off_t)got);
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			return false;
+		}
+		if (r == 0)
+			break;
+		got += (size_t)r;
+	}
+	if (got < 4096)
+		return false;
+
+	uint32_t version = 0;
+	memcpy(&version, hdr + 1024, sizeof(version));
+	if (version != 1U)
+		return false;
+
+	char expected_label[16];
+	int elen = snprintf(expected_label, sizeof(expected_label),
+			    "aurora-swap%d", expected_index);
+	if (elen <= 0 || elen >= (int)sizeof(expected_label))
+		return false;
+	if (memcmp(hdr + 1052, expected_label, (size_t)elen) != 0)
+		return false;
+	if (hdr[1052 + elen] != '\0')
+		return false;
+
+	static const size_t page_sizes[] = { 4096, 16384, 65536 };
+	for (size_t i = 0; i < sizeof(page_sizes) / sizeof(page_sizes[0]); i++) {
+		size_t ps = page_sizes[i];
+		if (ps <= got && memcmp(hdr + ps - 10, "SWAPSPACE2", 10) == 0)
+			return true;
+	}
+	return false;
+}
+
+bool pager_file_has_swap_header_path(const char *path, int expected_index)
+{
+	if (!path || path[0] == '\0')
+		return false;
+	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	bool ok = pager_file_has_swap_header_fd(fd, expected_index);
+	close(fd);
+	return ok;
+}
+
+static bool is_loop_block_name(const char *name)
+{
+	if (!name || strncmp(name, "loop", 4) != 0 || !isdigit((unsigned char)name[4]))
+		return false;
+	for (const char *p = name + 4; *p != '\0'; p++) {
+		if (!isdigit((unsigned char)*p))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Check whether (dev, ino) is currently attached as the backing file of any
+ * kernel loop device. Fails closed (returns true) on unexpected inspection
+ * errors so an in-use loop backing file is never unlinked.
+ */
+static bool file_used_by_any_loop(const struct pager_paths *paths,
+				  dev_t dev,
+				  ino_t ino,
+				  char *loop_out,
+				  size_t loop_sz)
+{
+	if (loop_out && loop_sz > 0)
+		loop_out[0] = '\0';
+	if (!paths)
+		return false;
+
+	char block_dir[PAGER_PATH_MAX + 32];
+	snprintf(block_dir, sizeof(block_dir), "%s/block", paths->sys_root);
+	DIR *dir = opendir(block_dir);
+	if (!dir)
+		return (errno != ENOENT);
+
+	bool in_use = false;
+	bool live = (strcmp(paths->dev_root, "/dev") == 0);
+	struct dirent *de;
+	for (;;) {
+		errno = 0;
+		de = readdir(dir);
+		if (!de) {
+			if (errno != 0)
+				in_use = true;
+			break;
+		}
+		if (!is_loop_block_name(de->d_name))
+			continue;
+
+		bool ioctl_checked = false;
+		if (live) {
+			char ldev[PAGER_PATH_MAX + 280];
+			snprintf(ldev, sizeof(ldev), "%s/%s",
+				 paths->dev_root, de->d_name);
+			int lfd = open(ldev, O_RDONLY | O_CLOEXEC);
+			if (lfd >= 0) {
+				struct loop_info64 lo64;
+				memset(&lo64, 0, sizeof(lo64));
+				int irc = ioctl(lfd, LOOP_GET_STATUS64, &lo64);
+				int saved = errno;
+				close(lfd);
+				if (irc == 0) {
+					ioctl_checked = true;
+					if (lo64.lo_inode != 0 &&
+					    lo64.lo_device == (uint64_t)dev &&
+					    lo64.lo_inode == (uint64_t)ino) {
+						if (loop_out && loop_sz > 0)
+							snprintf(loop_out, loop_sz, "%.32s",
+								 de->d_name);
+						in_use = true;
+						break;
+					}
+				} else if (saved == ENXIO || saved == ENOENT) {
+					ioctl_checked = true;
+				}
+			} else if (errno == ENOENT || errno == ENXIO) {
+				ioctl_checked = true;
+			}
+		}
+
+		if (ioctl_checked)
+			continue;
+
+		char bf_path[PAGER_PATH_MAX + 320];
+		char bf_val[PAGER_PATH_MAX];
+		snprintf(bf_path, sizeof(bf_path), "%s/%s/loop/backing_file",
+			 block_dir, de->d_name);
+		int brc = read_sys_line(bf_path, bf_val, sizeof(bf_val));
+		if (brc == 0 && bf_val[0] != '\0') {
+			struct stat bst;
+			if (stat(bf_val, &bst) == 0 &&
+			    bst.st_dev == dev && bst.st_ino == ino) {
+				if (loop_out && loop_sz > 0)
+					snprintf(loop_out, loop_sz, "%.32s", de->d_name);
+				in_use = true;
+				break;
+			}
+		} else if (brc < 0 && brc != -ENOENT) {
+			if (loop_out && loop_sz > 0)
+				snprintf(loop_out, loop_sz, "%.32s", de->d_name);
+			in_use = true;
+			break;
+		}
+	}
+	closedir(dir);
+	return in_use;
+}
+
+bool pager_swaps_have_legacy_loop(const struct pager_paths *paths,
+				  const struct pager_swaps_snapshot *swaps)
+{
+	if (!paths || !swaps || swaps->read_failed)
+		return false;
+
+	for (size_t i = 0; i < swaps->count; i++) {
+		const struct pager_swap_entry *e = &swaps->entries[i];
+		if (e->is_zram || strcmp(e->type, "file") == 0)
+			continue;
+		unsigned int maj = 0, min = 0;
+		if (parse_sys_block_majmin(paths, e->path, &maj, &min) &&
+		    dev_has_loop_ancestry(paths, maj, min, 0))
+			return true;
+	}
+	return false;
+}
 
 struct pager_btrfs_vol_args {
 	int64_t fd;
@@ -356,6 +609,8 @@ int pager_ensure_swap_dir(const struct pager_fs_ops *ops,
 	if (stat(target, &st) == 0) {
 		if (!S_ISDIR(st.st_mode))
 			return -ENOTDIR;
+		if (!swap_dir_st_is_secure(&st, false))
+			return -EPERM;
 		if (kind == FS_KIND_BTRFS && st.st_ino != BTRFS_FIRST_FREE_OBJECTID) {
 			/*
 			 * Existing ordinary directory inside a Btrfs subvolume:
@@ -538,6 +793,10 @@ int pager_create_and_activate_swapfile(const struct pager_paths *paths,
 		close(dirfd);
 		return -ENOTDIR;
 	}
+	if (!swap_dir_fd_is_secure(paths, dirfd, resolved_dir)) {
+		close(dirfd);
+		return -EPERM;
+	}
 
 	/* Verify backing encryption directly on dirfd before creating any file. */
 	struct pager_enc_info fd_enc;
@@ -563,12 +822,38 @@ int pager_create_and_activate_swapfile(const struct pager_paths *paths,
 	}
 
 	/*
-	 * Only remove a leftover ordinary regular file at this slot; refuse to
-	 * unlink or replace symlinks, directories, or special files.
+	 * Only remove a leftover regular file at this slot if it carries our
+	 * own SWAPSPACE2 + aurora-swap<N> header and is not attached to any
+	 * loop device; refuse to unlink foreign files, symlinks, or loop files.
 	 */
 	struct stat existing_st;
 	if (fstatat(dirfd, fname, &existing_st, AT_SYMLINK_NOFOLLOW) == 0) {
 		if (!S_ISREG(existing_st.st_mode)) {
+			close(dirfd);
+			return -EEXIST;
+		}
+		int efd = openat(dirfd, fname, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		if (efd < 0) {
+			int saved = errno;
+			close(dirfd);
+			return (saved == ELOOP) ? -EEXIST : -saved;
+		}
+		struct stat efd_st;
+		bool owned_swap = (fstat(efd, &efd_st) == 0 &&
+				   S_ISREG(efd_st.st_mode) &&
+				   pager_file_has_swap_header_fd(efd, file_index) &&
+				   !file_used_by_any_loop(paths, efd_st.st_dev,
+							  efd_st.st_ino, NULL, 0));
+		close(efd);
+		if (!owned_swap) {
+			close(dirfd);
+			return -EEXIST;
+		}
+		struct stat re_st;
+		if (fstatat(dirfd, fname, &re_st, AT_SYMLINK_NOFOLLOW) != 0 ||
+		    !S_ISREG(re_st.st_mode) ||
+		    re_st.st_dev != efd_st.st_dev ||
+		    re_st.st_ino != efd_st.st_ino) {
 			close(dirfd);
 			return -EEXIST;
 		}
@@ -666,11 +951,9 @@ int pager_create_and_activate_swapfile(const struct pager_paths *paths,
 	    post_st.st_ino != file_st.st_ino ||
 	    post_st.st_nlink != 1) {
 		rc = -EOPNOTSUPP;
-		goto fail_fd;
+		goto fail_no_unlink;
 	}
 
-	close(fd);
-	fd = -1;
 	out->backing_dev = (uint64_t)file_st.st_dev;
 	out->backing_ino = (uint64_t)file_st.st_ino;
 	snprintf(out->active_path, sizeof(out->active_path), "%s",
@@ -681,7 +964,15 @@ int pager_create_and_activate_swapfile(const struct pager_paths *paths,
 	if (cfg->discard)
 		flags |= SWAP_FLAG_DISCARD | SWAP_FLAG_DISCARD_ONCE;
 
-	rc = ops->do_swapon(ops->ctx, out->active_path, flags);
+	/*
+	 * Activate through /proc/self/fd/<fd> while holding the verified inode
+	 * open so swapon() cannot be redirected by a path swap.
+	 */
+	char fd_path[64];
+	snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+	rc = ops->do_swapon(ops->ctx, fd_path, flags);
+	close(fd);
+	fd = -1;
 	if (rc < 0)
 		goto fail_unlink;
 	close(dirfd);
@@ -691,7 +982,20 @@ fail_fd:
 	if (fd >= 0)
 		close(fd);
 fail_unlink:
-	(void)unlinkat(dirfd, fname, 0);
+	{
+		struct stat cur_st;
+		if (fstatat(dirfd, fname, &cur_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+		    S_ISREG(cur_st.st_mode) &&
+		    cur_st.st_dev == file_st.st_dev &&
+		    cur_st.st_ino == file_st.st_ino)
+			(void)unlinkat(dirfd, fname, 0);
+	}
+	close(dirfd);
+	return rc;
+
+fail_no_unlink:
+	if (fd >= 0)
+		close(fd);
 	close(dirfd);
 	return rc;
 }
@@ -700,7 +1004,7 @@ static int unlink_if_owned(const char *path,
 			   uint64_t expected_dev,
 			   uint64_t expected_ino)
 {
-	if (!path || path[0] == '\0')
+	if (!path || path[0] == '\0' || expected_ino == 0)
 		return 0;
 
 	struct stat st;
@@ -708,9 +1012,8 @@ static int unlink_if_owned(const char *path,
 		return (errno == ENOENT) ? 0 : -errno;
 	if (!S_ISREG(st.st_mode))
 		return 0;
-	if (expected_ino != 0 &&
-	    ((uint64_t)st.st_dev != expected_dev ||
-	     (uint64_t)st.st_ino != expected_ino))
+	if ((uint64_t)st.st_dev != expected_dev ||
+	    (uint64_t)st.st_ino != expected_ino)
 		return 0;
 	if (unlink(path) < 0 && errno != ENOENT)
 		return -errno;
@@ -736,6 +1039,10 @@ static bool swap_is_active(const struct pager_swaps_snapshot *swaps,
 			   int index)
 {
 	for (size_t i = 0; i < swaps->count; i++) {
+		if (candidate_st && swaps->entries[i].ino != 0 &&
+		    swaps->entries[i].dev == (uint64_t)candidate_st->st_dev &&
+		    swaps->entries[i].ino == (uint64_t)candidate_st->st_ino)
+			return true;
 		if (strcmp(swaps->entries[i].path, path) == 0)
 			return true;
 		if (swaps->entries[i].is_managed &&
@@ -752,7 +1059,8 @@ static bool swap_is_active(const struct pager_swaps_snapshot *swaps,
 	return false;
 }
 
-int pager_cleanup_orphan_swapfiles(const char *swap_dir,
+int pager_cleanup_orphan_swapfiles(const struct pager_paths *paths,
+				   const char *swap_dir,
 				   const struct pager_swaps_snapshot *swaps)
 {
 	int removed = 0;
@@ -769,6 +1077,10 @@ int pager_cleanup_orphan_swapfiles(const char *swap_dir,
 		if (errno == ENOENT)
 			return 0;
 		return -errno;
+	}
+	if (!swap_dir_fd_is_secure(paths, dirfd, resolved_dir)) {
+		close(dirfd);
+		return -EPERM;
 	}
 
 	DIR *dir = fdopendir(dirfd);
@@ -790,14 +1102,37 @@ int pager_cleanup_orphan_swapfiles(const char *swap_dir,
 		if (!end || *end != '\0' || idx < 0 || idx >= PAGER_MAX_SWAPFILES)
 			continue;
 
+		int cfd = openat(dirfd, de->d_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		if (cfd < 0)
+			continue;
 		struct stat fst;
-		if (fstatat(dirfd, de->d_name, &fst, AT_SYMLINK_NOFOLLOW) != 0 ||
-		    !S_ISREG(fst.st_mode))
+		bool is_swap = (fstat(cfd, &fst) == 0 &&
+				S_ISREG(fst.st_mode) &&
+				pager_file_has_swap_header_fd(cfd, (int)idx));
+		close(cfd);
+		if (!is_swap)
 			continue;
 
 		char full[PAGER_PATH_MAX + 280];
 		snprintf(full, sizeof(full), "%s/%s", resolved_dir, de->d_name);
 		if (swap_is_active(swaps, full, &fst, (int)idx))
+			continue;
+
+		char loop_name[64];
+		if (file_used_by_any_loop(paths, fst.st_dev, fst.st_ino,
+					  loop_name, sizeof(loop_name))) {
+			fprintf(stderr,
+				"aurora-pagerd: keeping %s (still attached to %s; "
+				"space and loop-reclaim hang risk remain until swapoff or reboot)\n",
+				full, loop_name[0] ? loop_name : "a loop device");
+			continue;
+		}
+
+		struct stat re_st;
+		if (fstatat(dirfd, de->d_name, &re_st, AT_SYMLINK_NOFOLLOW) != 0 ||
+		    !S_ISREG(re_st.st_mode) ||
+		    re_st.st_dev != fst.st_dev ||
+		    re_st.st_ino != fst.st_ino)
 			continue;
 
 		if (unlinkat(dirfd, de->d_name, 0) == 0)
@@ -830,10 +1165,15 @@ size_t pager_adopt_active_swapfiles(const char *swap_dir,
 		f->created_at_sec = now_sec;
 		snprintf(f->active_path, sizeof(f->active_path), "%s", e->path);
 		snprintf(f->backing_path, sizeof(f->backing_path), "%s", e->path);
-		struct stat st;
-		if (lstat(e->path, &st) == 0 && S_ISREG(st.st_mode)) {
-			f->backing_dev = (uint64_t)st.st_dev;
-			f->backing_ino = (uint64_t)st.st_ino;
+		if (e->ino != 0) {
+			f->backing_dev = e->dev;
+			f->backing_ino = e->ino;
+		} else {
+			struct stat st;
+			if (lstat(e->path, &st) == 0 && S_ISREG(st.st_mode)) {
+				f->backing_dev = (uint64_t)st.st_dev;
+				f->backing_ino = (uint64_t)st.st_ino;
+			}
 		}
 	}
 
@@ -867,7 +1207,12 @@ void pager_sync_managed_files(struct pager_managed_file *files,
 		}
 		bool found = false;
 		for (size_t j = 0; j < swaps->count; j++) {
-			if (strcmp(swaps->entries[j].path, files[i].active_path) == 0 ||
+			bool inode_match = (files[i].backing_ino != 0 &&
+					    swaps->entries[j].ino != 0 &&
+					    swaps->entries[j].dev == files[i].backing_dev &&
+					    swaps->entries[j].ino == files[i].backing_ino);
+			if (inode_match ||
+			    strcmp(swaps->entries[j].path, files[i].active_path) == 0 ||
 			    (swaps->entries[j].is_managed &&
 			     swaps->entries[j].managed_index == files[i].index)) {
 				files[i].used_bytes = swaps->entries[j].used_bytes;
@@ -989,22 +1334,23 @@ static bool is_loop_dev_node(const struct pager_paths *paths,
 	char p[PAGER_PATH_MAX + 128];
 	struct stat st;
 	snprintf(p, sizeof(p), "%s/dev/block/%u:%u/loop", paths->sys_root, maj, min);
-	if (stat(p, &st) == 0)
+	if (stat(p, &st) == 0 || errno != ENOENT)
 		return true;
 
 	snprintf(p, sizeof(p), "%s/dev/block/%u:%u/uevent", paths->sys_root, maj, min);
 	FILE *fp = fopen(p, "re");
-	if (fp) {
-		char line[256];
-		while (fgets(line, sizeof(line), fp)) {
-			if (strncmp(line, "DEVNAME=loop", 12) == 0) {
-				fclose(fp);
-				return true;
-			}
+	if (!fp)
+		return (errno != ENOENT);
+	char line[256];
+	while (fgets(line, sizeof(line), fp)) {
+		if (strncmp(line, "DEVNAME=loop", 12) == 0) {
+			fclose(fp);
+			return true;
 		}
-		fclose(fp);
 	}
-	return false;
+	bool err = (ferror(fp) != 0);
+	fclose(fp);
+	return err;
 }
 
 static bool dev_has_loop_ancestry(const struct pager_paths *paths,
@@ -1032,16 +1378,25 @@ static bool dev_has_loop_ancestry(const struct pager_paths *paths,
 			if (dev_has_loop_ancestry(paths, pmaj, pmin, depth + 1))
 				return true;
 		}
+	} else if (errno != ENOENT) {
+		return true;
 	}
 
 	snprintf(p, sizeof(p), "%s/dev/block/%u:%u/slaves", paths->sys_root, maj, min);
 	DIR *dir = opendir(p);
 	if (!dir)
-		return false;
+		return (errno != ENOENT);
 
 	bool has_loop = false;
 	struct dirent *de;
-	while ((de = readdir(dir)) != NULL) {
+	for (;;) {
+		errno = 0;
+		de = readdir(dir);
+		if (!de) {
+			if (errno != 0)
+				has_loop = true;
+			break;
+		}
 		if (de->d_name[0] == '.')
 			continue;
 		if (strncmp(de->d_name, "loop", 4) == 0 &&
@@ -1069,6 +1424,261 @@ static bool dev_has_loop_ancestry(const struct pager_paths *paths,
 	return has_loop;
 }
 
+static bool token_eq_ci(const char *s, size_t len, const char *lit)
+{
+	return strlen(lit) == len && strncasecmp(s, lit, len) == 0;
+}
+
+static bool capi_block_cipher_is_allowed(const char *s, size_t len)
+{
+	return token_eq_ci(s, len, "aes") ||
+	       token_eq_ci(s, len, "serpent") ||
+	       token_eq_ci(s, len, "twofish") ||
+	       token_eq_ci(s, len, "camellia") ||
+	       token_eq_ci(s, len, "aria") ||
+	       token_eq_ci(s, len, "sm4");
+}
+
+static bool capi_stream_cipher_is_allowed(const char *s, size_t len)
+{
+	return token_eq_ci(s, len, "xchacha12") ||
+	       token_eq_ci(s, len, "xchacha20") ||
+	       token_eq_ci(s, len, "chacha20");
+}
+
+static bool capi_hash_is_allowed(const char *s, size_t len)
+{
+	return token_eq_ci(s, len, "sha256") ||
+	       token_eq_ci(s, len, "sha384") ||
+	       token_eq_ci(s, len, "sha512") ||
+	       token_eq_ci(s, len, "sha3-256") ||
+	       token_eq_ci(s, len, "sha3-384") ||
+	       token_eq_ci(s, len, "sha3-512") ||
+	       token_eq_ci(s, len, "blake2b-256") ||
+	       token_eq_ci(s, len, "blake2b-512") ||
+	       token_eq_ci(s, len, "blake2s-256") ||
+	       token_eq_ci(s, len, "nhpoly1305") ||
+	       token_eq_ci(s, len, "sm3") ||
+	       token_eq_ci(s, len, "streebog256") ||
+	       token_eq_ci(s, len, "streebog512") ||
+	       token_eq_ci(s, len, "whirlpool") ||
+	       token_eq_ci(s, len, "rmd160") ||
+	       token_eq_ci(s, len, "sha1");
+}
+
+/* Split top-level comma-separated arguments (respecting nested parentheses). */
+static int capi_split_args(const char *s, size_t len,
+			   const char *arg_ptrs[4], size_t arg_lens[4])
+{
+	if (len == 0)
+		return -1;
+	int count = 0;
+	int depth = 0;
+	size_t start = 0;
+	for (size_t i = 0; i < len; i++) {
+		if (s[i] == '(') {
+			depth++;
+		} else if (s[i] == ')') {
+			if (depth == 0)
+				return -1;
+			depth--;
+		} else if (s[i] == ',' && depth == 0) {
+			if (count >= 3 || i == start)
+				return -1;
+			arg_ptrs[count] = s + start;
+			arg_lens[count] = i - start;
+			count++;
+			start = i + 1;
+		}
+	}
+	if (depth != 0 || start >= len || count >= 4)
+		return -1;
+	arg_ptrs[count] = s + start;
+	arg_lens[count] = len - start;
+	return count + 1;
+}
+
+static bool capi_parse_call(const char *s, size_t len,
+			    const char **name_out, size_t *name_len_out,
+			    const char **inner_out, size_t *inner_len_out)
+{
+	const char *openp = memchr(s, '(', len);
+	if (!openp || openp == s || s[len - 1] != ')')
+		return false;
+	*name_out = s;
+	*name_len_out = (size_t)(openp - s);
+	*inner_out = openp + 1;
+	*inner_len_out = (size_t)((s + len - 1) - (openp + 1));
+	return (*inner_len_out > 0);
+}
+
+static bool capi_mac_is_allowed(const char *s, size_t len)
+{
+	if (token_eq_ci(s, len, "poly1305"))
+		return true;
+	const char *name = NULL, *inner = NULL;
+	size_t nlen = 0, ilen = 0;
+	if (!capi_parse_call(s, len, &name, &nlen, &inner, &ilen))
+		return false;
+	const char *args[4];
+	size_t alens[4];
+	if (capi_split_args(inner, ilen, args, alens) != 1)
+		return false;
+	if (token_eq_ci(name, nlen, "hmac"))
+		return capi_hash_is_allowed(args[0], alens[0]);
+	if (token_eq_ci(name, nlen, "cmac") ||
+	    token_eq_ci(name, nlen, "cbcmac") ||
+	    token_eq_ci(name, nlen, "xcbc"))
+		return capi_block_cipher_is_allowed(args[0], alens[0]);
+	return false;
+}
+
+static bool capi_tfm_is_allowed(const char *s, size_t len, int depth)
+{
+	if (!s || len == 0 || depth > 4)
+		return false;
+	if (token_eq_ci(s, len, "aegis128") ||
+	    token_eq_ci(s, len, "aegis128l") ||
+	    token_eq_ci(s, len, "aegis256"))
+		return true;
+
+	const char *name = NULL, *inner = NULL;
+	size_t nlen = 0, ilen = 0;
+	if (!capi_parse_call(s, len, &name, &nlen, &inner, &ilen))
+		return false;
+
+	const char *args[4];
+	size_t alens[4];
+	int argc = capi_split_args(inner, ilen, args, alens);
+	if (argc <= 0)
+		return false;
+
+	if (token_eq_ci(name, nlen, "xts") ||
+	    token_eq_ci(name, nlen, "cbc") ||
+	    token_eq_ci(name, nlen, "ctr") ||
+	    token_eq_ci(name, nlen, "lrw") ||
+	    token_eq_ci(name, nlen, "gcm") ||
+	    token_eq_ci(name, nlen, "ccm"))
+		return (argc == 1) && capi_block_cipher_is_allowed(args[0], alens[0]);
+
+	if (token_eq_ci(name, nlen, "adiantum")) {
+		if (argc == 2)
+			return capi_stream_cipher_is_allowed(args[0], alens[0]) &&
+			       capi_block_cipher_is_allowed(args[1], alens[1]);
+		if (argc == 3)
+			return capi_stream_cipher_is_allowed(args[0], alens[0]) &&
+			       capi_block_cipher_is_allowed(args[1], alens[1]) &&
+			       capi_hash_is_allowed(args[2], alens[2]);
+		return false;
+	}
+
+	if (token_eq_ci(name, nlen, "rfc7539"))
+		return (argc == 2) &&
+		       token_eq_ci(args[0], alens[0], "chacha20") &&
+		       token_eq_ci(args[1], alens[1], "poly1305");
+
+	if (token_eq_ci(name, nlen, "rfc4106") && argc == 1) {
+		const char *in_name = NULL, *in_inner = NULL;
+		size_t in_nlen = 0, in_ilen = 0;
+		const char *in_args[4];
+		size_t in_alens[4];
+		return capi_parse_call(args[0], alens[0], &in_name, &in_nlen,
+				       &in_inner, &in_ilen) &&
+		       token_eq_ci(in_name, in_nlen, "gcm") &&
+		       capi_split_args(in_inner, in_ilen, in_args, in_alens) == 1 &&
+		       capi_block_cipher_is_allowed(in_args[0], in_alens[0]);
+	}
+
+	if (token_eq_ci(name, nlen, "rfc4309") && argc == 1) {
+		const char *in_name = NULL, *in_inner = NULL;
+		size_t in_nlen = 0, in_ilen = 0;
+		const char *in_args[4];
+		size_t in_alens[4];
+		return capi_parse_call(args[0], alens[0], &in_name, &in_nlen,
+				       &in_inner, &in_ilen) &&
+		       token_eq_ci(in_name, in_nlen, "ccm") &&
+		       capi_split_args(in_inner, in_ilen, in_args, in_alens) == 1 &&
+		       capi_block_cipher_is_allowed(in_args[0], in_alens[0]);
+	}
+
+	if (token_eq_ci(name, nlen, "essiv"))
+		return (argc == 2) &&
+		       capi_tfm_is_allowed(args[0], alens[0], depth + 1) &&
+		       capi_hash_is_allowed(args[1], alens[1]);
+
+	if (token_eq_ci(name, nlen, "authenc"))
+		return (argc == 2) &&
+		       capi_mac_is_allowed(args[0], alens[0]) &&
+		       capi_tfm_is_allowed(args[1], alens[1], depth + 1);
+
+	return false;
+}
+
+static bool iv_token_is_valid(const char *iv, size_t len)
+{
+	if (!iv || len == 0)
+		return false;
+	for (size_t i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)iv[i];
+		if (!(isalnum(c) || c == '_' || c == ':' || c == '.' ||
+		      c == '-' || c == '+'))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Strict allowlist for dm-crypt cipher specifications.
+ * Accepts verified non-ECB block/stream/AEAD ciphers in both classic
+ * (<alg>-<mode>[-<iv>]) and crypto-API (capi:<tfm>-<iv>) forms; rejects
+ * cipher_null, null, ECB, and unrecognized/nested null compositions.
+ */
+bool pager_dm_cipher_is_allowed(const char *cipher)
+{
+	if (!cipher || cipher[0] == '\0')
+		return false;
+
+	if (strncasecmp(cipher, "capi:", 5) == 0) {
+		const char *spec = cipher + 5;
+		const char *dash = strrchr(spec, '-');
+		if (!dash || dash == spec || dash[1] == '\0')
+			return false;
+		size_t tfm_len = (size_t)(dash - spec);
+		const char *iv = dash + 1;
+		if (!iv_token_is_valid(iv, strlen(iv)))
+			return false;
+		return capi_tfm_is_allowed(spec, tfm_len, 0);
+	}
+
+	const char *d1 = strchr(cipher, '-');
+	if (!d1 || d1 == cipher || d1[1] == '\0')
+		return false;
+	size_t alg_len = (size_t)(d1 - cipher);
+	const char *rest = d1 + 1;
+	const char *d2 = strchr(rest, '-');
+	size_t mode_len = d2 ? (size_t)(d2 - rest) : strlen(rest);
+	if (mode_len == 0)
+		return false;
+	if (d2 && !iv_token_is_valid(d2 + 1, strlen(d2 + 1)))
+		return false;
+
+	if (token_eq_ci(cipher, alg_len, "xchacha12,aes") ||
+	    token_eq_ci(cipher, alg_len, "xchacha20,aes")) {
+		return token_eq_ci(rest, mode_len, "adiantum") ||
+		       token_eq_ci(rest, mode_len, "adiantum:nhpoly1305");
+	}
+
+	if (!capi_block_cipher_is_allowed(cipher, alg_len))
+		return false;
+
+	return token_eq_ci(rest, mode_len, "xts") ||
+	       token_eq_ci(rest, mode_len, "cbc") ||
+	       token_eq_ci(rest, mode_len, "lrw") ||
+	       token_eq_ci(rest, mode_len, "ctr") ||
+	       token_eq_ci(rest, mode_len, "gcm") ||
+	       token_eq_ci(rest, mode_len, "ccm");
+}
+
 static bool dm_target_is_active_crypt(const char *target_type,
 				      const char *params,
 				      bool *saw_inline_inout)
@@ -1090,21 +1700,31 @@ static bool dm_target_is_active_crypt(const char *target_type,
 	if (*params == '\0')
 		return false;
 
-	char cipher[64];
+	char cipher[128];
 	size_t clen = 0;
-	while (params[clen] && !isspace((unsigned char)params[clen]) &&
-	       clen + 1 < sizeof(cipher)) {
+	while (params[clen] && !isspace((unsigned char)params[clen])) {
+		if (clen + 1 >= sizeof(cipher))
+			return false;
 		cipher[clen] = params[clen];
 		clen++;
 	}
 	cipher[clen] = '\0';
-	if (clen == 0 ||
-	    strcasecmp(cipher, "cipher_null") == 0 ||
-	    strncasecmp(cipher, "cipher_null-", 12) == 0 ||
-	    strcasecmp(cipher, "null") == 0 ||
-	    strncasecmp(cipher, "null-", 5) == 0)
+	return pager_dm_cipher_is_allowed(cipher);
+}
+
+static bool dm_is_suspended(const struct pager_paths *paths,
+			    unsigned int maj, unsigned int min)
+{
+	char p[PAGER_PATH_MAX + 128];
+	char val[32];
+	snprintf(p, sizeof(p), "%s/dev/block/%u:%u/dm/suspended",
+		 paths->sys_root, maj, min);
+	int rc = read_sys_line(p, val, sizeof(val));
+	if (rc == -ENOENT)
 		return false;
-	return true;
+	if (rc < 0)
+		return true;
+	return strcmp(val, "0") != 0;
 }
 
 static bool read_dev_sectors(const struct pager_paths *paths,
@@ -1201,7 +1821,7 @@ static bool mock_dm_table_is_encrypted(const struct pager_paths *paths,
 
 	if (target_count == 0 || expected_sector == 0)
 		return false;
-	if (have_dev_sectors && (dev_sectors == 0 || expected_sector != dev_sectors))
+	if (!have_dev_sectors || dev_sectors == 0 || expected_sector != dev_sectors)
 		return false;
 
 	refine_dm_enc_kind(paths, maj, min, saw_inline, kind_out);
@@ -1214,6 +1834,10 @@ static bool dm_table_is_encrypted(const struct pager_paths *paths,
 {
 	uint64_t dev_sectors = 0;
 	bool have_dev_sectors = read_dev_sectors(paths, maj, min, &dev_sectors);
+	if (!have_dev_sectors || dev_sectors == 0)
+		return false;
+	if (dm_is_suspended(paths, maj, min))
+		return false;
 
 	if (strcmp(paths->dev_root, "/dev") != 0) {
 		return mock_dm_table_is_encrypted(paths, maj, min,
@@ -1228,6 +1852,7 @@ static bool dm_table_is_encrypted(const struct pager_paths *paths,
 	if (fd < 0)
 		return false;
 
+	bool ok = false;
 	uint64_t expected_dev = pager_huge_encode_dev(maj, min);
 	unsigned char buf[16384];
 	memset(buf, 0, sizeof(buf));
@@ -1237,7 +1862,7 @@ static bool dm_table_is_encrypted(const struct pager_paths *paths,
 	dmi->version[2] = 0;
 	dmi->data_size = sizeof(buf);
 	dmi->data_start = sizeof(*dmi);
-	dmi->flags = DM_STATUS_TABLE_FLAG;
+	dmi->flags = DM_STATUS_TABLE_FLAG | DM_SECURE_DATA_FLAG;
 	dmi->dev = expected_dev;
 
 	int rc = ioctl(fd, DM_TABLE_STATUS, dmi);
@@ -1249,11 +1874,11 @@ static bool dm_table_is_encrypted(const struct pager_paths *paths,
 			 paths->sys_root, maj, min);
 		if (read_sys_line(np, dm_name, sizeof(dm_name)) == 0 &&
 		    dm_name[0] != '\0') {
-			memset(buf, 0, sizeof(buf));
+			pager_secure_zero(buf, sizeof(buf));
 			dmi->version[0] = DM_VERSION_MAJOR;
 			dmi->data_size = sizeof(buf);
 			dmi->data_start = sizeof(*dmi);
-			dmi->flags = DM_STATUS_TABLE_FLAG;
+			dmi->flags = DM_STATUS_TABLE_FLAG | DM_SECURE_DATA_FLAG;
 			snprintf(dmi->name, sizeof(dmi->name), "%s", dm_name);
 			rc = ioctl(fd, DM_TABLE_STATUS, dmi);
 		}
@@ -1261,9 +1886,10 @@ static bool dm_table_is_encrypted(const struct pager_paths *paths,
 	close(fd);
 	if (rc < 0 || dmi->target_count == 0 ||
 	    !(dmi->flags & DM_ACTIVE_PRESENT_FLAG) ||
+	    (dmi->flags & DM_SUSPEND_FLAG) ||
 	    (dmi->flags & DM_BUFFER_FULL_FLAG) ||
 	    dmi->dev != expected_dev)
-		return false;
+		goto out;
 
 	uint32_t limit = (dmi->data_size <= sizeof(buf)) ?
 			 dmi->data_size : (uint32_t)sizeof(buf);
@@ -1274,43 +1900,45 @@ static bool dm_table_is_encrypted(const struct pager_paths *paths,
 	for (uint32_t i = 0; i < dmi->target_count; i++) {
 		if (offset < dmi->data_start ||
 		    offset + sizeof(struct dm_target_spec) > limit)
-			return false;
+			goto out;
 		const struct dm_target_spec *spec =
 			(const struct dm_target_spec *)(buf + offset);
 		if (spec->length == 0 ||
 		    spec->sector_start != expected_sector ||
 		    spec->length > UINT64_MAX - expected_sector)
-			return false;
+			goto out;
 
 		uint32_t param_start = offset + (uint32_t)sizeof(struct dm_target_spec);
 		uint32_t param_end = limit;
 		if (i + 1 < dmi->target_count) {
 			if (spec->next == 0 || spec->next > limit - dmi->data_start)
-				return false;
+				goto out;
 			uint32_t next_off = dmi->data_start + spec->next;
 			if (next_off <= param_start || next_off > limit)
-				return false;
+				goto out;
 			param_end = next_off;
 		}
 		const char *params = (const char *)(buf + param_start);
 		if (!memchr(params, '\0', param_end - param_start))
-			return false;
+			goto out;
 
 		if (!dm_target_is_active_crypt(spec->target_type, params, &saw_inline))
-			return false;
+			goto out;
 		expected_sector += spec->length;
 
 		if (i + 1 < dmi->target_count)
 			offset = dmi->data_start + spec->next;
 	}
 
-	if (expected_sector == 0)
-		return false;
-	if (have_dev_sectors && (dev_sectors == 0 || expected_sector != dev_sectors))
-		return false;
+	if (expected_sector == 0 || expected_sector != dev_sectors)
+		goto out;
 
 	refine_dm_enc_kind(paths, maj, min, saw_inline, kind_out);
-	return true;
+	ok = true;
+
+out:
+	pager_secure_zero(buf, sizeof(buf));
+	return ok;
 }
 
 static bool dev_majmin_is_encrypted(const struct pager_paths *paths,
@@ -1341,6 +1969,8 @@ static bool dev_majmin_is_encrypted(const struct pager_paths *paths,
 			*kind_out = dm_kind;
 			return true;
 		}
+	} else if (errno != ENOENT) {
+		return false;
 	}
 
 	/* 2. If it's a partition, verify its parent block device. */
@@ -1356,6 +1986,8 @@ static bool dev_majmin_is_encrypted(const struct pager_paths *paths,
 					return true;
 			}
 		}
+	} else if (errno != ENOENT) {
+		return false;
 	}
 
 	/* 3. Check slaves/ entries — encrypted iff >=1 slave and EVERY slave is encrypted. */
@@ -1369,7 +2001,14 @@ static bool dev_majmin_is_encrypted(const struct pager_paths *paths,
 	enum pager_enc_kind first_kind = ENC_UNKNOWN;
 
 	struct dirent *de;
-	while ((de = readdir(dir)) != NULL) {
+	for (;;) {
+		errno = 0;
+		de = readdir(dir);
+		if (!de) {
+			if (errno != 0)
+				all_enc = false;
+			break;
+		}
 		if (de->d_name[0] == '.')
 			continue;
 		char devfile[PAGER_PATH_MAX + 400];
@@ -1661,7 +2300,18 @@ static int verify_btrfs_devices_dir(const struct pager_paths *paths,
 	uint64_t member_count = 0;
 	enum pager_enc_kind first_kind = ENC_UNKNOWN;
 	struct dirent *de;
-	while ((de = readdir(dir)) != NULL) {
+	for (;;) {
+		errno = 0;
+		de = readdir(dir);
+		if (!de) {
+			if (errno != 0) {
+				snprintf(detail_out, detail_sz,
+					 "btrfs sysfs devices read error");
+				closedir(dir);
+				return -1;
+			}
+			break;
+		}
 		if (de->d_name[0] == '.')
 			continue;
 		unsigned int dmaj = 0, dmin = 0;
@@ -1738,31 +2388,38 @@ static int check_btrfs_devices_encrypted(const struct pager_paths *paths,
 	uuid[0] = '\0';
 	uint64_t expected_devices = 0;
 
-	/* Query BTRFS_IOC_FS_INFO on swap_dir (or its deepest existing ancestor). */
-	char probe[PAGER_PATH_MAX];
-	if (!pager_resolve_swap_dir(swap_dir, probe, sizeof(probe)))
-		snprintf(probe, sizeof(probe), "%s", swap_dir);
-	while (strlen(probe) > 1) {
-		struct stat st;
-		if (stat(probe, &st) == 0 && S_ISDIR(st.st_mode))
-			break;
-		char *slash = strrchr(probe, '/');
-		if (!slash || slash == probe) {
-			snprintf(probe, sizeof(probe), "/");
-			break;
+	/*
+	 * Query BTRFS_IOC_FS_INFO only on live hosts. Under --root mock
+	 * fixtures (including when TMPDIR itself sits on a Btrfs filesystem),
+	 * match the mock fs under <sys_root>/fs/btrfs/<uuid>/devices by mount
+	 * source maj:min instead of inspecting the host filesystem's UUID.
+	 */
+	if (strcmp(paths->sys_root, "/sys") == 0) {
+		char probe[PAGER_PATH_MAX];
+		if (!pager_resolve_swap_dir(swap_dir, probe, sizeof(probe)))
+			snprintf(probe, sizeof(probe), "%s", swap_dir);
+		while (strlen(probe) > 1) {
+			struct stat st;
+			if (stat(probe, &st) == 0 && S_ISDIR(st.st_mode))
+				break;
+			char *slash = strrchr(probe, '/');
+			if (!slash || slash == probe) {
+				snprintf(probe, sizeof(probe), "/");
+				break;
+			}
+			*slash = '\0';
 		}
-		*slash = '\0';
-	}
 
-	int dfd = open(probe, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (dfd >= 0) {
-		struct pager_btrfs_fs_info_args fi;
-		memset(&fi, 0, sizeof(fi));
-		if (ioctl(dfd, PAGER_BTRFS_IOC_FS_INFO, &fi) == 0) {
-			format_uuid_lower(fi.fsid, uuid);
-			expected_devices = fi.num_devices;
+		int dfd = open(probe, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		if (dfd >= 0) {
+			struct pager_btrfs_fs_info_args fi;
+			memset(&fi, 0, sizeof(fi));
+			if (ioctl(dfd, PAGER_BTRFS_IOC_FS_INFO, &fi) == 0) {
+				format_uuid_lower(fi.fsid, uuid);
+				expected_devices = fi.num_devices;
+			}
+			close(dfd);
 		}
-		close(dfd);
 	}
 
 	char devices_dir[PAGER_PATH_MAX + 320];
@@ -2135,16 +2792,18 @@ static bool zram_candidate_is_unused(const struct pager_paths *paths, int cand)
 	if (read_sys_line(p, val, sizeof(val)) != 0 || strcmp(val, "0") != 0)
 		return false;
 
-	/* Never touch a user-configured zram device with initstate != 0. */
+	/* Never touch a user-configured zram device with initstate != 0 or unreadable. */
 	snprintf(p, sizeof(p), "%s/block/zram%d/initstate", paths->sys_root, cand);
-	if (read_sys_line(p, val, sizeof(val)) == 0 &&
-	    val[0] != '\0' && strcmp(val, "0") != 0)
+	int irc = read_sys_line(p, val, sizeof(val));
+	if (irc != -ENOENT &&
+	    (irc < 0 || (val[0] != '\0' && strcmp(val, "0") != 0)))
 		return false;
 
-	/* Never touch a zram device already bound to a disk backing_dev. */
+	/* Never touch a zram device bound to a disk backing_dev or unreadable. */
 	snprintf(p, sizeof(p), "%s/block/zram%d/backing_dev", paths->sys_root, cand);
-	if (read_sys_line(p, val, sizeof(val)) == 0 &&
-	    val[0] != '\0' && strcmp(val, "none") != 0)
+	int brc = read_sys_line(p, val, sizeof(val));
+	if (brc != -ENOENT &&
+	    (brc < 0 || (val[0] != '\0' && strcmp(val, "none") != 0)))
 		return false;
 
 	return true;

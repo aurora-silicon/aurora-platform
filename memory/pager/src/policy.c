@@ -352,6 +352,12 @@ void pager_policy_evaluate(struct pager_policy_state *st,
 		if (need_grow && cooled && !shrink_in_progress &&
 		    file_count < cfg->max_files &&
 		    next_index < PAGER_MAX_SWAPFILES) {
+			if (pager_kernel_blocks_zswap(cfg, m)) {
+				snprintf(st->reason, sizeof(st->reason),
+					 "%.56s (kernel lacks zswap fix; staying on zram)",
+					 grow_why);
+				return;
+			}
 			if (m->disk.encryption_blocked) {
 				st->disk_guardrail_hit = true;
 				snprintf(st->reason, sizeof(st->reason),

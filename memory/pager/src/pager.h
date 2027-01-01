@@ -25,6 +25,16 @@
 #define PAGER_DEFAULT_SWAP_DIR "/var/swap/aurora-pager"
 #define PAGER_DEFAULT_RUN_DIR "/run/aurora-pagerd"
 
+/*
+ * Minimum kernel release carrying upstream commit bf48a9b4fc64
+ * ("mm/zswap: drop the stale zswap entry of a zero folio").
+ * Kernels below this threshold keep zswap disabled and stay on zram.
+ */
+#define PAGER_ZSWAP_MIN_KERNEL_MAJOR 7U
+#define PAGER_ZSWAP_MIN_KERNEL_MINOR 4U
+#define PAGER_ZSWAP_MIN_AURORA_7_4_REL 30U
+#define PAGER_ZSWAP_MIN_KERNEL_STR "7.4.0-aurora30"
+
 enum pager_pressure {
 	PRESSURE_NORMAL = 0,
 	PRESSURE_WARN = 1,
@@ -182,6 +192,8 @@ struct pager_zswap_metrics {
 struct pager_swap_entry {
 	char path[PAGER_PATH_MAX];
 	char type[32];
+	uint64_t dev;
+	uint64_t ino;
 	uint64_t size_bytes;
 	uint64_t used_bytes;
 	int priority;
@@ -217,6 +229,8 @@ struct pager_disk_metrics {
 struct pager_metrics {
 	int64_t monotonic_sec;
 	uint64_t page_size;
+	char kernel_release[128];
+	bool kernel_zswap_safe;
 	struct pager_mem_metrics mem;
 	struct pager_psi_metrics psi;
 	struct pager_zswap_metrics zswap;
@@ -243,6 +257,7 @@ struct pager_tuning_report {
 	bool zstd_available;
 	bool zswap_configured;
 	bool zswap_skipped_for_zram;
+	bool zswap_skipped_for_kernel;
 	bool zswap_backingless;
 	bool zswap_fallback_set;
 	bool mglru_enabled;
@@ -308,6 +323,8 @@ struct pager_runtime_status {
 	bool zram_fallback_active;
 	bool zram_fallback_failed;
 	bool degraded_no_swap;
+	bool legacy_unencrypted_swap_active;
+	bool legacy_loop_swap_active;
 	struct pager_enc_info enc;
 	struct pager_tuning_report tuning;
 	struct pager_metrics metrics;
@@ -348,6 +365,8 @@ void pager_unescape_proc_path(char *s);
 bool pager_resolve_swap_dir(const char *swap_dir, char *out, size_t out_sz);
 bool pager_disk_swap_allowed(const struct pager_config *cfg,
 			     const struct pager_enc_info *enc);
+bool pager_kernel_blocks_zswap(const struct pager_config *cfg,
+			       const struct pager_metrics *m);
 uint64_t pager_compute_max_swap_bytes(const struct pager_config *cfg,
 				      uint64_t mem_total_bytes);
 uint64_t pager_compute_disk_floor_bytes(const struct pager_config *cfg,
@@ -391,6 +410,9 @@ int pager_collect_metrics(const struct pager_paths *paths,
 int pager_read_self_mem(const struct pager_paths *paths,
 			uint64_t *rss_bytes,
 			uint64_t *locked_bytes);
+int pager_read_kernel_release(const struct pager_paths *paths,
+			      char *out, size_t out_sz);
+bool pager_kernel_supports_zswap(const char *release);
 bool pager_crypto_has_alg(const struct pager_paths *paths, const char *alg);
 
 /* tuning.c */
@@ -429,9 +451,15 @@ int pager_create_and_activate_swapfile(const struct pager_paths *paths,
 				       uint64_t page_size,
 				       int64_t now_sec,
 				       struct pager_managed_file *out);
+bool pager_file_has_swap_header_fd(int fd, int expected_index);
+bool pager_file_has_swap_header_path(const char *path, int expected_index);
+bool pager_dm_cipher_is_allowed(const char *cipher);
+bool pager_swaps_have_legacy_loop(const struct pager_paths *paths,
+				  const struct pager_swaps_snapshot *swaps);
 int pager_deactivate_and_remove_swapfile(const struct pager_fs_ops *ops,
 					 const struct pager_managed_file *f);
-int pager_cleanup_orphan_swapfiles(const char *swap_dir,
+int pager_cleanup_orphan_swapfiles(const struct pager_paths *paths,
+				   const char *swap_dir,
 				   const struct pager_swaps_snapshot *swaps);
 size_t pager_adopt_active_swapfiles(const char *swap_dir,
 				    const struct pager_swaps_snapshot *swaps,

@@ -93,33 +93,45 @@ int pager_apply_tuning(const struct pager_paths *paths,
 	bool zswap_present = path_exists(p);
 
 	bool want_zswap = false;
-	if (zswap_present) {
-		if (cfg->zswap_mode == ZSWAP_MODE_ENABLE) {
-			want_zswap = true;
-		} else if (cfg->zswap_mode == ZSWAP_MODE_AUTO) {
-			if (metrics->swaps.has_zram) {
-				/*
-				 * Never enable zswap while /dev/zram* is active
-				 * (even when backingless zswap is supported):
-				 * Linux routes swap-out to zram0 by priority and
-				 * zswap writeback/eviction into zram0 causes
-				 * double-compression and swap-device write errors.
-				 * If zswap was already enabled (e.g. kernel cmdline),
-				 * explicitly disable it.
-				 */
-				report->zswap_skipped_for_zram = true;
-				want_zswap = false;
-				if (metrics->zswap.enabled) {
-					int zrc = write_sysfs_str(p, "N");
-					if (zrc < 0) {
-						fprintf(stderr,
-							"aurora-pagerd: warning: failed to disable zswap while zram is active (%s)\n",
-							strerror(-zrc));
-					}
+	if (zswap_present && cfg->zswap_mode != ZSWAP_MODE_DISABLE) {
+		if (!metrics->kernel_zswap_safe) {
+			/*
+			 * Refuse to enable zswap on kernels lacking upstream
+			 * commit bf48a9b4fc64 (zero-folio stale zswap entry
+			 * invalidation). Disable zswap if already active.
+			 */
+			report->zswap_skipped_for_kernel = true;
+			want_zswap = false;
+			if (metrics->zswap.enabled) {
+				int zrc = write_sysfs_str(p, "N");
+				if (zrc < 0) {
+					fprintf(stderr,
+						"aurora-pagerd: warning: failed to disable zswap on unsupported kernel '%s' (%s)\n",
+						metrics->kernel_release[0] ? metrics->kernel_release : "unknown",
+						strerror(-zrc));
 				}
-			} else {
-				want_zswap = true;
 			}
+		} else if (metrics->swaps.has_zram) {
+			/*
+			 * Never enable zswap while /dev/zram* is active (for
+			 * both auto and enable modes, and even when backingless
+			 * zswap is supported): Linux routes swap-out to zram by
+			 * priority and zswap writeback/eviction into zram causes
+			 * double-compression and swap-device write errors.
+			 * If zswap was already enabled, explicitly disable it.
+			 */
+			report->zswap_skipped_for_zram = true;
+			want_zswap = false;
+			if (metrics->zswap.enabled) {
+				int zrc = write_sysfs_str(p, "N");
+				if (zrc < 0) {
+					fprintf(stderr,
+						"aurora-pagerd: warning: failed to disable zswap while zram is active (%s)\n",
+						strerror(-zrc));
+				}
+			}
+		} else {
+			want_zswap = true;
 		}
 	}
 
