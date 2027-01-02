@@ -206,6 +206,14 @@ def evaluate_boot_report(
     if require_topbar:
         failures.extend(_topbar_failures(report, boot_num))
 
+    owner_user = str(report.get("owner_user") or "")
+    if owner_user and report.get("owner_sudo_allowed") is False:
+        raw_groups = report.get("owner_groups") or [
+            g for g in str(report.get("owner_groups_raw") or "").split(",") if g
+        ]
+        groups = ",".join(str(g) for g in raw_groups) or "none"
+        failures.append(f"boot {boot_num}: owner account {owner_user!r} cannot use sudo (groups={groups})")
+
     # The shell collector used without Python writes comma-separated names.
     units = report.get("failed_units") or (report.get("failed_units_raw") or "").split(",")
     failed_units = [u for u in units if u and u not in allowed]
