@@ -21,7 +21,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / 'secboot/aurora-secboot'
-SECURE = ' module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0'
+SECURE = ' module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0 iommu.strict=1'
 loader = importlib.machinery.SourceFileLoader('aurora_secboot', str(CLI))
 spec = importlib.util.spec_from_loader('aurora_secboot', loader)
 sb = importlib.util.module_from_spec(spec)
@@ -196,12 +196,22 @@ class CmdlineTests(TempCase):
                    'module.sig_enforce=0', 'module.sig-enforce=0', 'efi=novamap', 'panic=10',
                    'systemd.watchdog_sec=60', 'systemd.watchdog-sec=60',
                    'sysctl.kernel.kexec_load_disabled=0', 'sysctl.kernel/kexec_load_disabled=0',
-                   'sysctl.kernel.kexec-load-disabled=0', 'iommu.passthrough=1']
-        kept = ['root=UUID=x', 'sysctl.kernel.panic_on_oops=1', 'iommu.strict=1', 'ro', 'rhgb', 'quiet', 'rootflags=subvol=root', 'rd.luks.uuid=y',
+                   'sysctl.kernel.kexec-load-disabled=0', 'iommu.passthrough=1',
+                   'iommu=off', 'iommu=pt', 'iommu.strict=0', 'iommu.strict=1', 'selinux=0', 'enforcing=0',
+                   'apparmor=0', 'lsm=landlock,yama,bpf', 'security=none', 'resume=UUID=x',
+                   'resume_offset=42', 'mitigations=off', 'nokaslr',
+                   'systemd.run=/bad', 'rd.systemd.run_success_action=exit',
+                   'systemd.setenv=X=Y', 'rd.systemd.mask=x.service', 'systemd.wants=x.service',
+                   '"iommu.strict=0"', 'iommu.strict="off"', '"init=/bad"',
+                   'systemd."run"=/bad', 'systemd.verity="off"']
+        kept = ['root=UUID=x', 'sysctl.kernel.panic_on_oops=1', 'ro', 'rhgb', 'quiet', 'rootflags=subvol=root', 'rd.luks.uuid=y',
                 'systemd.show_status=auto', 'initrd_extra=1', 'singleuser=0', 'apple_dcp.show_notch=1',
-                'foo="a b"', 'panicky=1']
+                'foo="a b"', 'panicky=1', 'selinux=1', 'enforcing=1', 'apparmor=1',
+                'security=selinux', 'security=apparmor', 'mitigations=auto,nosmt']
         for token in refused:
             self.assertIsNotNone(sb.refused(token, False), token)
+            if token not in ('panic=10', 'systemd.watchdog_sec=60', 'systemd.watchdog-sec=60'):
+                self.assertIsNotNone(sb.refused(token, True), token)
         for token in kept:
             self.assertIsNone(sb.refused(token, False), token)
         for token in ('panic=10', 'systemd.watchdog_sec=60'):
@@ -209,6 +219,20 @@ class CmdlineTests(TempCase):
         for token in ('systemd.debug_shell=1', 'init=/bin/sh', 'lockdown=none', 'efi=novamap',
                       'sysctl.kernel.kexec_load_disabled=0', 'iommu.passthrough=1'):
             self.assertIsNotNone(sb.refused(token, True), token)
+
+    def test_signed_cmdline_removes_policy_downgrades_even_in_lab(self):
+        fx = self.fixture()
+        (fx.root / 'etc/kernel/cmdline').write_text(
+            'root=UUID=x ro quiet security=apparmor iommu.strict=1 '
+            '"iommu.strict=0" selinux=0 '
+            'systemd.mask=x.service rd.systemd.setenv=X=Y '
+            'resume=UUID=x mitigations=off nokaslr foo="a b"\n')
+        for args in ((), ('--lab',)):
+            r = fx.run('cmdline', *args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout, 'root=UUID=x ro quiet security=apparmor '
+                                      'foo="a b" aurora.vendorfw=none lockdown=integrity' + SECURE + '\n')
+            self.assertGreaterEqual(r.stderr.count('removed'), 8)
 
     def test_verity_cannot_be_switched_off_or_weakened(self):
         for token in ('systemd.verity=0', 'systemd.verity=no', 'rd.systemd.verity=false', 'systemd.verity=off', 'systemd.verity=f', 'systemd.verity=F',
@@ -268,10 +292,21 @@ class CmdlineTests(TempCase):
         self.assertEqual(security(), [], 'Fedora keeps the kernel default')
         (fx.root / 'etc/selinux/config').unlink()
         self.assertEqual(security(), ['security=apparmor'])
-        for own in ('security=selinux', 'security=apparmor', 'lsm=landlock,yama,bpf'):
+        for own in ('security=selinux', 'security=apparmor'):
             with self.subTest(own=own):
                 cmdline.write_text(f'root=UUID=x ro {own}\n')
                 self.assertEqual(security(), [own])
+        for explicit in ('lsm=landlock,yama,bpf', 'lsm=lockdown,yama,integrity,apparmor,bpf',
+                         '"lsm=lockdown,yama,integrity,apparmor,bpf"',
+                         'lsm="lockdown,yama,integrity,apparmor,bpf"', 'l"sm"=apparmor',
+                         'security=none', 'security=smack'):
+            with self.subTest(explicit=explicit):
+                cmdline.write_text(f'root=UUID=x ro {explicit}\n')
+                for args in ((), ('--lab',)):
+                    result = fx.run('cmdline', *args)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(result.stdout, '')
+                    self.assertIn('secure-path command line', result.stderr)
         cmdline.unlink()
         proc.write_text('BOOT_IMAGE=/vmlinuz-7.3.0 root=UUID=x ro quiet\n')
         self.assertEqual(security(), ['security=apparmor'], 'an update from a kernel that needed no option')
