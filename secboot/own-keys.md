@@ -21,7 +21,9 @@ own key. Use Aurora-managed, or a newer release.
    files on flash storage does not guarantee prior copies are removed. If you want a fresh Stage 2
    key, replace it before step 2 (see
    [Replacing the installer's Stage 2 key](#replacing-the-installers-stage-2-key)).
-2. Make your kernel keys, sign the kernel, use it, and sign the startup software:
+2. Finish first-boot setup (including setting your disk encryption password so the temporary
+   first-boot disk key is retired), then make your kernel keys, sign the kernel, use it, and sign
+   the startup software:
 
    ```
    sudo aurora-secboot keys create
@@ -42,8 +44,8 @@ You can only replace the installer-staged Stage 2 key before creating UEFI keys 
 before enrolling an enforcing Stage 1. If UEFI keys already exist or Stage 1 is already enforcing,
 replacing the Stage 2 key is not supported yet.
 
-While your Mac is still on a check-only (`audit`) Stage 1 and has no UEFI keys yet, run these steps
-in order:
+While your Mac is still on a check-only (`audit`) Stage 1, first-boot disk encryption is finished,
+and no UEFI keys exist yet, run these steps in order:
 
 1. Remove the adopted Stage 2 key pair:
 

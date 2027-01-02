@@ -952,10 +952,70 @@ def ensure_key_dir(sysobj, kd):
     restorecon(sysobj, os.path.dirname(kd))
 
 
+# First-boot disk encryption artifacts written by aurora-initrd-root / aurora-firstboot.
+# Until the temporary LUKS keyslot is retired and first-boot rekey finishes, creating
+# private signing keys on this machine would place them on a volume unlocked by a
+# plaintext key file on /boot (or mid-conversion state).
+FIRSTBOOT_DISK_KEY_PATHS = (
+    '/boot/omarchy/luks-key',
+    '/var/lib/aurora/firstboot/luks-key',
+    '/boot/omarchy/luks-header-before-recovery.bin',
+    '/var/lib/aurora/firstboot/rekey-in-progress',
+)
+FIRSTBOOT_ENCRYPT_STATE_PATH = '/boot/omarchy/encrypt.state'
+FIRSTBOOT_ENCRYPT_DONE_PHASES = ('declined', 'finished')
+
+
+def _check_firstboot_disk_key_retired(sysobj):
+    """Refuse private key creation while first-boot disk encryption or its temporary key is active.
+
+    Unencrypted installs (no encrypt.state or phase=declined) and finished encrypted installs
+    (phase=finished with no temporary key, header backup, or rekey-in-progress marker) pass.
+    """
+    present = []
+    for rel in FIRSTBOOT_DISK_KEY_PATHS:
+        p = sysobj.path(rel)
+        if os.path.lexists(p):
+            present.append(rel)
+    state_p = sysobj.path(FIRSTBOOT_ENCRYPT_STATE_PATH)
+    unfinished_phase = None
+    if os.path.lexists(state_p):
+        f = open_regular(state_p, 'first-boot encryption journal')
+        if f is None:
+            unfinished_phase = 'unreadable'
+        else:
+            try:
+                with f:
+                    text = f.read().decode('utf-8', errors='replace')
+            except OSError as e:
+                raise Refusal(f'cannot read first-boot encryption journal {state_p}: {e.strerror}.') from e
+            phase = None
+            for raw in text.splitlines():
+                line = raw.strip()
+                if not line or line.startswith('#'):
+                    continue
+                if '=' in line:
+                    k, v = line.split('=', 1)
+                    if k.strip() == 'phase':
+                        phase = v.strip()
+            if phase not in FIRSTBOOT_ENCRYPT_DONE_PHASES:
+                unfinished_phase = phase or 'missing'
+    if present or unfinished_phase is not None:
+        details = list(present)
+        if unfinished_phase is not None:
+            details.append(f'{FIRSTBOOT_ENCRYPT_STATE_PATH} (phase={unfinished_phase})')
+        raise Refusal(
+            f'refusing to create private signing keys while first-boot disk encryption is unfinished '
+            f'({", ".join(details)}). Finish first-boot setup to set your disk password and retire '
+            'the temporary LUKS key before running "aurora-secboot keys create".'
+        )
+
+
 def cmd_keys_create(sysobj, cfg, args):
     if cfg['KEY_OWNER'] == 'aurora':
         raise Refusal('KEY_OWNER=aurora keeps no private key on this machine; '
                       'set KEY_OWNER=owner or both in /etc/aurora/secboot.conf to make owner keys.')
+    _check_firstboot_disk_key_retired(sysobj)
     kd = sysobj.key_dir(cfg)
     present = [f for k in UEFI_KEYS for f in (k + '.key', k + '.crt') if os.path.exists(os.path.join(kd, f))]
     if present and not args.force:

@@ -616,6 +616,59 @@ class KeyTests(TempCase):
         self.assertTrue((d / 'policy').exists())
 
 
+class CustodyHardeningTests(TempCase):
+    def handoff(self, fx, seed, pub=None, owner='KEY_OWNER=owner\n'):
+        d = fx.esp / 'aurora/secboot'
+        d.mkdir(parents=True, exist_ok=True)
+        (d / 'stage2.key').write_bytes(seed)
+        (d / 'stage2.pub').write_bytes(pub if pub is not None else sb.ed25519_public(seed))
+        if owner:
+            (d / 'owner').write_text(owner)
+        return d
+
+    def test_keys_create_refuses_unfinished_firstboot_encryption_and_allows_done_states(self):
+        for rel, content in (
+            ('boot/omarchy/luks-key', b'k' * 64),
+            ('var/lib/aurora/firstboot/luks-key', b'k' * 64),
+            ('boot/omarchy/luks-header-before-recovery.bin', b'LUKS'),
+            ('var/lib/aurora/firstboot/rekey-in-progress', b'1\n'),
+            ('boot/omarchy/encrypt.state', b'format=1\nphase=configured\n'),
+            ('boot/omarchy/encrypt.state', b'format=1\nphase=reencrypting\n'),
+            ('boot/omarchy/encrypt.state', b'format=1\n'),
+        ):
+            with self.subTest(artifact=rel, content=content):
+                fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+                p = fx.root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(content)
+                r = fx.run('keys', 'create')
+                self.assertEqual(r.returncode, 1)
+                self.assertIn('first-boot disk encryption is unfinished', r.stderr)
+                self.assertFalse(fx.keys.exists(), 'refusal must not create KEY_DIR')
+
+        # Symlinked encrypt.state also fails closed.
+        fx_sym = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        (fx_sym.root / 'boot/omarchy').mkdir(parents=True, exist_ok=True)
+        (fx_sym.root / 'tmp_state').write_text('format=1\nphase=finished\n')
+        os.symlink(str(fx_sym.root / 'tmp_state'), fx_sym.root / 'boot/omarchy/encrypt.state')
+        r_sym = fx_sym.run('keys', 'create')
+        self.assertEqual(r_sym.returncode, 1)
+        self.assertIn('symlink', r_sym.stderr)
+        self.assertFalse(fx_sym.keys.exists())
+
+        # Unencrypted (absent or phase=declined) and finished installs succeed.
+        for state_text in (None, 'format=1\nphase=declined\n', 'format=1\nphase=finished\n'):
+            with self.subTest(state=state_text):
+                fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+                if state_text is not None:
+                    st = fx.root / 'boot/omarchy/encrypt.state'
+                    st.parent.mkdir(parents=True, exist_ok=True)
+                    st.write_text(state_text)
+                r = fx.run('keys', 'create')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue((fx.keys / 'db.key').exists())
+
+
 class UkiTests(TempCase):
     def test_build_signs_with_the_db_key(self):
         fx = self.fixture()
