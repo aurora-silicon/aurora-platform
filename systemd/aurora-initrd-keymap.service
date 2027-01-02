@@ -1,10 +1,13 @@
 [Unit]
 Description=Give the Aurora disk password prompt the system keymap
 # Rebuilds the initrds only when the keyboard they carry is not the one in
-# /etc/vconsole.conf (Debian, Ubuntu: /etc/default/keyboard). Started by aurora-initrd-keymap.path and after the
+# /etc/vconsole.conf (Debian, Ubuntu: /etc/default/keyboard). Queued on a keyboard change and after the
 # owner's password first unlocks the disk.
 ConditionPathExists=/etc/aurora/image-layout
 RequiresMountsFor=/boot
+# Allow all 20 queued checks and the direct start at first login.
+StartLimitIntervalSec=10s
+StartLimitBurst=21
 
 [Service]
 Type=oneshot

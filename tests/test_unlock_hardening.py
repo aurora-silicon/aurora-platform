@@ -258,6 +258,216 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual((status, did), (0, False), log)
         self.assertIn('asks for the disk password with the US keyboard', log)
 
+    def test_lsinitrd_reports_an_empty_file_for_links(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            (Path(temporary) / 'default-keyboard').touch()
+            (Path(temporary) / 'debian_version').touch()
+            stubs = r'''
+                lsinitrd() {
+                    if [[ ${2:-} == -f ]]; then
+                        if [[ $3 == etc/real ]]; then echo 'XKBLAYOUT="de"'; fi
+                        return 0
+                    fi
+                    echo '-rw-r--r-- 1 root root 15 Dec 28 12:00 etc/real'
+                    echo 'lrwxrwxrwx 1 root root  4 Dec 28 12:00 etc/link -> real'
+                    echo 'lrwxrwxrwx 1 root root  8 Dec 28 12:00 top -> etc/real'
+                    echo "$entry"
+                }'''
+            for target, status, text in [
+                    ('../real', 0, 'XKBLAYOUT=de'), ('/etc/link', 0, 'XKBLAYOUT=de'),
+                    ('/top', 0, 'XKBLAYOUT=de'), ('keyboard', 1, ''), ('missing', 1, ''), ('../*', 1, ''),
+                    ('empty', 0, 'us'), ('hardlink', 1, '')]:
+                with self.subTest(target):
+                    entry = f'lrwxrwxrwx 1 root root 4 Dec 28 12:00 etc/default/keyboard -> {target}'
+                    if target in ('empty', 'hardlink'):
+                        links = 1 if target == 'empty' else 2
+                        entry = f'-rw-r--r-- {links} root root 0 Dec 28 12:00 etc/default/keyboard'
+                    result = self.run_keyboard(temporary, f"entry='{entry}'; initrd_keyboard image", extra=stubs)
+                    self.assertEqual((result.returncode, result.stdout.strip()), (status, text), result.stderr)
+
+    def test_dracut_hard_link_can_carry_data_under_another_name(self):
+        stubs = r"""
+            mktemp() {
+                mkdir "$AURORA_RUN_DIR/extract" || return 1
+                echo "$AURORA_RUN_DIR/extract"
+            }
+            lsinitrd() {
+                if [[ $1 == --unpack ]]; then
+                    [[ $2 == /*/image && $3 == etc/vconsole.conf && $# == 3 ]] || return 1
+                    mkdir etc
+                    case $mode in
+                        missing) return 0 ;;
+                        empty) : > "$3" ;;
+                        partial) echo KEYMAP=fr > "$3"; return 1 ;;
+                        *) echo KEYMAP=de > "$3" ;;
+                    esac
+                elif [[ ${2:-} != -f ]]; then
+                    echo '-rw-r--r-- 2 root root 0 Dec 28 12:00 etc/vconsole.conf'
+                    echo '-rw-r--r-- 2 root root 10 Dec 28 12:00 etc/other'
+                fi
+            }"""
+        for mode in ('complete', 'missing', 'empty', 'partial'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                result = self.run_keyboard(tmp, f'mode={mode}; initrd_keyboard image', extra=stubs)
+                expected = (0, 'KEYMAP=de') if mode == 'complete' else (1, '')
+                self.assertEqual((result.returncode, result.stdout.strip()), expected, result.stderr)
+                self.assertFalse((Path(tmp) / 'extract').exists())
+
+    def test_mkinitcpio_reads_one_file_and_distinguishes_an_unreadable_image(self):
+        # Force the Arch reader even on hosts with dracut. The archive may
+        # be much larger than the space available for extraction.
+        stubs = r"""
+            command() { [[ ${2:-} != lsinitrd ]] && builtin command "$@"; }
+            mktemp() {
+                if [[ $mode == full && $2 != /var/tmp/* ]]; then return 1; fi
+                mkdir "$AURORA_RUN_DIR/extracted"
+                echo "$AURORA_RUN_DIR/extracted"
+            }
+            lsinitcpio() {
+                if [[ $1 != -x ]]; then echo etc/vconsole.conf; return; fi
+                echo extracted >> "$AURORA_RUN_DIR/log"
+                mkdir -p etc
+                case $mode in
+                    partial) echo KEYMAP=fr > etc/vconsole.conf; return 1 ;;
+                    missing) return 0 ;;
+                    empty) : > etc/vconsole.conf ;;
+                    *) echo KEYMAP=de > etc/vconsole.conf ;;
+                esac
+            }
+            bsdtar() {
+                [[ $* == '-xOf image etc/vconsole.conf' ]] || return 1
+                case $mode in
+                    direct) echo KEYMAP=de ;;
+                    link) return 0 ;;
+                    *) echo KEYMAP=fr; return 1 ;;
+                esac
+            }
+        """
+        for mode, status, text in [('direct', 0, 'KEYMAP=de'), ('fallback', 0, 'KEYMAP=de'),
+                                   ('link', 0, 'KEYMAP=de'), ('full', 0, 'KEYMAP=de'),
+                                   ('empty', 0, 'us'),
+                                   ('partial', 1, ''), ('missing', 1, '')]:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                result = self.run_keyboard(temporary, f'mode={mode}; initrd_keyboard image', extra=stubs)
+                self.assertEqual((result.returncode, result.stdout.strip()), (status, text), result.stderr)
+                self.assertEqual((Path(temporary) / 'log').exists(), mode != 'direct')
+                self.assertFalse((Path(temporary) / 'extracted').exists())
+
+    def test_mkinitcpio_checks_space_for_each_image_before_rebuilding(self):
+        stubs = r"""
+            command() { [[ ${2:-} != dracut ]] && builtin command "$@"; }
+            mktemp() {
+                local name=ordinary
+                [[ $2 != /var/tmp/* ]] || name=alternate
+                mkdir "$AURORA_RUN_DIR/$name" || return 1
+                echo "$AURORA_RUN_DIR/$name"
+            }
+            lsinitcpio() {
+                [[ $1 == -x ]] || return 0
+                touch partial
+                [[ $2 == *fallback* ]] || return 0
+                [[ $mode == enough || ( $mode == retry && $PWD == */alternate ) ]]
+            }
+            mkinitcpio() {
+                [[ $1 == -P ]]
+                echo "build $TMPDIR"
+            }
+        """
+        for mode, expected in [('enough', 'build /limited'), ('retry', 'build /var/tmp'), ('full', '')]:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'boot').mkdir()
+                for image in ('initramfs-test.img', 'initramfs-z-fallback.img'):
+                    (root / 'boot' / image).touch()
+                result = self.run_keyboard(root, f'mode={mode}; TMPDIR=/limited; rebuild_initrds', extra=stubs)
+                self.assertEqual((result.returncode, result.stdout.strip()),
+                                 (0 if expected else 1, expected), result.stderr)
+                for name in ('ordinary', 'alternate'):
+                    self.assertFalse((root / name).exists())
+
+    def test_mkinitcpio_needs_room_to_replace_boot_images(self):
+        # A 16 KiB image needs strictly more than 20 KiB free, otherwise
+        # mkinitcpio writes in place. Allow for earlier presets growing too.
+        stubs = r"""
+            command() { [[ ${2:-} != dracut && ${2:-} != lsinitcpio ]] && builtin command "$@"; }
+            stat() {
+                if [[ $1 == -f ]]; then
+                    [[ $available != unknown ]] || return 1
+                    echo "$available 4096"
+                elif [[ $fallback == separate && ${!#} == *fallback* ]]; then
+                    echo '0 8192'
+                else
+                    builtin command stat "$@"
+                fi
+            }
+            mkinitcpio() { echo built; }
+        """
+        cases = [('none', 5, False), ('none', 6, True), ('none', 'unknown', False),
+                 ('same', 6, False), ('same', 7, True), ('separate', 6, True)]
+        for fallback, available, ok in cases:
+            with self.subTest(fallback=fallback, available=available), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                boot = root / 'boot'
+                boot.mkdir()
+                (boot / 'initramfs-test.img').write_bytes(bytes(16384))
+                if fallback != 'none':
+                    (boot / 'initramfs-test-fallback.img').write_bytes(bytes(8192))
+                for name in ('initramfs-rescue.img', 'initrd.img-kdump'):
+                    (boot / name).write_bytes(bytes(65536))
+                action = f'fallback={fallback}; available={available}; rebuild_initrds'
+                result = self.run_keyboard(root, action, extra=stubs)
+                self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
+                self.assertEqual(result.stdout.strip(), 'built' if ok else '')
+                if not ok:
+                    self.assertIn('boot image', (root / 'log').read_text())
+
+    def test_mkinitcpio_also_needs_room_for_depmod(self):
+        stubs = r"""
+            command() { [[ ${2:-} != dracut ]] && builtin command "$@"; }
+            lsinitcpio() {
+                [[ $1 == -x ]] || return 0
+                mkdir -p usr/lib/modules/example
+            }
+            mkinitcpio() { echo "build $TMPDIR"; }
+            initrd_depmod_fits() {
+                [[ -d usr/lib/modules/example && $PWD == /var/tmp/* && $allow == yes ]]
+            }
+        """
+        for allow, expected in [('yes', 'build /var/tmp'), ('no', '')]:
+            with self.subTest(allow=allow), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'boot').mkdir()
+                (root / 'boot/initramfs-test.img').touch()
+                result = self.run_keyboard(root, stubs + f'allow={allow}; TMPDIR={tmp}; rebuild_initrds')
+                self.assertEqual((result.returncode, result.stdout.strip()),
+                                 (0 if expected else 1, expected), result.stderr)
+                self.assertFalse(list(root.glob('aurora-check.*')))
+
+    def test_sd_vconsole_can_add_the_first_keyboard_file(self):
+        # sd-vconsole skips missing and empty files on the initial build.
+        stubs = r"""
+            command() { [[ ${2:-} != lsinitrd && ${2:-} != dracut ]] && builtin command "$@"; }
+            lsinitcpio() {
+                if [[ $1 == -x ]]; then return 0; fi
+                echo usr/bin/loadkeys
+                if [[ $hook == yes ]]; then echo usr/lib/systemd/systemd-vconsole-setup; fi
+                if [[ -f $AURORA_RUN_DIR/carried ]]; then echo etc/vconsole.conf; fi
+            }
+            bsdtar() { cat "$AURORA_RUN_DIR/carried"; }
+            mkinitcpio() {
+                echo rebuilt
+                cp "$AURORA_VCONSOLE_CONF" "$AURORA_RUN_DIR/carried"
+            }
+        """
+        for hook, keymap, expected in [('yes', 'de', 'rebuilt'), ('yes', 'us', ''), ('no', 'de', '')]:
+            with self.subTest(hook=hook, keymap=keymap), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'boot').mkdir()
+                (root / 'boot/initramfs-test.img').touch()
+                result = self.run_keyboard(root, f'hook={hook}; prompt_follows_keyboard certain',
+                                           vconsole=f'KEYMAP={keymap}\n', extra=stubs)
+                self.assertEqual((result.returncode, result.stdout.strip()), (0, expected), result.stderr)
+
     def test_unreadable_initrds_are_rebuilt_before_the_key_goes(self):
         for action, rebuilt in (('prompt_follows_keyboard certain', True), ('sync_initrd_keymap', False)):
             with self.subTest(action), tempfile.TemporaryDirectory() as temporary:
@@ -327,8 +537,25 @@ class KeyboardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             subprocess.run(['make', '-s', 'install-common', 'DESTDIR=' + temporary], cwd=ROOT, check=True)
             units = Path(temporary) / 'usr/lib/systemd/system'
-            self.assertTrue((units / 'aurora-initrd-keymap.path').is_file())
-            self.assertTrue((units / 'aurora-initrd-keymap.service').is_file())
+            # A write after the last read must still queue a fresh check.
+            # A path stops watching while its target is active.
+            watch = (units / 'aurora-initrd-keymap.path').read_text().splitlines()
+            self.assertIn('PathChanged=/etc/default/keyboard', watch)
+            self.assertIn('PathChanged=/etc/vconsole.conf', watch)
+            self.assertIn('Unit=aurora-initrd-keymap-queue.service', watch)
+            queue = (units / 'aurora-initrd-keymap-queue.service').read_text().splitlines()
+            self.assertIn('After=aurora-initrd-keymap.service', queue)
+            self.assertIn('OnSuccess=aurora-initrd-keymap.service', queue)
+            self.assertIn('Type=oneshot', queue)
+            self.assertNotIn('RemainAfterExit=yes', queue)
+            worker = (units / 'aurora-initrd-keymap.service').read_text().splitlines()
+            # Even no-op writes count towards the service start limits.
+            # A full window of queued checks must fit on both sides.
+            self.assertIn('ExecStart=/usr/bin/sleep 0.5', queue)
+            for unit in (queue, worker):
+                self.assertIn('StartLimitIntervalSec=10s', unit)
+            self.assertIn('StartLimitBurst=20', queue)
+            self.assertIn('StartLimitBurst=21', worker)  # also started at first login
 
 
 class TemporaryKeyTests(unittest.TestCase):

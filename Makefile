@@ -41,6 +41,7 @@ install-common:
 	install -Dm644 systemd/user/aurora-install-report-ask.service $(DESTDIR)$(LIBDIR)/systemd/user/aurora-install-report-ask.service
 	ln -sfn ../aurora-install-report-ask.path $(DESTDIR)$(LIBDIR)/systemd/user/graphical-session.target.wants/aurora-install-report-ask.path
 	install -Dm644 systemd/aurora-initrd-keymap.path $(DESTDIR)$(LIBDIR)/systemd/system/aurora-initrd-keymap.path
+	install -Dm644 systemd/aurora-initrd-keymap-queue.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-initrd-keymap-queue.service
 	install -Dm644 systemd/aurora-initrd-keymap.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-initrd-keymap.service
 	install -Dm644 systemd/aurora-display-manager.conf $(DESTDIR)$(LIBDIR)/systemd/system/display-manager.service.d/aurora-firstboot.conf
 	install -Dm644 systemd/aurora-greetd-gpu.conf $(DESTDIR)$(LIBDIR)/systemd/system/greetd.service.d/aurora-gpu-ready.conf
