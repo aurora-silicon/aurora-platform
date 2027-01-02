@@ -264,6 +264,14 @@ python3 attestation/sep_csr_service.py /path/to/release_dir \
   --allow-expired-oic-leaf
 ```
 
+The reference HTTP service requires a sealed-hashes-bound attested key by
+default, whether constructed in Python or launched through the CLI. The
+existing `--require-sealed-hashes-bound` option remains accepted. This does
+not attest a separate disk key, nor does it turn measured-only policy into
+OS enforcement. Keep the reference service loopback-only unless protected
+by authenticated admission and request rate limiting: the bounded pending
+challenge queue is not a denial-of-service defense.
+
 Pass `--allow-expired-oic-leaf` when verifying installed Macs whose
 `LocalPolicy` `OIC` leaf certificate has passed its 72-hour issuance window
 (Sub CA validity is still enforced), and `--allow-expired-leaf` only when
