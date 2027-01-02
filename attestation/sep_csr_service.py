@@ -43,6 +43,9 @@ _MEASURED_OK_IN_ENFORCING = frozenset({"cmdline"})
 # (mine); state=partial means an earlier stage did not verify Stage 2.
 SECBOOT_POLICY_FORMAT = "stage={stage};policy={policy};state={state};flavour={flavour}"
 SECBOOT_VALID_FLAVOURS = ("secure", "dev")
+# A policy with any other field is a format this verifier does not know: refuse it
+# rather than ignore the field. Extend this only with an explicitly versioned format.
+SECBOOT_POLICY_FIELDS = ("stage", "policy", "state", "flavour")
 _CANONICAL_ENFORCING_POLICIES: dict[bytes, str] = {
     hashlib.sha384(policy.encode("ascii")).digest(): policy
     for policy in (
@@ -63,8 +66,10 @@ def parse_secboot_policy(raw: str) -> dict[str, str]:
         require(bool(sep) and bool(key) and bool(val), f"malformed secboot_policy entry {item!r}")
         require(key not in fields, f"duplicate secboot_policy key {key!r}")
         fields[key] = val
-    for req_key in ("stage", "policy", "state", "flavour"):
+    for req_key in SECBOOT_POLICY_FIELDS:
         require(req_key in fields, f"secboot_policy missing required key {req_key!r}")
+    unknown = sorted(set(fields) - set(SECBOOT_POLICY_FIELDS))
+    require(not unknown, f"unsupported secboot_policy fields: {unknown}")
     return fields
 
 
