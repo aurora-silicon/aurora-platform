@@ -91,7 +91,7 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
         self.svc = SepCsrVerifierService(
             self.rel_dir,
             trust_anchors=self.trust_anchors,
-            require_sealed_hashes_bound=True,
+            # Exercise the service's secure default.
             allow_expired_oic_leaf=True,
             now=self.now,
         )
@@ -700,7 +700,7 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
 
     def test_cli_parse_args_and_oic_leaf_expiry_policy(self):
         defaults = parse_args([str(self.rel_dir), "--trust-anchors", "/tmp/anchors.json"])
-        self.assertFalse(defaults.require_sealed_hashes_bound)
+        self.assertTrue(defaults.require_sealed_hashes_bound)
         self.assertFalse(defaults.allow_expired_leaf)
         self.assertFalse(defaults.allow_expired_oic_leaf)
 

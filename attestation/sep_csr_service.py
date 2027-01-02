@@ -49,7 +49,7 @@ class SepCsrVerifierService:
         *,
         trust_anchors_path: Path | None = None,
         trust_anchors=None,
-        require_sealed_hashes_bound: bool = False,
+        require_sealed_hashes_bound: bool = True,
         require_exact_components: bool = True,
         allow_expired_leaf: bool = False,
         allow_expired_oic_leaf: bool = False,
@@ -329,7 +329,8 @@ def parse_args(argv=None):
     p.add_argument("--trust-anchors", type=Path, required=True)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8089)
-    p.add_argument("--require-sealed-hashes-bound", action="store_true")
+    p.add_argument("--require-sealed-hashes-bound", action="store_true", default=True,
+                   help="Require the attested key to bind sealed hashes (default)")
     p.add_argument(
         "--allow-expired-leaf",
         action="store_true",
