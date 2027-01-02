@@ -1,0 +1,1082 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""Manage Aurora verified read-only A/B dm-verity roots and LUKS2 state policy.
+
+Python 3 standard library only. External tools: veritysetup, dmsetup,
+cryptsetup, sfdisk (optional --gpt), and aurora-secboot.
+Exit status: 0 on success, 1 on refusal, 2 on usage errors.
+"""
+import argparse
+import errno
+import fcntl
+import hashlib
+import json
+import mmap
+import os
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+STATE_DIR = '/var/lib/aurora/verified-root'
+ETC_DIR = '/etc/aurora/verified-root'
+RUN_DIR = '/run/aurora-verified-root'
+TRIAL_DEV_DEFAULT = '/dev/disk/by-partlabel/aurora-trial'
+TRIAL_RECORD_SIZE = 4096
+BLKFLSBUF = 0x1261
+BLKGETSIZE64 = 0x80081272
+TRUSTED_PATH = '/usr/sbin:/usr/bin:/sbin:/bin'
+ALLOWED_VERITY_OPTS = frozenset({'restart_on_corruption', 'panic_on_corruption'})
+UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
+KVER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9+._-]*$')
+HASH_RE = re.compile(r'^[0-9a-f]{64}$')
+SALT_RE = re.compile(r'^(?:-|([0-9a-fA-F]{2})+)$')
+DEVNUM_RE = re.compile(r'^\d+:\d+$')
+ASCII_DIGITS_RE = re.compile(r'^[0-9]+$')
+GPT_ROOT_ARM64 = 'B921B045-1DF0-41C3-AF44-4C6F280D3FAE'
+GPT_VERITY_ARM64 = 'DF3300CE-D69F-4C92-978C-9BFB0F38D820'
+
+
+class Refusal(Exception):
+    """The request cannot be satisfied; message is one plain sentence."""
+
+
+class System:
+    def __init__(self, root=''):
+        self.root = root.rstrip('/') if root else ''
+
+    def path(self, p):
+        return self.root + p if self.root else p
+
+    def arg_path(self, p):
+        if self.root and p.startswith('/') and not (p + '/').startswith(self.root + '/'):
+            return self.root + p
+        return p
+
+    def read(self, p, default=None, binary=False):
+        try:
+            with open(self.path(p), 'rb' if binary else 'r') as f:
+                return f.read()
+        except OSError:
+            return default
+
+
+def _is_test_mode(sysobj):
+    """Test-only tool overrides require non-root execution, --root, and non-initrd."""
+    return (
+        os.geteuid() != 0
+        and sysobj is not None
+        and bool(sysobj.root)
+        and not os.path.exists('/etc/initrd-release')
+        and not os.path.exists('/usr/lib/initrd-release')
+    )
+
+
+def _resolve_system_tool(name, sysobj, *, override=None, env_var=None, extra_paths=()):
+    if override:
+        if os.path.isfile(override) and os.access(override, os.X_OK):
+            return override
+        raise Refusal(f'{name} {override} is missing or not executable.')
+    if _is_test_mode(sysobj):
+        if env_var:
+            env_cand = os.environ.get(env_var)
+            if env_cand:
+                if os.path.isfile(env_cand) and os.access(env_cand, os.X_OK):
+                    return env_cand
+                raise Refusal(f'{name} {env_cand} is missing or not executable.')
+        test_bin = os.environ.get('AURORA_VR_TEST_BIN')
+        if test_bin:
+            cand = os.path.join(test_bin, name)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    search = (
+        f'/usr/sbin/{name}',
+        f'/usr/bin/{name}',
+        f'/sbin/{name}',
+        f'/bin/{name}',
+        *extra_paths,
+    )
+    for p in search:
+        if p and os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    raise Refusal(f'{name} is not installed.')
+
+
+def atomic_write(path, data, mode=0o644):
+    parent = os.path.dirname(path) or '.'
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.' + os.path.basename(path) + '.', dir=parent)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data if isinstance(data, (bytes, bytearray)) else data.encode())
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        dfd = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def roothash_to_partuuids(roothash):
+    if not HASH_RE.fullmatch(roothash):
+        raise Refusal(f'invalid SHA-256 root hash: {roothash!r}.')
+    left = f'{roothash[0:8]}-{roothash[8:12]}-{roothash[12:16]}-{roothash[16:20]}-{roothash[20:32]}'
+    right = f'{roothash[32:40]}-{roothash[40:44]}-{roothash[44:48]}-{roothash[48:52]}-{roothash[52:64]}'
+    return left, right
+
+
+def validate_slot(slot):
+    if slot not in ('A', 'B'):
+        raise Refusal(f'slot must be A or B, not {slot!r}.')
+    return slot
+
+
+def validate_uuid(val, what='UUID'):
+    if not isinstance(val, str) or not UUID_RE.fullmatch(val.strip()):
+        raise Refusal(f'invalid {what}: {val!r}.')
+    return val.strip().lower()
+
+
+def find_veritysetup(sysobj, override=None):
+    try:
+        return _resolve_system_tool(
+            'veritysetup', sysobj, override=override, env_var='AURORA_VERIFIED_ROOT_VERITYSETUP'
+        )
+    except Refusal as e:
+        if override or (_is_test_mode(sysobj) and os.environ.get('AURORA_VERIFIED_ROOT_VERITYSETUP')):
+            raise
+        raise Refusal('veritysetup is not installed; install cryptsetup/veritysetup.') from e
+
+
+def find_aurora_secboot(sysobj, override=None):
+    extra = ()
+    if _is_test_mode(sysobj):
+        here = os.path.dirname(os.path.realpath(__file__))
+        extra = (os.path.join(os.path.dirname(here), 'aurora-secboot'),)
+    return _resolve_system_tool(
+        'aurora-secboot', sysobj, override=override, env_var='AURORA_SECBOOT_CLI', extra_paths=extra
+    )
+
+
+def find_dmsetup(sysobj):
+    return _resolve_system_tool('dmsetup', sysobj, env_var='AURORA_VERIFIED_ROOT_DMSETUP')
+
+
+def find_cryptsetup(sysobj):
+    return _resolve_system_tool('cryptsetup', sysobj, env_var='AURORA_VERIFIED_ROOT_CRYPTSETUP')
+
+
+def find_sfdisk(sysobj):
+    return _resolve_system_tool('sfdisk', sysobj, env_var='AURORA_VERIFIED_ROOT_SFDISK')
+
+
+def run_tool(argv, what, sysobj=None):
+    env = None
+    if sysobj is None or not _is_test_mode(sysobj):
+        env = {**os.environ, 'PATH': TRUSTED_PATH, 'LC_ALL': 'C'}
+    r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout or f'exit {r.returncode}').strip().splitlines()[-1]
+        raise Refusal(f'{what} failed: {detail}')
+    return r
+
+
+def make_trial_record(status, generation, cand_hash, fall_hash, state_uuid):
+    if status not in ('armed', 'spent', 'good'):
+        raise ValueError(status)
+    text = f'trial-v1 {status} {generation} {cand_hash} {fall_hash} {state_uuid}'
+    if len(text) > TRIAL_RECORD_SIZE:
+        raise Refusal('trial record exceeds 4096 bytes.')
+    return text.ljust(TRIAL_RECORD_SIZE).encode('ascii')
+
+
+def _readback_block_device(fd, dev_path):
+    try:
+        fcntl.ioctl(fd, BLKFLSBUF)
+        return os.pread(fd, TRIAL_RECORD_SIZE, 0)
+    except OSError:
+        pass
+    o_direct = getattr(os, 'O_DIRECT', 0)
+    if not o_direct:
+        raise Refusal(f'cannot bypass page cache to verify trial device {dev_path}.')
+    try:
+        dfd = os.open(dev_path, os.O_RDONLY | o_direct | os.O_CLOEXEC)
+    except OSError as e:
+        raise Refusal(f'cannot open trial device {dev_path} with O_DIRECT for verification: {e.strerror}.')
+    try:
+        buf = mmap.mmap(-1, TRIAL_RECORD_SIZE)
+        try:
+            n = os.readv(dfd, [buf])
+            return bytes(buf[:n])
+        finally:
+            buf.close()
+    finally:
+        os.close(dfd)
+
+
+def write_trial_record(dev_path, record):
+    if len(record) != TRIAL_RECORD_SIZE:
+        raise Refusal('trial record must be exactly 4096 bytes.')
+    try:
+        fd = os.open(dev_path, os.O_RDWR | os.O_CLOEXEC)
+    except OSError as e:
+        raise Refusal(f'cannot open trial device {dev_path} for writing: {e.strerror}.')
+    try:
+        st = os.fstat(fd)
+        is_blk = stat.S_ISBLK(st.st_mode)
+        if is_blk:
+            try:
+                dev_size = struct.unpack('Q', fcntl.ioctl(fd, BLKGETSIZE64, b'\0' * 8))[0]
+            except OSError as e:
+                raise Refusal(f'cannot determine block size of trial device {dev_path}: {e.strerror}.')
+        elif stat.S_ISREG(st.st_mode):
+            dev_size = st.st_size
+        else:
+            raise Refusal(f'trial device {dev_path} must be a 4096-byte block device or regular file.')
+        if dev_size != TRIAL_RECORD_SIZE:
+            raise Refusal(
+                f'trial device {dev_path} size ({dev_size} bytes) must be exactly {TRIAL_RECORD_SIZE} bytes.'
+            )
+        written = os.pwrite(fd, record, 0)
+        if written != TRIAL_RECORD_SIZE:
+            raise Refusal(f'short write to trial device {dev_path}: {written} bytes.')
+        os.fsync(fd)
+        if is_blk:
+            readback = _readback_block_device(fd, dev_path)
+        else:
+            readback = os.pread(fd, TRIAL_RECORD_SIZE, 0)
+        if readback != record:
+            raise Refusal(f'read-back verification failed on trial device {dev_path}.')
+    finally:
+        os.close(fd)
+
+
+def read_trial_record(dev_path):
+    try:
+        with open(dev_path, 'rb') as f:
+            data = f.read(TRIAL_RECORD_SIZE)
+    except OSError as e:
+        raise Refusal(f'cannot read trial device {dev_path}: {e.strerror}.')
+    if len(data) != TRIAL_RECORD_SIZE:
+        raise Refusal(f'trial device {dev_path} returned {len(data)} bytes, expected {TRIAL_RECORD_SIZE}.')
+    return data
+
+
+def load_slot(sysobj, slot):
+    p = sysobj.path(f'{STATE_DIR}/slots/{slot}.json')
+    if not os.path.isfile(p):
+        raise Refusal(f'slot {slot} is not sealed ({p} missing).')
+    try:
+        with open(p, 'r') as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise Refusal(f'cannot read slot {slot} manifest {p}: {e}.')
+    if not isinstance(data, dict):
+        raise Refusal(f'slot {slot} manifest {p} is malformed (expected JSON object).')
+    if 'slot' in data and data['slot'] != slot:
+        raise Refusal(f'slot {slot} manifest {p} declares mismatched slot {data["slot"]!r}.')
+    roothash = data.get('roothash')
+    if not isinstance(roothash, str) or not HASH_RE.fullmatch(roothash):
+        raise Refusal(f'slot {slot} manifest {p} has invalid roothash {roothash!r}.')
+    left, right = roothash_to_partuuids(roothash)
+    if data.get('data_partuuid') != left or data.get('hash_partuuid') != right:
+        raise Refusal(f'slot {slot} partition UUIDs do not match roothash {roothash}.')
+    sectors = data.get('sectors')
+    if not isinstance(sectors, int) or isinstance(sectors, bool) or sectors <= 0 or sectors % 8 != 0:
+        raise Refusal(f'slot {slot} manifest {p} has invalid sector count {sectors!r}.')
+    for key in ('image', 'tree'):
+        val = data.get(key)
+        if not isinstance(val, str) or not val:
+            raise Refusal(f'slot {slot} manifest {p} is missing {key} path.')
+    if data.get('state_uuid') is not None:
+        if not isinstance(data['state_uuid'], str):
+            raise Refusal(f'slot {slot} manifest {p} has invalid state_uuid.')
+        data['state_uuid'] = validate_uuid(data['state_uuid'], 'state UUID')
+    return data
+
+
+def _resolve_etc_dir(sysobj, args):
+    etc_override = getattr(args, 'etc_dir', None)
+    if not etc_override:
+        return sysobj.path(ETC_DIR)
+    if sysobj.root and etc_override.startswith(('/etc/', '/var/', '/boot/', '/dev/', '/run/', '/usr/')):
+        return sysobj.arg_path(etc_override)
+    return etc_override
+
+
+def load_policy(sysobj, base_dir=ETC_DIR, *, resolved_dir=None):
+    p = os.path.join(resolved_dir, 'policy.json') if resolved_dir else sysobj.path(f'{base_dir}/policy.json')
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p, 'r') as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def build_gpt_image(sysobj, image_path, tree_path, gpt_path, left_uuid, right_uuid):
+    sfdisk = find_sfdisk(sysobj)
+    img_bytes = os.path.getsize(image_path)
+    tree_bytes = os.path.getsize(tree_path)
+    img_sectors = (img_bytes + 511) // 512
+    tree_sectors = ((tree_bytes + (1 << 20) - 1) // (1 << 20)) * 2048
+    start_data = 2048
+    start_tree = start_data + img_sectors
+    total_bytes = (start_tree + tree_sectors + 2048) * 512
+    parent = os.path.dirname(gpt_path) or '.'
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.gpt-', dir=parent)
+    os.close(fd)
+    try:
+        os.truncate(tmp, total_bytes)
+        layout = (
+            'label: gpt\n'
+            f'start={start_data}, size={img_sectors}, type={GPT_ROOT_ARM64}, uuid={left_uuid}\n'
+            f'start={start_tree}, size={tree_sectors}, type={GPT_VERITY_ARM64}, uuid={right_uuid}\n'
+        )
+        env = None
+        if not _is_test_mode(sysobj):
+            env = {**os.environ, 'PATH': TRUSTED_PATH, 'LC_ALL': 'C'}
+        r = subprocess.run([sfdisk, '--quiet', '--no-reread', '--no-tell-kernel', tmp],
+                           input=layout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        if r.returncode != 0:
+            raise Refusal(f'sfdisk failed: {r.stderr.strip()}')
+        with open(tmp, 'r+b') as dst:
+            dst.seek(start_data * 512)
+            with open(image_path, 'rb') as src:
+                shutil.copyfileobj(src, dst, 1 << 20)
+            dst.seek(start_tree * 512)
+            with open(tree_path, 'rb') as src:
+                shutil.copyfileobj(src, dst, 1 << 20)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(tmp, gpt_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def cmd_seal(sysobj, args):
+    slot = validate_slot(args.slot)
+    image = args.image
+    if not os.path.isfile(image) or os.path.islink(image):
+        raise Refusal(f'{image} must be an existing regular root image.')
+    img_size = os.path.getsize(image)
+    if img_size == 0 or img_size % 4096 != 0:
+        raise Refusal(f'{image} size ({img_size} bytes) must be a positive multiple of 4096.')
+    sectors = img_size // 512
+    verity = find_veritysetup(sysobj, args.veritysetup)
+    tree = args.tree or sysobj.path(f'{STATE_DIR}/{slot}.tree')
+    if os.path.islink(tree):
+        raise Refusal(f'verity tree ({tree}) must not be a symlink.')
+    tree_dir = os.path.dirname(tree)
+    if tree_dir:
+        os.makedirs(tree_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='aurora-vr-seal-') as work:
+        hash_file = os.path.join(work, f'{slot}.hash')
+        run_tool([verity, 'format', '--hash=sha256', '--data-block-size=4096', '--hash-block-size=4096',
+                  f'--root-hash-file={hash_file}', '--', image, tree], 'veritysetup format', sysobj=sysobj)
+        with open(hash_file, 'r') as f:
+            roothash = f.read().strip().lower()
+        run_tool([verity, 'verify', '--', image, tree, roothash], 'veritysetup verify', sysobj=sysobj)
+    left, right = roothash_to_partuuids(roothash)
+    if args.gpt:
+        build_gpt_image(sysobj, image, tree, args.gpt, left, right)
+
+    etc = _resolve_etc_dir(sysobj, args)
+    os.makedirs(etc, exist_ok=True)
+    state_uuid = None
+    if args.state_uuid:
+        state_uuid = validate_uuid(args.state_uuid, 'state UUID')
+        atomic_write(os.path.join(etc, 'state.uuid'), state_uuid + '\n', 0o644)
+    elif os.path.isfile(os.path.join(etc, 'state.uuid')):
+        state_uuid = validate_uuid(open(os.path.join(etc, 'state.uuid')).read(), 'state UUID')
+    if args.require_authenticated_state:
+        atomic_write(os.path.join(etc, 'require-authenticated-state'), '1\n', 0o644)
+
+    manifest = {
+        'slot': slot,
+        'roothash': roothash,
+        'data_partuuid': left,
+        'hash_partuuid': right,
+        'sectors': sectors,
+        'image': os.path.abspath(image),
+        'image_sha256': sha256_file(image),
+        'tree': os.path.abspath(tree),
+        'tree_sha256': sha256_file(tree),
+        'gpt': os.path.abspath(args.gpt) if args.gpt else None,
+        'state_uuid': state_uuid,
+        'sealed_at': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
+    }
+    slots_dir = sysobj.path(f'{STATE_DIR}/slots')
+    os.makedirs(slots_dir, mode=0o755, exist_ok=True)
+    atomic_write(os.path.join(slots_dir, f'{slot}.json'), json.dumps(manifest, indent=2, sort_keys=True) + '\n', 0o644)
+    atomic_write(os.path.join(etc, f'expected-{slot}'), f'{slot} {roothash} {left} {right} {sectors}\n', 0o644)
+    print(f'sealed slot {slot}: roothash={roothash} data_partuuid={left} hash_partuuid={right}')
+    return 0
+
+
+def _check_slot_files(slot, image, tree):
+    for name, path in (('image', image), ('verity tree', tree)):
+        if os.path.islink(path):
+            raise Refusal(f'slot {slot} {name} ({path}) must not be a symlink.')
+        if not os.path.isfile(path):
+            raise Refusal(f'slot {slot} {name} ({path}) is missing or not a regular file.')
+
+
+def cmd_verify(sysobj, args):
+    slots = ['A', 'B'] if args.all else [validate_slot(args.slot)] if args.slot else []
+    if not slots and not args.uki:
+        slots = [s for s in ('A', 'B') if os.path.isfile(sysobj.path(f'{STATE_DIR}/slots/{s}.json'))]
+        if not slots:
+            raise Refusal('no sealed slots found; pass --slot A|B or seal a slot first.')
+    verity = find_veritysetup(sysobj, args.veritysetup) if slots else None
+    for slot in slots:
+        m = load_slot(sysobj, slot)
+        roothash = m['roothash']
+        image = args.image or m['image']
+        tree = args.tree or m['tree']
+        _check_slot_files(slot, image, tree)
+        img_size = os.path.getsize(image)
+        if img_size == 0 or img_size % 4096 != 0 or img_size // 512 != m['sectors']:
+            raise Refusal(
+                f'slot {slot} image ({image}) size ({img_size} bytes) does not match manifest sectors ({m["sectors"]}).'
+            )
+        run_tool([verity, 'verify', '--', image, tree, roothash], f'veritysetup verify (slot {slot})', sysobj=sysobj)
+        print(f'slot {slot}: verified ({roothash})')
+    if args.uki:
+        secboot = find_aurora_secboot(sysobj, args.aurora_secboot)
+        cmd = [secboot]
+        if sysobj.root:
+            cmd += ['--root', sysobj.root]
+        cmd += ['uki', 'verify', args.uki]
+        r = run_tool(cmd, 'aurora-secboot uki verify', sysobj=sysobj)
+        if r.stdout.strip():
+            print(r.stdout.strip())
+    return 0
+
+
+def _extract_built_uki_path(stdout_text):
+    lines = [ln.strip() for ln in stdout_text.splitlines() if ln.strip()]
+    for ln in lines:
+        m = re.match(r'^(.+?):\s+(?:signed with |unsigned, sha256 )', ln)
+        if m:
+            return m.group(1)
+    if len(lines) == 1 and not any(c.isspace() for c in lines[0]):
+        return lines[0]
+    return None
+
+
+def cmd_stage(sysobj, args):
+    if not KVER_RE.fullmatch(args.kver):
+        raise Refusal(f'invalid kernel version: {args.kver!r}.')
+    candidate = validate_slot(args.candidate)
+    fallback = validate_slot(args.fallback or ('A' if candidate == 'B' else 'B'))
+    if candidate == fallback:
+        raise Refusal('candidate and fallback slots must differ.')
+    cand_m = load_slot(sysobj, candidate)
+    fall_m = load_slot(sysobj, fallback)
+    if cand_m['roothash'] == fall_m['roothash']:
+        raise Refusal('candidate and fallback slots must have distinct root hashes.')
+    verity = find_veritysetup(sysobj, args.veritysetup)
+    for slot, m in ((candidate, cand_m), (fallback, fall_m)):
+        _check_slot_files(slot, m['image'], m['tree'])
+        img_size = os.path.getsize(m['image'])
+        if img_size == 0 or img_size % 4096 != 0 or img_size // 512 != m['sectors']:
+            raise Refusal(
+                f'slot {slot} image ({m["image"]}) size ({img_size} bytes) does not match manifest sectors ({m["sectors"]}).'
+            )
+        run_tool([verity, 'verify', '--', m['image'], m['tree'], m['roothash']],
+                 f'veritysetup verify (slot {slot})', sysobj=sysobj)
+
+    etc = _resolve_etc_dir(sysobj, args)
+    os.makedirs(etc, exist_ok=True)
+    state_uuid = args.state_uuid or cand_m.get('state_uuid') or fall_m.get('state_uuid')
+    if not state_uuid and os.path.isfile(os.path.join(etc, 'state.uuid')):
+        state_uuid = open(os.path.join(etc, 'state.uuid')).read().strip()
+    state_uuid = validate_uuid(state_uuid, 'LUKS2 state UUID')
+    auth_state = bool(args.require_authenticated_state or os.path.isfile(os.path.join(etc, 'require-authenticated-state')))
+
+    if args.reuse_generation:
+        policy_path = os.path.join(etc, 'policy.json')
+        if not os.path.isfile(policy_path):
+            raise Refusal(f'cannot reuse generation: existing policy {policy_path} is missing.')
+        try:
+            with open(policy_path, 'r') as f:
+                existing = json.load(f)
+        except (OSError, ValueError):
+            raise Refusal(f'cannot reuse generation: existing policy {policy_path} is unreadable or malformed.')
+        if not isinstance(existing, dict):
+            raise Refusal(f'cannot reuse generation: existing policy {policy_path} is malformed.')
+        raw_gen = existing.get('generation')
+        if not isinstance(raw_gen, str) or not UUID_RE.fullmatch(raw_gen.strip()):
+            raise Refusal(f'cannot reuse generation: existing policy has invalid generation {raw_gen!r}.')
+        mismatches = []
+        if existing.get('candidate_slot') != candidate:
+            mismatches.append('candidate_slot')
+        if existing.get('fallback_slot') != fallback:
+            mismatches.append('fallback_slot')
+        if existing.get('kernel') != args.kver:
+            mismatches.append('kernel')
+        if existing.get('state_uuid') != state_uuid:
+            mismatches.append('state_uuid')
+        if not isinstance(existing.get('require_authenticated_state'), bool) or \
+                existing.get('require_authenticated_state') != auth_state:
+            mismatches.append('require_authenticated_state')
+        existing_slots = existing.get('slots')
+        if not isinstance(existing_slots, dict):
+            mismatches.append('slots')
+        else:
+            for slot, m in ((candidate, cand_m), (fallback, fall_m)):
+                entry = existing_slots.get(slot)
+                if not isinstance(entry, dict) or entry.get('roothash') != m['roothash']:
+                    mismatches.append(f'slot {slot} roothash')
+        if mismatches:
+            raise Refusal('cannot reuse generation: staged policy differs in ' + ', '.join(mismatches) + '.')
+        generation = raw_gen.strip().lower()
+    else:
+        generation = str(uuid.uuid4())
+
+    trial_dir = os.path.join(etc, 'trial')
+    os.makedirs(trial_dir, exist_ok=True)
+    records = {}
+    for st in ('armed', 'spent', 'good'):
+        rec = make_trial_record(st, generation, cand_m['roothash'], fall_m['roothash'], state_uuid)
+        records[st] = rec
+        atomic_write(os.path.join(trial_dir, st), rec, 0o644)
+
+    for slot, m in ((candidate, cand_m), (fallback, fall_m)):
+        atomic_write(os.path.join(etc, f'expected-{slot}'),
+                     f'{slot} {m["roothash"]} {m["data_partuuid"]} {m["hash_partuuid"]} {m["sectors"]}\n', 0o644)
+    atomic_write(os.path.join(etc, 'candidate-slot'), candidate + '\n', 0o644)
+    atomic_write(os.path.join(etc, 'fallback-slot'), fallback + '\n', 0o644)
+    atomic_write(os.path.join(etc, 'state.uuid'), state_uuid + '\n', 0o644)
+    atomic_write(os.path.join(etc, 'expected-kernel'), args.kver + '\n', 0o644)
+    if auth_state:
+        atomic_write(os.path.join(etc, 'require-authenticated-state'), '1\n', 0o644)
+
+    policy = {
+        'version': 1,
+        'generation': generation,
+        'candidate_slot': candidate,
+        'fallback_slot': fallback,
+        'kernel': args.kver,
+        'state_uuid': state_uuid,
+        'require_authenticated_state': bool(auth_state),
+        'slots': {
+            candidate: {k: cand_m[k] for k in ('roothash', 'data_partuuid', 'hash_partuuid', 'sectors')},
+            fallback: {k: fall_m[k] for k in ('roothash', 'data_partuuid', 'hash_partuuid', 'sectors')},
+        },
+        'staged_at': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
+    }
+    atomic_write(os.path.join(etc, 'policy.json'), json.dumps(policy, indent=2, sort_keys=True) + '\n', 0o644)
+
+    uki_built = None
+    if not args.no_uki:
+        secboot = find_aurora_secboot(sysobj, args.aurora_secboot)
+        cmd = [secboot]
+        if sysobj.root:
+            cmd += ['--root', sysobj.root]
+        cmd += ['uki', 'build', args.kver]
+        if args.image:
+            cmd += ['--image', args.image]
+        if args.initrd:
+            cmd += ['--initrd', args.initrd]
+        if args.cmdline_file:
+            cmd += ['--cmdline-file', args.cmdline_file]
+        if args.stub:
+            cmd += ['--stub', args.stub]
+        if args.os_release:
+            cmd += ['--os-release', args.os_release]
+        if args.uki_output:
+            cmd += ['--output', args.uki_output]
+        r = run_tool(cmd, 'aurora-secboot uki build', sysobj=sysobj)
+        uki_built = args.uki_output or _extract_built_uki_path(r.stdout)
+        vcmd = [secboot] + (['--root', sysobj.root] if sysobj.root else []) + ['uki', 'verify']
+        if uki_built:
+            vcmd.append(uki_built)
+        run_tool(vcmd, 'aurora-secboot uki verify', sysobj=sysobj)
+        if args.enable:
+            ecmd = [secboot] + (['--root', sysobj.root] if sysobj.root else []) + ['enable']
+            if uki_built:
+                ecmd += ['--uki', uki_built]
+            run_tool(ecmd, 'aurora-secboot enable', sysobj=sysobj)
+
+    if args.trial_dev and not args.no_arm:
+        write_trial_record(args.trial_dev, records['armed'])
+        print(f'armed trial generation {generation}: candidate={candidate} fallback={fallback} dev={args.trial_dev}')
+    else:
+        print(f'staged generation {generation}: candidate={candidate} fallback={fallback}')
+    if uki_built:
+        print(f'UKI: {uki_built}')
+    return 0
+
+
+def _find_dm_by_name(sysobj, name):
+    sys_block = sysobj.path('/sys/block')
+    if not os.path.isdir(sys_block):
+        return None
+    for entry in sorted(os.listdir(sys_block)):
+        if not entry.startswith('dm-'):
+            continue
+        p = os.path.join(sys_block, entry, 'dm', 'name')
+        try:
+            if open(p).read().strip() == name:
+                return os.path.join(sys_block, entry)
+        except OSError:
+            continue
+    return None
+
+
+def _expected_candidate_spec(sysobj, policy, base_dir=RUN_DIR):
+    d = sysobj.path(base_dir)
+    cand = None
+    roothash = None
+    sectors = None
+    if isinstance(policy, dict):
+        cand = policy.get('candidate_slot')
+        slots = policy.get('slots')
+        if cand in ('A', 'B') and isinstance(slots, dict):
+            entry = slots.get(cand)
+            if isinstance(entry, dict):
+                roothash = entry.get('roothash')
+                raw_sec = entry.get('sectors')
+                if isinstance(raw_sec, int) and not isinstance(raw_sec, bool) and raw_sec > 0 and raw_sec % 8 == 0:
+                    sectors = raw_sec
+    if not roothash or sectors is None:
+        cand_file = os.path.join(d, 'candidate-slot')
+        if not cand and os.path.isfile(cand_file):
+            cand = open(cand_file).read().strip()
+        if cand in ('A', 'B'):
+            spec_file = os.path.join(d, f'expected-{cand}')
+            if os.path.isfile(spec_file):
+                parts = open(spec_file).read().strip().split()
+                if len(parts) >= 2 and parts[0] == cand:
+                    if not roothash:
+                        roothash = parts[1]
+                    if sectors is None and len(parts) >= 5 and ASCII_DIGITS_RE.fullmatch(parts[4]):
+                        sec_val = int(parts[4])
+                        if sec_val > 0 and sec_val % 8 == 0:
+                            sectors = sec_val
+    if cand not in ('A', 'B') or not isinstance(roothash, str) or not HASH_RE.fullmatch(roothash):
+        raise Refusal(
+            f'cannot determine staged candidate roothash from verified initramfs handoff under {base_dir}.'
+        )
+    return cand, roothash, sectors
+
+
+def _expected_state_uuid(sysobj, policy, base_dir=RUN_DIR):
+    d = sysobj.path(base_dir)
+    raw = None
+    if isinstance(policy, dict):
+        raw = policy.get('state_uuid')
+    if not raw:
+        p = os.path.join(d, 'state.uuid')
+        if os.path.isfile(p):
+            raw = open(p).read().strip()
+    if not raw:
+        raise Refusal(f'cannot determine expected LUKS2 state UUID from verified handoff under {base_dir}.')
+    return validate_uuid(raw, 'LUKS2 state UUID')
+
+
+def _verify_dm_verity_table(tbl, expected_roothash, expected_sectors=None):
+    lines = [ln.strip() for ln in tbl.splitlines() if ln.strip()]
+    if len(lines) != 1:
+        raise Refusal('dm-verity root table must contain exactly one mapping segment.')
+    t = lines[0].split()
+    if len(t) < 13:
+        raise Refusal(f'dm-verity root table is malformed ({len(t)} fields).')
+    if t[0] != '0' or not ASCII_DIGITS_RE.fullmatch(t[1]):
+        raise Refusal('dm-verity root table has invalid start or sector length.')
+    sectors = int(t[1])
+    if sectors <= 0 or sectors % 8 != 0:
+        raise Refusal(f'dm-verity root table sector count ({sectors}) must be a positive multiple of 8.')
+    if expected_sectors is not None and sectors != expected_sectors:
+        raise Refusal(
+            f'dm-verity root table length ({sectors} sectors) does not match expected {expected_sectors} sectors.'
+        )
+    if t[2] != 'verity' or t[3] != '1':
+        raise Refusal('dm-verity root table does not specify verity version 1.')
+    if not DEVNUM_RE.fullmatch(t[4]) or not DEVNUM_RE.fullmatch(t[5]):
+        raise Refusal('dm-verity root table has invalid data/hash device numbers.')
+    if t[6] != '4096' or t[7] != '4096':
+        raise Refusal('dm-verity root table block sizes must be 4096/4096.')
+    if t[8] != str(sectors // 8) or t[9] != '1':
+        raise Refusal('dm-verity root table block count or hash start block is invalid.')
+    if t[10] != 'sha256':
+        raise Refusal(f'dm-verity root table algorithm must be sha256, not {t[10]!r}.')
+    if t[11] != expected_roothash:
+        raise Refusal(
+            f'active dm-verity root does not match staged candidate roothash {expected_roothash}; '
+            'refusing to commit (booted on fallback or unexpected root).'
+        )
+    if not SALT_RE.fullmatch(t[12]):
+        raise Refusal(f'dm-verity root table has invalid salt {t[12]!r}.')
+    if len(t) > 13:
+        if not ASCII_DIGITS_RE.fullmatch(t[13]):
+            raise Refusal(f'dm-verity root table has invalid optional parameter count {t[13]!r}.')
+        opt_cnt = int(t[13])
+        if len(t) != 14 + opt_cnt:
+            raise Refusal('dm-verity root table optional parameter count does not match token count.')
+        for opt in t[14:]:
+            if opt not in ALLOWED_VERITY_OPTS:
+                raise Refusal(f'dm-verity root table contains disallowed option {opt!r}.')
+    return sectors
+
+
+def check_runtime_health(sysobj, require_auth_state=False, expected_roothash=None,
+                         expected_sectors=None, expected_state_uuid=None):
+    dmsetup = find_dmsetup(sysobj)
+    root_dm = _find_dm_by_name(sysobj, 'root')
+    if not root_dm:
+        raise Refusal('dm-verity root mapping (/sys/block/dm-*/dm/name=root) is not active.')
+    try:
+        ro_val = open(os.path.join(root_dm, 'ro')).read().strip()
+        root_dev = open(os.path.join(root_dm, 'dev')).read().strip()
+    except OSError as e:
+        raise Refusal(f'cannot read root dm attributes: {e.strerror}.')
+    if ro_val != '1':
+        raise Refusal('verified root device is not read-only.')
+
+    status_lines = [ln.strip() for ln in run_tool([dmsetup, 'status', 'root'], 'dmsetup status root', sysobj=sysobj).stdout.splitlines() if ln.strip()]
+    if len(status_lines) != 1 or not re.fullmatch(r'0\s+\d+\s+verity\s+V', status_lines[0]):
+        raise Refusal(f'dm-verity root status is not verified: {status_lines!r}.')
+    status_sectors = int(status_lines[0].split()[1])
+
+    if expected_roothash is not None:
+        tbl = run_tool([dmsetup, 'table', 'root'], 'dmsetup table root', sysobj=sysobj).stdout
+        tbl_sectors = _verify_dm_verity_table(tbl, expected_roothash, expected_sectors=expected_sectors)
+        if status_sectors != tbl_sectors:
+            raise Refusal(
+                f'dm-verity root status length ({status_sectors}) does not match table length ({tbl_sectors}).'
+            )
+
+    state_dm = _find_dm_by_name(sysobj, 'persistent')
+    if not state_dm:
+        raise Refusal('LUKS2 persistent mapping is not active.')
+    try:
+        state_uuid_hdr = open(os.path.join(state_dm, 'dm', 'uuid')).read().strip()
+        state_dev = open(os.path.join(state_dm, 'dev')).read().strip()
+    except OSError as e:
+        raise Refusal(f'cannot read persistent dm attributes: {e.strerror}.')
+    m_uuid = re.match(r'^CRYPT-LUKS2-([0-9a-fA-F]{32})-', state_uuid_hdr)
+    if not m_uuid:
+        raise Refusal(f'persistent mapping is not LUKS2 ({state_uuid_hdr}).')
+    if expected_state_uuid is not None:
+        expected_hex = validate_uuid(expected_state_uuid, 'state UUID').replace('-', '')
+        if m_uuid.group(1).lower() != expected_hex:
+            raise Refusal(
+                f'persistent mapping UUID {m_uuid.group(1).lower()} does not match expected state UUID {expected_hex}.'
+            )
+
+    mountinfo = sysobj.read('/proc/self/mountinfo', '')
+    root_entries = []
+    var_entries = []
+    for line in mountinfo.splitlines():
+        fields = line.split()
+        if len(fields) < 6:
+            continue
+        if fields[4] == '/':
+            root_entries.append((fields[2], fields[3], set(fields[5].split(','))))
+        elif fields[4] == '/var':
+            var_entries.append((fields[2], fields[3], set(fields[5].split(','))))
+    if len(root_entries) != 1:
+        if len(root_entries) > 1:
+            raise Refusal('/ has duplicate stacked mounts in /proc/self/mountinfo.')
+        raise Refusal('/ is not mounted read-only from the verified dm-verity root.')
+    r_dev, r_root, r_opts = root_entries[-1]
+    if not (r_dev == root_dev and r_root == '/' and 'ro' in r_opts):
+        raise Refusal('/ is not mounted read-only from the verified dm-verity root.')
+    if len(var_entries) != 1:
+        if len(var_entries) > 1:
+            raise Refusal('/var has duplicate stacked mounts in /proc/self/mountinfo.')
+        raise Refusal('/var is not mounted rw,nosuid,nodev from the LUKS2 persistent mapping.')
+    v_dev, v_root, v_opts = var_entries[-1]
+    if not (v_dev == state_dev and v_root == '/' and {'rw', 'nosuid', 'nodev'}.issubset(v_opts)):
+        raise Refusal('/var is not mounted rw,nosuid,nodev from the LUKS2 persistent mapping.')
+
+    if require_auth_state:
+        cryptsetup = find_cryptsetup(sysobj)
+        st = run_tool([cryptsetup, 'status', 'persistent'], 'cryptsetup status persistent', sysobj=sysobj).stdout
+        if not re.search(r'(?m)^\s*type:\s+LUKS2$', st):
+            raise Refusal('persistent volume is not LUKS2.')
+        if not re.search(r'(?m)^\s*integrity:\s+hmac\(sha256\)$', st):
+            raise Refusal('persistent volume lacks hmac(sha256) dm-integrity protection.')
+        if not re.search(r'(?m)^\s*cipher:\s+aes-xts-plain64$', st):
+            raise Refusal('persistent volume does not use aes-xts-plain64.')
+        if not re.search(r'(?m)^\s*sector size:\s+4096\b', st):
+            raise Refusal('persistent volume does not use 4096-byte sectors.')
+
+    var_dir = sysobj.path('/var')
+    var_home = sysobj.path('/var/home')
+    home = sysobj.path('/home')
+    if os.path.islink(var_dir):
+        raise Refusal('/var must not be a symlink.')
+    if os.path.islink(var_home) or not os.path.isdir(var_home):
+        raise Refusal('/var/home must be a directory (not a symlink).')
+    if not os.path.islink(home) or os.readlink(home) != 'var/home':
+        raise Refusal('/home must be a symlink to var/home.')
+
+
+def cmd_commit(sysobj, args):
+    run_dir = sysobj.path(RUN_DIR)
+    # Trust boundary: read verified policy, candidate expectations, state UUID,
+    # and trial templates exclusively from the signed UKI initramfs handoff under
+    # /run/aurora-verified-root/, never from /etc/aurora/verified-root/.
+    policy = load_policy(sysobj, base_dir=RUN_DIR)
+    require_auth = bool(policy and policy.get('require_authenticated_state')) or \
+        os.path.isfile(os.path.join(run_dir, 'require-authenticated-state'))
+    cand, expected_roothash, expected_sectors = _expected_candidate_spec(sysobj, policy, base_dir=RUN_DIR)
+    expected_state_uuid = _expected_state_uuid(sysobj, policy, base_dir=RUN_DIR)
+
+    sel_file = os.path.join(run_dir, 'selected-slot')
+    if os.path.isfile(sel_file):
+        sel = open(sel_file).read().strip()
+        if sel != cand:
+            raise Refusal(f'selected slot {sel!r} does not match candidate slot {cand!r}; refusing to commit.')
+
+    check_runtime_health(
+        sysobj,
+        require_auth_state=require_auth,
+        expected_roothash=expected_roothash,
+        expected_sectors=expected_sectors,
+        expected_state_uuid=expected_state_uuid,
+    )
+
+    dev_path = args.trial_dev
+    if not dev_path:
+        td_file = os.path.join(run_dir, 'trial-device')
+        if not os.path.isfile(td_file):
+            raise Refusal(f'no active trial ({td_file} missing).')
+        dev_path = open(td_file).read().strip()
+
+    spent_path = os.path.join(run_dir, 'spent')
+    good_path = os.path.join(run_dir, 'good')
+    if not os.path.isfile(spent_path) or not os.path.isfile(good_path):
+        raise Refusal(f'missing verified trial spent/good templates under {RUN_DIR}.')
+
+    spent = open(spent_path, 'rb').read()
+    good = open(good_path, 'rb').read()
+    if len(spent) != TRIAL_RECORD_SIZE or len(good) != TRIAL_RECORD_SIZE:
+        raise Refusal('trial templates must be 4096 bytes.')
+    current = read_trial_record(dev_path)
+    if current != spent:
+        raise Refusal(f'trial device {dev_path} does not hold the active spent trial record; refusing to commit.')
+    if args.dry_run:
+        print(f'dry-run: trial device {dev_path} is eligible for commit')
+        return 0
+    write_trial_record(dev_path, good)
+    print('TRIAL committed')
+    return 0
+
+
+def cmd_rollback(sysobj, args):
+    run_dir = sysobj.path(RUN_DIR)
+    # Trust boundary: read the signed spent trial template exclusively from the
+    # initramfs handoff under /run/aurora-verified-root/, never from /etc/.
+    spent_path = os.path.join(run_dir, 'spent')
+    if not os.path.isfile(spent_path):
+        spent_path = os.path.join(run_dir, 'trial', 'spent')
+    if not os.path.isfile(spent_path):
+        raise Refusal(f'missing verified spent trial template under {RUN_DIR}.')
+    spent = open(spent_path, 'rb').read()
+    if len(spent) != TRIAL_RECORD_SIZE:
+        raise Refusal('spent trial template must be 4096 bytes.')
+
+    dev_path = args.trial_dev
+    if not dev_path:
+        for cand_file in ('trial-device', 'confirmed-device'):
+            p = os.path.join(run_dir, cand_file)
+            if os.path.isfile(p):
+                dev_path = open(p).read().strip()
+                break
+    if not dev_path:
+        dev_path = sysobj.path(TRIAL_DEV_DEFAULT)
+    write_trial_record(dev_path, spent)
+    if args.uki:
+        secboot = find_aurora_secboot(sysobj, args.aurora_secboot)
+        cmd = [secboot] + (['--root', sysobj.root] if sysobj.root else []) + ['enable', '--uki', args.uki]
+        run_tool(cmd, 'aurora-secboot enable', sysobj=sysobj)
+    print(f'rolled back: retired candidate on {dev_path}')
+    return 0
+
+
+def inspect_trial_state(sysobj, dev_path, *, etc_dir=None):
+    etc = etc_dir or sysobj.path(ETC_DIR)
+    if not dev_path or not os.path.exists(dev_path):
+        return 'absent'
+    try:
+        current = read_trial_record(dev_path)
+    except Refusal:
+        return 'unreadable'
+    for name in ('armed', 'spent', 'good'):
+        p = os.path.join(etc, 'trial', name)
+        if os.path.isfile(p) and open(p, 'rb').read() == current:
+            return name
+    return 'torn-or-foreign'
+
+
+def cmd_status(sysobj, args):
+    etc = _resolve_etc_dir(sysobj, args)
+    policy = load_policy(sysobj, resolved_dir=etc)
+    slots = {}
+    for s in ('A', 'B'):
+        p = sysobj.path(f'{STATE_DIR}/slots/{s}.json')
+        if os.path.isfile(p):
+            try:
+                slots[s] = json.load(open(p))
+            except (OSError, ValueError):
+                slots[s] = {'error': 'unreadable'}
+    state_uuid = None
+    if os.path.isfile(os.path.join(etc, 'state.uuid')):
+        state_uuid = open(os.path.join(etc, 'state.uuid')).read().strip()
+    trial_dev = args.trial_dev or (sysobj.path(TRIAL_DEV_DEFAULT) if os.path.exists(sysobj.path(TRIAL_DEV_DEFAULT)) else None)
+    st = {
+        'etc_dir': etc,
+        'state_dir': sysobj.path(STATE_DIR),
+        'policy': policy,
+        'slots': slots,
+        'state_uuid': state_uuid,
+        'require_authenticated_state': os.path.isfile(os.path.join(etc, 'require-authenticated-state')),
+        'trial_device': trial_dev,
+        'trial_state': inspect_trial_state(sysobj, trial_dev, etc_dir=etc),
+    }
+    if args.json:
+        print(json.dumps(st, indent=2, sort_keys=True))
+        return 0
+    print(f'policy: {"present" if policy else "absent"}')
+    if policy:
+        print(f'generation: {policy.get("generation")} candidate={policy.get("candidate_slot")} '
+              f'fallback={policy.get("fallback_slot")} kernel={policy.get("kernel")}')
+    print(f'state_uuid: {state_uuid or "unset"} (authenticated={st["require_authenticated_state"]})')
+    for s in ('A', 'B'):
+        if s in slots and 'roothash' in slots[s]:
+            print(f'slot {s}: {slots[s]["roothash"]} ({slots[s]["data_partuuid"]})')
+        else:
+            print(f'slot {s}: unsealed')
+    print(f'trial: {st["trial_state"]}' + (f' ({trial_dev})' if trial_dev else ''))
+    return 0
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog='aurora-verified-root',
+                                 description='Manage A/B dm-verity roots and LUKS2 state.')
+    ap.add_argument('--root', default='', help='prefix system paths with DIR (tests, offline builds)')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+
+    s = sub.add_parser('status', help='show sealed slots, A/B policy and trial state')
+    s.add_argument('--json', action='store_true')
+    s.add_argument('--trial-dev')
+    s.add_argument('--etc-dir', help='policy/expectation directory (default: /etc/aurora/verified-root)')
+    s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser('seal', help='format and verify a dm-verity root image for slot A or B')
+    s.add_argument('image')
+    s.add_argument('--slot', required=True, choices=('A', 'B'))
+    s.add_argument('--tree')
+    s.add_argument('--gpt', help='also write a Discoverable Partitions GPT image')
+    s.add_argument('--state-uuid', help='expected LUKS2 UUID for /var')
+    s.add_argument('--require-authenticated-state', action='store_true')
+    s.add_argument('--etc-dir', help='policy/expectation directory (default: /etc/aurora/verified-root)')
+    s.add_argument('--veritysetup')
+    s.set_defaults(func=cmd_seal)
+
+    s = sub.add_parser('verify', help='verify sealed slot(s) and optional UKI')
+    s.add_argument('--slot', choices=('A', 'B'))
+    s.add_argument('--all', action='store_true')
+    s.add_argument('--image')
+    s.add_argument('--tree')
+    s.add_argument('--uki')
+    s.add_argument('--veritysetup')
+    s.add_argument('--aurora-secboot')
+    s.set_defaults(func=cmd_verify)
+
+    s = sub.add_parser('stage', help='stage A/B policy, build/sign UKI, and arm one-shot trial')
+    s.add_argument('--candidate', required=True, choices=('A', 'B'))
+    s.add_argument('--fallback', choices=('A', 'B'))
+    s.add_argument('--kver', required=True)
+    s.add_argument('--state-uuid')
+    s.add_argument('--trial-dev')
+    s.add_argument('--uki-output')
+    s.add_argument('--no-uki', action='store_true')
+    s.add_argument('--no-arm', action='store_true')
+    s.add_argument('--reuse-generation', action='store_true',
+                   help='reuse existing policy.json generation when rebuilding/arming after dracut')
+    s.add_argument('--enable', action='store_true')
+    s.add_argument('--require-authenticated-state', action='store_true')
+    s.add_argument('--etc-dir', help='policy/expectation directory (default: /etc/aurora/verified-root)')
+    s.add_argument('--veritysetup')
+    s.add_argument('--aurora-secboot')
+    s.add_argument('--image')
+    s.add_argument('--initrd')
+    s.add_argument('--cmdline-file')
+    s.add_argument('--stub')
+    s.add_argument('--os-release')
+    s.set_defaults(func=cmd_stage)
+
+    s = sub.add_parser('commit', help='verify runtime health and confirm an active spent trial')
+    s.add_argument('--trial-dev')
+    s.add_argument('--dry-run', action='store_true')
+    s.set_defaults(func=cmd_commit)
+
+    s = sub.add_parser('rollback', help='retire candidate trial record and optionally restore UKI')
+    s.add_argument('--trial-dev')
+    s.add_argument('--uki')
+    s.add_argument('--aurora-secboot')
+    s.set_defaults(func=cmd_rollback)
+
+    return ap
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    sysobj = System(args.root)
+    try:
+        for attr in ('image', 'tree', 'gpt', 'uki', 'uki_output', 'initrd', 'cmdline_file',
+                     'stub', 'os_release', 'veritysetup', 'aurora_secboot', 'trial_dev'):
+            val = getattr(args, attr, None)
+            if val:
+                if os.path.exists(val) and not val.startswith(('/etc/', '/var/', '/boot/', '/dev/', '/run/', '/usr/')):
+                    continue
+                setattr(args, attr, sysobj.arg_path(val))
+        return args.func(sysobj, args)
+    except Refusal as e:
+        print(f'aurora-verified-root: {e}', file=sys.stderr)
+        return 1
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EPERM):
+            print(f'aurora-verified-root: {e.filename or "a file"} is not writable; run as root.', file=sys.stderr)
+        else:
+            print(f'aurora-verified-root: {e.filename or ""}: {e.strerror}.', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

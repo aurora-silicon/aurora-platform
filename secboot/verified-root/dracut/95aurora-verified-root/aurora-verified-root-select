@@ -1,0 +1,271 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Select between signed A/B dm-verity root slots using a 4096-byte trial record.
+# The record device supplies availability state only (armed/spent/good); it never
+# supplies a root hash, partition UUID, kernel release, or state UUID.
+set -euo pipefail
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL=C
+
+_aurora_vr_test_mode() {
+    [[ ! -e /etc/initrd-release && ! -e /usr/lib/initrd-release && ${EUID:-$(id -u)} -ne 0 && ${AURORA_VR_TEST_MODE:-0} == 1 ]]
+}
+
+_aurora_vr_resolve_sys_bin() {
+    local name=$1 p
+    for p in "/usr/sbin/$name" "/usr/bin/$name" "/sbin/$name" "/bin/$name"; do
+        if [[ -x $p ]]; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    printf '/usr/sbin/%s\n' "$name"
+}
+
+ETC_DIR=/etc/aurora/verified-root
+RUN_DIR=/run/aurora-verified-root
+DEV_DIR=/dev
+DEV_TRIAL=/dev/disk/by-partlabel/aurora-trial
+SYS_BLOCK=/sys/block
+SYS_CLASS_BLOCK=/sys/class/block
+TRIAL_DEV_OVERRIDE=""
+ALLOW_REGULAR=0
+BLKID=$(_aurora_vr_resolve_sys_bin blkid)
+
+if _aurora_vr_test_mode; then
+    ETC_DIR=${AURORA_VR_ETC:-$ETC_DIR}
+    RUN_DIR=${AURORA_VR_RUN:-$RUN_DIR}
+    DEV_DIR=${AURORA_VR_DEV:-$DEV_DIR}
+    DEV_TRIAL=${AURORA_VR_DEV_TRIAL:-$DEV_DIR/disk/by-partlabel/aurora-trial}
+    SYS_BLOCK=${AURORA_VR_SYS:-/sys}/block
+    SYS_CLASS_BLOCK=${AURORA_VR_SYS:-/sys}/class/block
+    TRIAL_DEV_OVERRIDE=${AURORA_VR_TRIAL_DEV:-}
+    ALLOW_REGULAR=${AURORA_VR_ALLOW_REGULAR:-0}
+    BLKID=${AURORA_VR_BLKID:-$BLKID}
+fi
+
+_write_run_file() {
+    local dest=$1 value=$2
+    [[ ! -d $dest ]] || return 1
+    printf '%s\n' "$value" >"$dest" || return 1
+    chmod 0600 "$dest" || return 1
+}
+
+_copy_run_file() {
+    local src=$1 dest=$2
+    [[ ! -d $dest ]] || return 1
+    cp -T -- "$src" "$dest" || return 1
+    chmod 0600 "$dest" || return 1
+}
+
+persist_handoff_metadata() {
+    local old_umask rc=0
+    old_umask=$(umask) || return 1
+    umask 077 || return 1
+    {
+        mkdir -p "$RUN_DIR" &&
+        chmod 0700 "$RUN_DIR"
+    } || rc=1
+    local rel
+    if [[ $rc -eq 0 ]]; then
+        for rel in policy.json candidate-slot fallback-slot expected-A expected-B expected-root \
+                   expected-kernel state.uuid; do
+            if [[ -f $ETC_DIR/$rel && ! -L $ETC_DIR/$rel ]]; then
+                _copy_run_file "$ETC_DIR/$rel" "$RUN_DIR/$rel" || { rc=1; break; }
+            fi
+        done
+    fi
+    if [[ $rc -eq 0 ]]; then
+        if [[ -f $ETC_DIR/require-authenticated-state && ! -L $ETC_DIR/require-authenticated-state ]]; then
+            _copy_run_file "$ETC_DIR/require-authenticated-state" "$RUN_DIR/require-authenticated-state" || rc=1
+        else
+            rm -f "$RUN_DIR/require-authenticated-state" || rc=1
+        fi
+    fi
+    if [[ $rc -eq 0 && -f $ETC_DIR/trial/spent && ! -L $ETC_DIR/trial/spent ]]; then
+        {
+            mkdir -p "$RUN_DIR/trial" &&
+            chmod 0700 "$RUN_DIR/trial" &&
+            _copy_run_file "$ETC_DIR/trial/spent" "$RUN_DIR/trial/spent"
+        } || rc=1
+    fi
+    umask "$old_umask" || rc=1
+    return "$rc"
+}
+
+_verify_record_readback() {
+    local expected_file=$1 dev_path=$2
+    if [[ -b $dev_path ]]; then
+        dd if="$dev_path" bs=4096 count=1 iflag=direct status=none | cmp -s -n 4096 "$expected_file" -
+    else
+        cmp -s -n 4096 "$expected_file" "$dev_path"
+    fi
+}
+
+SELECT_OUTCOME=""
+
+select_slot() {
+    SELECT_OUTCOME=""
+    local old_umask
+    old_umask=$(umask) || return 2
+    umask 077 || return 2
+
+    local candidate=B fallback=A
+    if [[ -f $ETC_DIR/candidate-slot ]]; then
+        candidate=$(< "$ETC_DIR/candidate-slot") || { umask "$old_umask"; return 2; }
+    fi
+    if [[ -f $ETC_DIR/fallback-slot ]]; then
+        fallback=$(< "$ETC_DIR/fallback-slot") || { umask "$old_umask"; return 2; }
+    fi
+    if [[ ! $candidate =~ ^[AB]$ || ! $fallback =~ ^[AB]$ || $candidate == "$fallback" ]]; then
+        umask "$old_umask"
+        echo "TRIAL invalid-policy" >&2
+        return 2
+    fi
+
+    persist_handoff_metadata || { umask "$old_umask"; return 2; }
+    rm -f "$RUN_DIR/trial-device" "$RUN_DIR/confirmed-device" "$RUN_DIR/spent" "$RUN_DIR/good" || {
+        umask "$old_umask"
+        return 2
+    }
+    _write_run_file "$RUN_DIR/fallback-slot" "$fallback" || { umask "$old_umask"; return 2; }
+    _write_run_file "$RUN_DIR/candidate-slot" "$candidate" || { umask "$old_umask"; return 2; }
+
+    local -a candidates=()
+    _add_trial_candidate() {
+        local p=$1 rp item
+        [[ -n $p && -e $p ]] || return 0
+        rp=$(readlink -f "$p") || return 0
+        [[ -n $rp && -e $rp ]] || return 0
+        for item in "${candidates[@]}"; do
+            [[ $item == "$rp" ]] && return 0
+        done
+        candidates+=("$rp")
+    }
+
+    if [[ -n $TRIAL_DEV_OVERRIDE ]]; then
+        _add_trial_candidate "$TRIAL_DEV_OVERRIDE"
+    else
+        local blkid_line
+        while IFS= read -r blkid_line; do
+            [[ -n $blkid_line ]] || continue
+            _add_trial_candidate "$blkid_line"
+        done < <("$BLKID" -t PARTLABEL=aurora-trial -o device 2>/dev/null || true)
+
+        if [[ -e $DEV_TRIAL ]]; then
+            _add_trial_candidate "$DEV_TRIAL"
+        fi
+
+        local node
+        for node in "$SYS_BLOCK"/vd* "$SYS_BLOCK"/nvme*; do
+            [[ -r $node/serial && $(< "$node/serial") == aurora-trial ]] || continue
+            _add_trial_candidate "$DEV_DIR/${node##*/}"
+        done
+    fi
+
+    local count=${#candidates[@]}
+    if [[ $count -ne 1 ]]; then
+        if [[ $count -gt 1 ]]; then
+            echo "TRIAL fallback (duplicate trial device)"
+        else
+            echo "TRIAL fallback (no trial device)"
+        fi
+        _write_run_file "$RUN_DIR/selected-slot" "$fallback" || { umask "$old_umask"; return 2; }
+        SELECT_OUTCOME=fallback
+        umask "$old_umask" || return 2
+        return 0
+    fi
+
+    local dev_path=${candidates[0]}
+    if [[ ! -b $dev_path && $ALLOW_REGULAR != 1 ]]; then
+        echo "TRIAL fallback (trial device is not a block device)"
+        _write_run_file "$RUN_DIR/selected-slot" "$fallback" || { umask "$old_umask"; return 2; }
+        SELECT_OUTCOME=fallback
+        umask "$old_umask" || return 2
+        return 0
+    fi
+
+    local base=${dev_path##*/}
+    local size_path=""
+    if [[ -r $SYS_CLASS_BLOCK/$base/size ]]; then
+        size_path="$SYS_CLASS_BLOCK/$base/size"
+    elif [[ -r $SYS_BLOCK/$base/size ]]; then
+        size_path="$SYS_BLOCK/$base/size"
+    fi
+    if [[ -z $size_path || $(< "$size_path") != 8 ]]; then
+        echo "TRIAL fallback (trial device size != 4096 bytes)"
+        _write_run_file "$RUN_DIR/selected-slot" "$fallback" || { umask "$old_umask"; return 2; }
+        SELECT_OUTCOME=fallback
+        umask "$old_umask" || return 2
+        return 0
+    fi
+
+    local ro_path=""
+    if [[ -r $SYS_CLASS_BLOCK/$base/ro ]]; then
+        ro_path="$SYS_CLASS_BLOCK/$base/ro"
+    elif [[ -r $SYS_BLOCK/$base/ro ]]; then
+        ro_path="$SYS_BLOCK/$base/ro"
+    fi
+    if [[ -z $ro_path || $(< "$ro_path") != 0 ]]; then
+        echo "TRIAL fallback (trial device read-only)"
+        _write_run_file "$RUN_DIR/selected-slot" "$fallback" || { umask "$old_umask"; return 2; }
+        SELECT_OUTCOME=fallback
+        umask "$old_umask" || return 2
+        return 0
+    fi
+
+    local armed="$ETC_DIR/trial/armed" spent="$ETC_DIR/trial/spent" good="$ETC_DIR/trial/good"
+    if [[ ! -f $armed || -L $armed || ! -f $spent || -L $spent || ! -f $good || -L $good ]]; then
+        echo "TRIAL fallback (missing trial templates)"
+        _write_run_file "$RUN_DIR/selected-slot" "$fallback" || { umask "$old_umask"; return 2; }
+        SELECT_OUTCOME=fallback
+        umask "$old_umask" || return 2
+        return 0
+    fi
+
+    if cmp -s -n 4096 "$good" "$dev_path"; then
+        _write_run_file "$RUN_DIR/selected-slot" "$candidate" || { umask "$old_umask"; return 2; }
+        _write_run_file "$RUN_DIR/confirmed-device" "$dev_path" || { umask "$old_umask"; return 2; }
+        SELECT_OUTCOME=candidate
+        echo "TRIAL confirmed"
+        umask "$old_umask" || return 2
+        return 0
+    fi
+
+    if cmp -s -n 4096 "$armed" "$dev_path"; then
+        if [[ ! -b $dev_path && $ALLOW_REGULAR != 1 ]]; then
+            echo "TRIAL fallback (trial device is not a block device)"
+            _write_run_file "$RUN_DIR/selected-slot" "$fallback" || { umask "$old_umask"; return 2; }
+            SELECT_OUTCOME=fallback
+            umask "$old_umask" || return 2
+            return 0
+        fi
+        # Consume the one-shot attempt BEFORE touching the candidate root.
+        if ! dd if="$spent" of="$dev_path" bs=4096 count=1 conv=notrunc,fsync status=none || \
+           ! _verify_record_readback "$spent" "$dev_path"; then
+            echo "TRIAL fallback (could not consume trial)"
+            _write_run_file "$RUN_DIR/selected-slot" "$fallback" || { umask "$old_umask"; return 2; }
+            SELECT_OUTCOME=fallback
+            umask "$old_umask" || return 2
+            return 0
+        fi
+        _copy_run_file "$spent" "$RUN_DIR/spent" || { umask "$old_umask"; return 2; }
+        _copy_run_file "$good" "$RUN_DIR/good" || { umask "$old_umask"; return 2; }
+        _write_run_file "$RUN_DIR/trial-device" "$dev_path" || { umask "$old_umask"; return 2; }
+        _write_run_file "$RUN_DIR/selected-slot" "$candidate" || { umask "$old_umask"; return 2; }
+        SELECT_OUTCOME=candidate
+        echo "TRIAL consumed"
+        umask "$old_umask" || return 2
+        return 0
+    fi
+
+    echo "TRIAL fallback"
+    _write_run_file "$RUN_DIR/selected-slot" "$fallback" || { umask "$old_umask"; return 2; }
+    SELECT_OUTCOME=fallback
+    umask "$old_umask" || return 2
+    return 0
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    select_slot
+    [[ $SELECT_OUTCOME == candidate ]]
+fi

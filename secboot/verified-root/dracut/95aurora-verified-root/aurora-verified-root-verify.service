@@ -1,0 +1,12 @@
+[Unit]
+Description=Verify active dm-verity root mapping before mounting
+DefaultDependencies=no
+Requires=dev-mapper-root.device
+After=systemd-veritysetup@root.service aurora-verified-root-select.service dev-mapper-root.device
+Before=sysroot.mount
+FailureAction=poweroff-force
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/aurora/aurora-verified-root-verity verify

@@ -1,0 +1,21 @@
+[Unit]
+Description=Confirm healthy Aurora verified root boot and commit A/B trial
+Documentation=file:/usr/share/doc/aurora-verified-root/README.md
+DefaultDependencies=no
+After=default.target multi-user.target boot-complete.target systemd-boot-check-no-failures.service local-fs.target
+Conflicts=shutdown.target
+Before=shutdown.target
+ConditionPathExists=/run/aurora-verified-root/trial-device
+FailureAction=reboot
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/bin/systemctl is-active --quiet systemd-boot-check-no-failures.service
+ExecStartPre=/usr/bin/systemctl is-active --quiet boot-complete.target
+ExecStart=/usr/bin/aurora-verified-root commit
+UMask=0077
+PrivateNetwork=yes
+
+[Install]
+WantedBy=multi-user.target

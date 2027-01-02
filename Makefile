@@ -5,7 +5,7 @@ SYSCONFDIR ?= /etc
 LOCALSTATEDIR ?= /var
 SELINUX_DEVEL ?= /usr/share/selinux/devel/Makefile
 
-install: install-common install-dracut install-mkinitcpio install-power install-qos install-charge-full-now install-gamemode install-secboot install-secboot-mkinitcpio install-usb-gadget install-cec install-control install-memory
+install: install-common install-dracut install-mkinitcpio install-power install-qos install-charge-full-now install-gamemode install-secboot install-secboot-mkinitcpio install-verified-root install-usb-gadget install-cec install-control install-memory
 
 install-common:
 	install -Dm755 libexec/aurora-initrd-root $(DESTDIR)$(LIBDIR)/aurora/aurora-initrd-root
@@ -231,6 +231,25 @@ install-secboot:
 # Arch Linux ARM: build the UKI after mkinitcpio.
 install-secboot-mkinitcpio:
 	install -Dm755 secboot/aurora-secboot.initcpio-post $(DESTDIR)$(LIBDIR)/initcpio/post/aurora-secboot
+
+# Verified read-only A/B dm-verity root + authenticated LUKS2 /var & /var/home.
+install-verified-root:
+	install -Dm755 secboot/verified-root/aurora-verified-root $(DESTDIR)$(PREFIX)/bin/aurora-verified-root
+	install -Dm644 secboot/verified-root/aurora-verified-root-commit.service $(DESTDIR)$(LIBDIR)/systemd/system/aurora-verified-root-commit.service
+	install -Dm644 secboot/verified-root/90-aurora-verified-root.preset $(DESTDIR)$(LIBDIR)/systemd/system-preset/90-aurora-verified-root.preset
+	install -Dm644 secboot/verified-root/README.md $(DESTDIR)$(PREFIX)/share/doc/aurora-verified-root/README.md
+	install -Dm755 secboot/verified-root/dracut/95aurora-verified-root/module-setup.sh $(DESTDIR)$(LIBDIR)/dracut/modules.d/95aurora-verified-root/module-setup.sh
+	install -Dm755 secboot/verified-root/dracut/95aurora-verified-root/aurora-verified-root-select $(DESTDIR)$(LIBDIR)/dracut/modules.d/95aurora-verified-root/aurora-verified-root-select
+	install -Dm755 secboot/verified-root/dracut/95aurora-verified-root/aurora-verified-root-verity $(DESTDIR)$(LIBDIR)/dracut/modules.d/95aurora-verified-root/aurora-verified-root-verity
+	install -Dm755 secboot/verified-root/dracut/95aurora-verified-root/aurora-verified-root-state $(DESTDIR)$(LIBDIR)/dracut/modules.d/95aurora-verified-root/aurora-verified-root-state
+	install -Dm644 secboot/verified-root/dracut/95aurora-verified-root/aurora-verified-root-select.service $(DESTDIR)$(LIBDIR)/dracut/modules.d/95aurora-verified-root/aurora-verified-root-select.service
+	install -Dm644 secboot/verified-root/dracut/95aurora-verified-root/aurora-verified-root-verify.service $(DESTDIR)$(LIBDIR)/dracut/modules.d/95aurora-verified-root/aurora-verified-root-verify.service
+	install -Dm644 secboot/verified-root/dracut/95aurora-verified-root/aurora-precheck.conf $(DESTDIR)$(LIBDIR)/dracut/modules.d/95aurora-verified-root/aurora-precheck.conf
+	install -Dm644 secboot/verified-root/dracut/95aurora-verified-root/aurora-sysroot.conf $(DESTDIR)$(LIBDIR)/dracut/modules.d/95aurora-verified-root/aurora-sysroot.conf
+	install -Dm644 secboot/verified-root/dracut/95aurora-verified-root/aurora-unlock.conf $(DESTDIR)$(LIBDIR)/dracut/modules.d/95aurora-verified-root/aurora-unlock.conf
+	install -Dm644 secboot/verified-root/dracut/95aurora-verified-root/aurora-mounted.conf $(DESTDIR)$(LIBDIR)/dracut/modules.d/95aurora-verified-root/aurora-mounted.conf
+	install -dm755 $(DESTDIR)$(SYSCONFDIR)/aurora/verified-root
+	install -dm700 $(DESTDIR)$(LOCALSTATEDIR)/lib/aurora/verified-root
 
 install-dracut:
 	install -Dm755 dracut/97aurora-root/module-setup.sh $(DESTDIR)$(LIBDIR)/dracut/modules.d/97aurora-root/module-setup.sh
