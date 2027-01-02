@@ -3,7 +3,12 @@
 build() {
   local layout=${AURORA_IMAGE_LAYOUT:-/etc/aurora/image-layout}
   [[ -f $layout ]] || return 0
-  local binary unit keyctl
+  local binary unit units keyctl
+  # Require both device names before installing either timeout override.
+  if ! units=$("${AURORA_INITRD_ROOT:-/usr/lib/aurora/aurora-initrd-root}" --root-device-units "$layout") ||
+     [[ $units != *.device$'\n'*.device ]]; then
+    die 'aurora-root: cannot determine root device units'
+  fi
   for binary in bash cryptsetup btrfs blkid lsblk awk findmnt mount umount readlink stat modprobe \
     mkdir rmdir mktemp chmod dd date cat cp mv sync install grep sed kill sleep tr systemd-ask-password; do
     add_binary "$(command -v "$binary")"
@@ -39,7 +44,7 @@ build() {
   # must outlast the passphrase prompt instead of failing after 90 seconds.
   while IFS= read -r unit; do
     add_file /usr/lib/aurora/initrd/aurora-root-mapper.conf "/usr/lib/systemd/system/$unit.d/aurora-root.conf"
-  done < <("${AURORA_INITRD_ROOT:-/usr/lib/aurora/aurora-initrd-root}" --root-device-units "$layout")
+  done <<< "$units"
   add_symlink /usr/lib/systemd/system/initrd.target.wants/aurora-initrd-root.service ../aurora-initrd-root.service
 }
 help() { echo 'Prepare and unlock a fresh Aurora Btrfs root using the systemd initrd.'; }
