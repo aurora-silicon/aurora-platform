@@ -29,6 +29,12 @@ import zlib
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from qa.firstboot.stage2_dt import check_payload as check_stage2_device_trees  # noqa: E402
 
+# The test also boots older images with the original root prompt.
+UNLOCK_PROMPT = re.compile(
+    r'(?:Aurora disk password|Unlock Aurora root)(?: \([a-z]+ keyboard\))?:|Please enter passphrase',
+    re.IGNORECASE,
+)
+
 CHANGING_FSID = 1 << 35
 CHANGING_FSID_V2 = 1 << 36
 BTRFS_SUPER_OFFSET = 0x10000
@@ -795,7 +801,6 @@ def boot_vm(
         ('power_down_done', re.compile(r'reboot: Power down|reboot: Restarting system|System halted')),
     ]
     cut_re = re.compile(cut_on_pattern) if cut_on_pattern else None
-    unlock_re = re.compile(r'Unlock Aurora root( \([a-z]+ keyboard\))?:|Please enter passphrase', re.IGNORECASE)
     emergency_re = re.compile(
         r'emergency\.target|dracut-emergency\.service|Entering emergency mode|'
         r'aurora-root: This installation|aurora-root: inconsistent|'
@@ -912,7 +917,7 @@ def boot_vm(
                                 wizard_stage = 1
                                 wizard_next_at = time.monotonic() + (4.0 if info['kvm'] else 20.0)
 
-                        if unlock_pass and not unlock_sent and unlock_re.search(txt):
+                        if unlock_pass and not unlock_sent and UNLOCK_PROMPT.search(txt):
                             time.sleep(1.0)
                             # Send unlock passphrase to both tty1 (QMP) and serial console
                             try:

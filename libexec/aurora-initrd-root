@@ -387,9 +387,9 @@ aurora_unlock_prompt() {
   done
   layout=${layout%%,*}
   if [[ $layout =~ ^[a-z]{2,8}$ && $layout != us ]]; then
-    printf 'Unlock Aurora root (%s keyboard):\n' "$layout"
+    printf 'Aurora disk password (%s keyboard):\n' "$layout"
   else
-    printf 'Unlock Aurora root:\n'
+    printf 'Aurora disk password:\n'
   fi
 }
 
