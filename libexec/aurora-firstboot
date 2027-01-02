@@ -1796,8 +1796,9 @@ fi
 # Every step is resumable from the owner and encryption journals, so a failed
 # attempt is retried in place instead of failing the boot behind the greeter.
 until "$BASH" "${BASH_SOURCE[0]}" --attempt "$mode"; do
-  if splash_up; then
-    # The splash would hide the failure; continue on the console.
+  # Account setup starts with null input, even when no splash is running.
+  # Give the retry prompt a terminal before waiting for Enter.
+  if [[ ! -t 0 ]] || splash_up; then
     release_splash
     show_text_console
     [[ ! -s $error_file ]] || cat -- "$error_file" >&2
