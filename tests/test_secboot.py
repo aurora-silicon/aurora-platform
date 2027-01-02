@@ -901,6 +901,170 @@ print(json.dumps({{
             self.assertIn('group gid', err_buf.getvalue())
             self.assertIn('chown', err_buf.getvalue())
 
+    def test_orphan_or_planted_stage2_key_without_pub_is_refused(self):
+        # 1) Ownership, file type, and mode checks run BEFORE inspecting orphan stage2.key.
+        fx_mode = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        fx_mode.keys.parent.mkdir(parents=True, mode=0o700)
+        fx_mode.keys.parent.chmod(0o700)
+        fx_mode.keys.mkdir(mode=0o700)
+        fx_mode.keys.chmod(0o700)
+        (fx_mode.keys / 'stage2.key').write_bytes(os.urandom(32))
+        (fx_mode.keys / 'stage2.key').chmod(0o644)
+        r_mode = fx_mode.run('keys', 'create')
+        self.assertEqual(r_mode.returncode, 1)
+        self.assertIn('unsafe mode 0644', r_mode.stderr)
+        self.assertFalse((fx_mode.keys / 'stage2.pub').exists())
+
+        # 2) Valid-mode orphan stage2.key without stage2.pub is refused on keys create,
+        #    keys create --force, keys adopt (no ESP pair), stage2 sign, stage2 verify,
+        #    and stage1 build, without creating UEFI keys or deriving stage2.pub.
+        fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        fx.keys.parent.mkdir(parents=True, mode=0o700)
+        fx.keys.parent.chmod(0o700)
+        fx.keys.mkdir(mode=0o700)
+        fx.keys.chmod(0o700)
+        seed = os.urandom(32)
+        kid = sb.stage2_key_id(sb.ed25519_public(seed))
+        (fx.keys / 'stage2.key').write_bytes(seed)
+        (fx.keys / 'stage2.key').chmod(0o600)
+
+        for argv in (
+            ('keys', 'create'),
+            ('keys', 'create', '--force'),
+            ('keys', 'adopt'),
+            ('stage2', 'sign'),
+            ('stage2', 'verify'),
+            ('stage1', 'build', '--audit'),
+        ):
+            with self.subTest(argv=argv):
+                r = fx.run(*argv)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn('cannot distinguish an interrupted key creation from a planted private key', r.stderr)
+                self.assertIn(kid, r.stderr)
+                self.assertFalse((fx.keys / 'stage2.pub').exists())
+                self.assertFalse((fx.keys / 'PK.key').exists())
+
+        # status still succeeds (never crashes) and reports the refusal under stage2_signing.
+        st = json.loads(fx.run('status', '--json').stdout)
+        self.assertIn('cannot distinguish an interrupted key creation', st['stage2_signing'])
+
+    def test_keys_adopt_resumes_interrupted_first_adopt_and_cleans_stale_esp_pub(self):
+        # Simulate crash during first keys adopt right after writing KEY_DIR/stage2.key
+        # and before writing KEY_DIR/stage2.pub: ESP still holds matching (stage2.key, stage2.pub).
+        fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        seed = os.urandom(32)
+        pub = sb.ed25519_public(seed)
+        d = self.handoff(fx, seed, pub=pub)
+        fx.keys.parent.mkdir(parents=True, mode=0o700)
+        fx.keys.parent.chmod(0o700)
+        fx.keys.mkdir(mode=0o700)
+        fx.keys.chmod(0o700)
+        (fx.keys / 'stage2.key').write_bytes(seed)
+        (fx.keys / 'stage2.key').chmod(0o600)
+
+        r = fx.run('keys', 'adopt')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('completed Stage 2 key adoption', r.stdout)
+        self.assertEqual((fx.keys / 'stage2.pub').read_bytes(), pub)
+        self.assertFalse((d / 'stage2.key').exists())
+        self.assertFalse((d / 'stage2.pub').exists())
+
+        # Simulate crash between wipe(ESP/stage2.key) and wipe(ESP/stage2.pub):
+        # second keys adopt cleans stale matching ESP stage2.pub without plaintext warning.
+        (d / 'stage2.pub').write_bytes(pub)
+        r2 = fx.run('keys', 'adopt')
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertFalse((d / 'stage2.pub').exists())
+        self.assertNotIn('staged unencrypted', r2.stderr)
+
+        # ESP symlink stage2.key is refused.
+        fx_sym = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        d_sym = fx_sym.esp / 'aurora/secboot'
+        d_sym.mkdir(parents=True)
+        real_k = fx_sym.root / 'outside.key'
+        real_k.write_bytes(seed)
+        os.symlink(str(real_k), d_sym / 'stage2.key')
+        (d_sym / 'stage2.pub').write_bytes(pub)
+        r_sym = fx_sym.run('keys', 'adopt')
+        self.assertEqual(r_sym.returncode, 1)
+        self.assertIn('symlink', r_sym.stderr)
+
+    def test_keys_create_keeps_offline_stage2_pub_and_cleans_stale_staging(self):
+        fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        fx.keys.parent.mkdir(parents=True, mode=0o700)
+        fx.keys.parent.chmod(0o700)
+        fx.keys.mkdir(mode=0o700)
+        fx.keys.chmod(0o700)
+        pub = sb.ed25519_public(os.urandom(32))
+        (fx.keys / 'stage2.pub').write_bytes(pub)
+        (fx.keys / 'stage2.pub').chmod(0o644)
+        # Plant stale interrupted-run staging artifacts + live .vendorfw.lock (must survive).
+        stale_dir = fx.keys / '.new-stale123'
+        stale_dir.mkdir(mode=0o700)
+        (stale_dir / 'db.key').write_bytes(b'partial-key')
+        (fx.keys / '.stage2.key.abc.tmp').write_bytes(b'partial-seed')
+        (fx.keys / '.vendorfw.lock').write_bytes(b'')
+
+        r = fx.run('keys', 'create')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('Stage 2 private key is offline', r.stdout)
+        self.assertEqual((fx.keys / 'stage2.pub').read_bytes(), pub)
+        self.assertFalse((fx.keys / 'stage2.key').exists())
+        self.assertFalse(stale_dir.exists())
+        self.assertFalse((fx.keys / '.stage2.key.abc.tmp').exists())
+        self.assertTrue((fx.keys / '.vendorfw.lock').exists())
+
+    def test_keys_create_crash_at_each_replace_step_leaves_no_silent_orphan(self):
+        # Fault-inject a crash at every os.replace() step in cmd_keys_create:
+        # - before stage2.key is published: re-run keys create (--force if UEFI keys exist)
+        #   cleans stale temp files and succeeds cleanly.
+        # - right after stage2.key is published (before stage2.pub): re-run refuses the
+        #   unproven orphan stage2.key rather than silently accepting or overwriting it.
+        saw_orphan_branch = False
+        for fail_at in range(1, 10):
+            with self.subTest(fail_at=fail_at):
+                fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+                so = sb.System(str(fx.root))
+                cfg = so.config()
+                real_replace = os.replace
+                calls = [0]
+
+                def flaky_replace(src, dst):
+                    calls[0] += 1
+                    if calls[0] == fail_at:
+                        raise RuntimeError(f'simulated crash at replace #{fail_at}')
+                    return real_replace(src, dst)
+
+                args = sb.argparse.Namespace(force=False)
+                with mock.patch.dict(os.environ, fx.env), \
+                        mock.patch.object(sb, '_harden_process_no_coredump'), \
+                        mock.patch('os.replace', side_effect=flaky_replace), \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        sb.cmd_keys_create(so, cfg, args)
+                    except RuntimeError:
+                        pass
+
+                s2_exists = (fx.keys / 'stage2.key').exists()
+                s2pub_exists = (fx.keys / 'stage2.pub').exists()
+                if s2_exists and not s2pub_exists:
+                    saw_orphan_branch = True
+                    # Crashed right between stage2.key and stage2.pub: MUST refuse cleanly.
+                    r = fx.run('keys', 'create', '--force')
+                    self.assertEqual(r.returncode, 1)
+                    self.assertIn('cannot distinguish an interrupted key creation', r.stderr)
+                    self.assertFalse((fx.keys / 'stage2.pub').exists())
+                else:
+                    # Crashed before stage2.key or after stage2.pub: retry succeeds and leaves no stale tmp.
+                    r = fx.run('keys', 'create', '--force')
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertTrue((fx.keys / 'stage2.key').exists())
+                    self.assertTrue((fx.keys / 'stage2.pub').exists())
+                    stale = [n for n in os.listdir(fx.keys) if n.startswith('.new-') or n.endswith('.tmp')]
+                    self.assertEqual(stale, [])
+        self.assertTrue(saw_orphan_branch, 'expected fault injection to hit window between stage2.key and stage2.pub')
+
 
 class UkiTests(TempCase):
     def test_build_signs_with_the_db_key(self):

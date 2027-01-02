@@ -1293,6 +1293,92 @@ def _check_firstboot_disk_key_retired(sysobj):
         )
 
 
+def _wipe_keys_in_dir(path):
+    """Best-effort wipe of regular *.key files inside a private staging directory."""
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith('.key'):
+            continue
+        p = os.path.join(path, name)
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            try:
+                wipe(p)
+            except OSError:
+                pass
+
+
+def _cleanup_stale_key_staging(sysobj, cfg):
+    """Remove stale .new-* staging directories and .*.tmp files left by interrupted key writes."""
+    kd = sysobj.key_dir(cfg)
+    try:
+        kst = os.lstat(kd)
+    except OSError:
+        return
+    if not stat.S_ISDIR(kst.st_mode):
+        return
+    cleaned = False
+    try:
+        names = os.listdir(kd)
+    except OSError:
+        return
+    for name in names:
+        p = os.path.join(kd, name)
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if name.startswith('.new-') and stat.S_ISDIR(st.st_mode):
+            _wipe_keys_in_dir(p)
+            shutil.rmtree(p, ignore_errors=True)
+            cleaned = True
+        elif name.startswith('.') and name.endswith('.tmp') and stat.S_ISREG(st.st_mode):
+            try:
+                if '.key.' in name:
+                    wipe(p)
+                else:
+                    os.unlink(p)
+                cleaned = True
+            except OSError:
+                pass
+    if cleaned:
+        fsync_dir(kd)
+
+
+def _refuse_orphan_stage2_key(s2_key_p, kd):
+    """Refuse a stage2.key that has no matching stage2.pub.
+
+    Without an external trust anchor, aurora-secboot cannot tell an interrupted
+    key creation from a planted private key, so it must never silently derive
+    stage2.pub or accept the key.
+    """
+    pub_p = os.path.join(kd, 'stage2.pub')
+    f = open_regular(s2_key_p, 'Stage 2 private key')
+    if f is None:
+        raise Refusal(f'{s2_key_p} disappeared while inspecting it.')
+    with f:
+        seed = f.read()
+    if len(seed) != 32:
+        raise Refusal(
+            f'{s2_key_p} exists without {pub_p} and is not a valid 32-byte Ed25519 seed. '
+            f'Back up or remove it ("sudo rm {s2_key_p}") before recreating Stage 2 keys.'
+        )
+    kid = stage2_key_id(ed25519_public(seed))
+    raise Refusal(
+        f'{s2_key_p} (key id {kid}) exists without {pub_p}: cannot distinguish an interrupted '
+        'key creation from a planted private key without an external trust anchor, so refusing '
+        'to derive stage2.pub or accept this key. If your enrolled Stage 1 trusts this key id, '
+        f'restore matching {pub_p} (0644 root:root) from backup; otherwise back up or remove '
+        f'{s2_key_p} ("sudo rm {s2_key_p}") and re-run "sudo aurora-secboot keys create".'
+    )
+
+
 def cmd_keys_create(sysobj, cfg, args):
     if cfg['KEY_OWNER'] == 'aurora':
         raise Refusal('KEY_OWNER=aurora keeps no private key on this machine; '
@@ -1301,11 +1387,26 @@ def cmd_keys_create(sysobj, cfg, args):
     _check_firstboot_disk_key_retired(sysobj)
     _check_key_dir_and_files(sysobj, cfg, strict_group=True, require_parent=True)
     kd = sysobj.key_dir(cfg)
-    present = [f for k in UEFI_KEYS for f in (k + '.key', k + '.crt') if os.path.exists(os.path.join(kd, f))]
+    s2 = os.path.join(kd, 'stage2.key')
+    s2pub = os.path.join(kd, 'stage2.pub')
+    s2_exists = os.path.lexists(s2)
+    s2pub_exists = os.path.lexists(s2pub)
+    if s2_exists and not s2pub_exists:
+        _refuse_orphan_stage2_key(s2, kd)
+    elif s2_exists and s2pub_exists:
+        stage2_key(sysobj, cfg, check_perms=False)
+    elif s2pub_exists:
+        fp = open_regular(s2pub, 'Stage 2 public key')
+        with fp:
+            pubb = fp.read()
+        if len(pubb) != 32:
+            raise Refusal(f'{s2pub} is not a raw 32-byte Ed25519 public key.')
+    present = [f for k in UEFI_KEYS for f in (k + '.key', k + '.crt') if os.path.lexists(os.path.join(kd, f))]
     if present and not args.force:
         raise Refusal(f'{kd} already holds {", ".join(present)}; use --force to replace the UEFI keys.')
     openssl = tool('openssl', 'openssl')
     ensure_key_dir(sysobj, kd)
+    _cleanup_stale_key_staging(sysobj, cfg)
     host = (sysobj.read('/etc/hostname') or '').strip() or 'aurora'
     stamp = time.strftime('%Y%m%d')
     work = tempfile.mkdtemp(prefix='.new-', dir=kd)
@@ -1321,18 +1422,21 @@ def cmd_keys_create(sysobj, cfg, args):
                 os.replace(src, os.path.join(kd, k + ext))
             print(f'made {os.path.join(kd, k)}.key, {k}.crt')
     finally:
+        _wipe_keys_in_dir(work)
         shutil.rmtree(work, ignore_errors=True)
     guid = os.path.join(kd, 'owner.guid')
     if args.force or not os.path.exists(guid):
         atomic_write(guid, (str(uuid.uuid4()) + '\n').encode(), 0o644)
-    s2 = os.path.join(kd, 'stage2.key')
-    if os.path.exists(s2):
+    if s2_exists:
         print(f'kept {s2}: the Stage 1 key block trusts its public half')
+    elif s2pub_exists:
+        print(f'kept {s2pub}: Stage 2 private key is offline; refusing to replace its public half')
     else:
         seed = os.urandom(32)
+        pub = ed25519_public(seed)
         atomic_write(s2, seed, 0o600)
-        atomic_write(os.path.join(kd, 'stage2.pub'), ed25519_public(seed), 0o644)
-        print(f'made {s2}, stage2.pub (key id {stage2_key_id(ed25519_public(seed))})')
+        atomic_write(s2pub, pub, 0o644)
+        print(f'made {s2}, stage2.pub (key id {stage2_key_id(pub)})')
     fsync_dir(kd)
     print('The private keys are on this machine: root can sign with them.')
     return 0
@@ -1418,9 +1522,24 @@ def cmd_keys_adopt(sysobj, cfg, args):
     owner = os.path.join(handoff_dir, 'owner')
     kd = sysobj.key_dir(cfg)
     dst, dstpub = os.path.join(kd, 'stage2.key'), os.path.join(kd, 'stage2.pub')
-    if not os.path.exists(key):
+    if not os.path.lexists(key):
         if os.path.lexists(kd):
             _check_key_dir_and_files(sysobj, cfg, strict_group=False, require_parent=False)
+        if os.path.lexists(dst) and not os.path.lexists(dstpub):
+            _harden_process_no_coredump()
+            _refuse_orphan_stage2_key(dst, kd)
+        if os.path.lexists(dst) and os.path.lexists(dstpub):
+            stage2_key(sysobj, cfg, check_perms=False)
+            if os.path.lexists(pubf):
+                fep = open_regular(pubf, 'ESP Stage 2 public key')
+                if fep is not None:
+                    with fep:
+                        esp_pub = fep.read()
+                    fdp = open_regular(dstpub, 'Stage 2 public key')
+                    with fdp:
+                        dst_pub = fdp.read()
+                    if esp_pub == dst_pub:
+                        wipe(pubf)
         had_policy = sync_esp_policy(sysobj, cfg, handoff_dir)
         if os.path.exists(dst):
             print(f'nothing to adopt: {dst} is already in place')
@@ -1431,20 +1550,43 @@ def cmd_keys_adopt(sysobj, cfg, args):
         return 0
     _harden_process_no_coredump()
     _check_key_dir_and_files(sysobj, cfg, strict_group=False, require_parent=True)
-    with open(key, 'rb') as f:
-        seed = f.read()
-    try:
-        with open(pubf, 'rb') as f:
-            pub = f.read()
-    except OSError:
+    fk = open_regular(key, 'ESP Stage 2 private key')
+    if fk is None:
+        raise Refusal(f'{key} disappeared while reading it.')
+    with fk:
+        seed = fk.read()
+    fp = open_regular(pubf, 'ESP Stage 2 public key')
+    if fp is None:
         raise Refusal(f'{pubf} is missing, so the Stage 2 key cannot be checked; it was left in place.')
+    with fp:
+        pub = fp.read()
     if len(seed) != 32 or len(pub) != 32 or ed25519_public(seed) != pub:
         raise Refusal(f'{key} does not match {pubf}; nothing was adopted and both were left in place.')
-    if os.path.exists(dst):
-        with open(dst, 'rb') as f:
-            if f.read() != seed:
-                raise Refusal(f'{dst} already holds a different Stage 2 key; the ESP copy was left in place.')
+    _cleanup_stale_key_staging(sysobj, cfg)
+    if os.path.lexists(dst):
+        fdk = open_regular(dst, 'Stage 2 private key')
+        with fdk:
+            existing_seed = fdk.read()
+        if existing_seed != seed:
+            raise Refusal(f'{dst} already holds a different Stage 2 key; the ESP copy was left in place.')
+        if os.path.lexists(dstpub):
+            fdp = open_regular(dstpub, 'Stage 2 public key')
+            with fdp:
+                existing_pub = fdp.read()
+            if existing_pub != pub:
+                raise Refusal(f'{dstpub} already holds a different Stage 2 public key; the ESP copy was left in place.')
+        else:
+            # Legitimate resume after a crash during first adoption between writing
+            # stage2.key and stage2.pub: the ESP still carries the matching pair.
+            atomic_write(dstpub, pub, 0o644)
+            print(f'completed Stage 2 key adoption into {dstpub} (key id {stage2_key_id(pub)})')
     else:
+        if os.path.lexists(dstpub):
+            fdp = open_regular(dstpub, 'Stage 2 public key')
+            with fdp:
+                existing_pub = fdp.read()
+            if existing_pub != pub:
+                raise Refusal(f'{dstpub} already holds a different Stage 2 public key; the ESP copy was left in place.')
         ensure_key_dir(sysobj, kd)
         atomic_write(dst, seed, 0o600)
         atomic_write(dstpub, pub, 0o644)
@@ -2036,11 +2178,23 @@ def stage2_key(sysobj, cfg, *, check_perms=True):
     key, pub = os.path.join(kd, 'stage2.key'), os.path.join(kd, 'stage2.pub')
     if os.path.lexists(key):
         _harden_process_no_coredump()
-    seed = open(key, 'rb').read() if os.path.exists(key) else None
-    pubb = open(pub, 'rb').read() if os.path.exists(pub) else None
+    fk = open_regular(key, 'Stage 2 private key')
+    if fk is not None:
+        with fk:
+            seed = fk.read()
+    else:
+        seed = None
+    fp = open_regular(pub, 'Stage 2 public key')
+    if fp is not None:
+        with fp:
+            pubb = fp.read()
+    else:
+        pubb = None
+    if seed is not None and pubb is None:
+        _refuse_orphan_stage2_key(key, kd)
     if pubb is not None and len(pubb) != 32:
         raise Refusal(f'{pub} is not a raw 32-byte Ed25519 public key.')
-    if seed is not None and (len(seed) != 32 or (pubb is not None and ed25519_public(seed) != pubb)):
+    if seed is not None and (len(seed) != 32 or ed25519_public(seed) != pubb):
         raise Refusal(f'{key} does not match {pub}.')
     return (key if seed is not None else None), (pub if pubb is not None else None)
 
