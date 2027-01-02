@@ -14,23 +14,31 @@ from dataclasses import dataclass
 import errno
 import os
 import time
-from typing import Callable
+from typing import Callable, Iterable
 
 from .adapters.base import DesktopSnapshot
 from .config import QosConfig
+from .inherit import BrakeSources, boot_ticks, lift_inherited_cap, own_baseline, release_inherited
 from .power import PowerState
 from .state import (
+    DEFAULT_BASELINE,
     DEFAULT_CGROUP_ROOT,
+    TIER3_NICE,
     StateStore,
+    build_release_attr,
     build_restore_sched_attr,
+    carries_brake,
     extract_io_weight_default,
+    fork_baseline,
     is_cgroup_owned_by_uid,
     is_pid_owned_by_uid,
+    looks_demoted,
     read_proc_starttime,
     read_proc_uids,
+    release_ioprio,
+    release_thread,
 )
 from .syscalls import (
-    IOPRIO_CLASS_BE,
     IOPRIO_CLASS_IDLE,
     IOPRIO_WHO_PROCESS,
     PROTECTED_POLICIES,
@@ -40,7 +48,6 @@ from .syscalls import (
     SCHED_FLAG_RESET_ON_FORK,
     SCHED_FLAG_UTIL_CLAMP_MAX,
     SCHED_FLAG_UTIL_CLAMP_MIN,
-    SCHED_NORMAL,
     SchedAttr,
     SyscallOps,
     UCLAMP_RESET,
@@ -95,8 +102,6 @@ TERMINAL_CLASSES = frozenset({
     "xfce4-terminal",
     "xterm",
 })
-
-DEFAULT_IOPRIO_BE = ioprio_prio_value(IOPRIO_CLASS_BE, 4)
 
 _TIER0_BASE_COMMS = frozenset({
     "Hyprland",
@@ -557,7 +562,8 @@ def _list_tids_for_pid(pid: int, proc_root: str = "/proc") -> list[int]:
     task_dir = os.path.join(proc_root, str(pid), "task")
     try:
         tids = [int(name) for name in os.listdir(task_dir) if name.isdigit()]
-        return sorted(tids) if tids else [pid]
+        # The main thread first: its values stand for the process.
+        return sorted(tids, key=lambda tid: (tid != pid, tid)) if tids else [pid]
     except OSError:
         return [pid]
 
@@ -596,6 +602,7 @@ class QosEnforcer:
         clock: Callable[[], float] = time.monotonic,
         foreground_busy_fn: Callable[[frozenset[int]], bool] | None = None,
         session_uid: int | None = None,
+        boot_ticks_fn: Callable[[], int] = boot_ticks,
     ):
         self.config = config
         self.topology = topology
@@ -606,6 +613,7 @@ class QosEnforcer:
         self.demotion_grace_seconds = demotion_grace_seconds
         self._clock = clock
         self._foreground_busy_fn = foreground_busy_fn
+        self._boot_ticks = boot_ticks_fn
         self.session_uid = session_uid
         self._current_session_uid: int | None = session_uid
 
@@ -614,6 +622,7 @@ class QosEnforcer:
         # The time that the last pass went by.
         self._applied_at = self._clock()
         self._applied_pid_state: dict[int, tuple[int, int | None, int | None]] = {}
+        self._applied_pid_start: dict[int, int] = {}
         self._applied_pid_tids: dict[int, set[tuple[int, int]]] = {}
         self._applied_cg_state: dict[str, tuple[int, int | None]] = {}
         self._prev_fg_cpu_ticks: dict[int, tuple[float, int]] = {}
@@ -729,34 +738,97 @@ class QosEnforcer:
             self._restore_cgroup_attr(cg_dir, attr_name)
         self._applied_cg_state.pop(cg_dir, None)
 
-    def _find_clean_pid_baseline(self, pid: int) -> dict | None:
+    def _find_clean_pid_baseline(self, pid: int, pid_start: int) -> dict | None:
+        """Return the values for a new thread of pid: what an older one hands down."""
         leader = self.state.threads.get(str(pid))
         if leader is not None and leader.get("pid") == pid:
-            return dict(leader)
+            # With another start time, the records are of an earlier process with this number.
+            return fork_baseline(leader) if leader.get("starttime") == pid_start else None
         for entry in self.state.threads.values():
             if entry.get("pid") == pid:
-                return dict(entry)
+                return fork_baseline(entry)
         return None
 
-    def _build_default_cfs_restore_attr(self) -> SchedAttr:
-        attr = SchedAttr()
-        attr.sched_policy = SCHED_NORMAL
-        attr.sched_nice = 0
-        attr.sched_priority = 0
-        attr.sched_flags = 0
-        if self.syscalls.uclamp_supported:
-            attr.sched_flags |= SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX
-            attr.sched_util_min = UCLAMP_RESET
-            attr.sched_util_max = UCLAMP_RESET
-        return attr
+    def _read_ioprio(self, tid: int) -> int | None:
+        try:
+            return self.syscalls.ioprio_get(tid, who=IOPRIO_WHO_PROCESS)
+        except OSError:
+            return None
 
-    @staticmethod
-    def _looks_demoted(attr: SchedAttr) -> bool:
-        return attr.sched_policy == SCHED_BATCH and attr.sched_nice >= 10
+    def _starts_demoted(self, pid: int) -> bool:
+        """True if the first thread of pid that Tier 3 would touch looks demoted."""
+        for tid in _list_tids_for_pid(pid, proc_root=self.proc_root):
+            try:
+                attr = self.syscalls.sched_getattr(tid)
+            except OSError:
+                continue
+            if attr.sched_policy not in PROTECTED_POLICIES:
+                return looks_demoted(attr)
+        return False
+
+    def _find_inherited(self, pids: Iterable[int]) -> dict[int, dict]:
+        """Map those of `pids` that run with the brake of a hidden app that started them to it."""
+        if not self.state.brakes:
+            return {}
+        demoted = [
+            pid
+            for pid in pids
+            if pid not in self._applied_pid_state
+            and not self.state.has_thread(pid, read_proc_starttime(pid, proc_root=self.proc_root))
+            and self._starts_demoted(pid)
+        ]
+        if not demoted:
+            return {}
+        brakes = {int(pid): brake for pid, brake in self.state.brakes.items()}
+        sources = BrakeSources(brakes, self.proc_root, self.cgroup_root)
+        return {pid: brakes[apps[0]] for pid in demoted if (apps := sources.find(pid))}
+
+    def _change_inherited(self, change: Callable[..., None], apps: dict[int, dict]) -> None:
+        change(
+            apps,
+            self.state,
+            self.syscalls,
+            proc_root=self.proc_root,
+            cgroup_root=self.cgroup_root,
+        )
+
+    def _release_passed_on(self) -> None:
+        """Take the brake from what apps that are no longer hidden passed on."""
+        shown = {
+            int(pid): brake
+            for pid, brake in self.state.brakes.items()
+            if self._applied_pid_state.get(int(pid), (None,))[0] != TIER_HIDDEN
+        }
+        self._change_inherited(release_inherited, shown)
+        for pid in shown:
+            self.state.forget_brake(pid)
+
+    def _carries_brake(self, attr: SchedAttr) -> bool:
+        return carries_brake(attr, self.topology.ecore_uclamp_max)
+
+    def _release_protected(self, tid: int, starttime: int, live: SchedAttr, fallback: dict | None) -> None:
+        """Take what tid still has from the time before it became realtime (or idle). It keeps the policy."""
+        entry = self.state.threads.get(str(tid))
+        if entry is not None and entry.get("starttime") != starttime:
+            entry = None
+        if entry is None and not self._carries_brake(live):
+            return
+        try:
+            release_thread(tid, live, entry or fallback or DEFAULT_BASELINE, self.syscalls)
+        except OSError:
+            return
+        self.state.forget_thread(tid)
+
+    def _reset_clamps(self, tid: int, baseline: dict = DEFAULT_BASELINE) -> None:
+        if not self.syscalls.uclamp_supported:
+            return
+        attr = build_restore_sched_attr(baseline)
+        attr.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX
+        self.syscalls.sched_setattr(tid, attr)
 
     def _restore_pid(self, pid: int) -> None:
-        existing_baseline = self._find_clean_pid_baseline(pid)
         prev_state = self._applied_pid_state.get(pid)
+        boosted = prev_state is not None and prev_state[0] == TIER_FOCUSED
         tids = _list_tids_for_pid(pid, proc_root=self.proc_root)
         # Also restore any recorded tids belonging to this pid in state.
         recorded_for_pid = [
@@ -766,85 +838,51 @@ class QosEnforcer:
         ]
         for tid in sorted(set(tids) | set(recorded_for_pid)):
             entry = self.state.threads.get(str(tid))
-            if entry is not None:
-                cur_start = read_proc_starttime(tid, proc_root=self.proc_root)
-                if cur_start is None or cur_start != entry.get("starttime"):
-                    self.state.forget_thread(tid)
-                    continue
-                if not is_pid_allowed_for_uid(tid, self._current_session_uid, proc_root=self.proc_root):
-                    self.state.forget_thread(tid)
-                    continue
-                attr = build_restore_sched_attr(entry, include_uclamp=self.syscalls.uclamp_supported)
-                try:
-                    self.syscalls.sched_setattr(tid, attr)
-                except OSError as exc:
-                    if exc.errno == errno.ESRCH:
-                        self.state.forget_thread(tid)
-                        continue
-                orig_ioprio = entry.get("ioprio")
-                if orig_ioprio is not None:
-                    try:
-                        self.syscalls.ioprio_set(tid, int(orig_ioprio), who=IOPRIO_WHO_PROCESS)
-                    except OSError:
-                        pass
-                self.state.forget_thread(tid)
-                continue
-
-            # Unrecorded live TID (e.g. spawned while demoted or boosted between ticks).
-            if not is_pid_allowed_for_uid(tid, self._current_session_uid, proc_root=self.proc_root):
+            self.state.forget_thread(tid)
+            cur_start = read_proc_starttime(tid, proc_root=self.proc_root)
+            if entry is not None and cur_start != entry.get("starttime"):
+                entry = None
+            if cur_start is None or not is_pid_allowed_for_uid(
+                tid, self._current_session_uid, proc_root=self.proc_root
+            ):
                 continue
             try:
-                cur_attr = self.syscalls.sched_getattr(tid)
+                live = self.syscalls.sched_getattr(tid)
+                if not boosted:
+                    # A thread without a record is left to _release_passed_on().
+                    if entry is not None:
+                        release_thread(tid, live, entry, self.syscalls)
+                elif entry is not None:
+                    # Tier 1 changes only the clamp.
+                    self._reset_clamps(tid, entry)
+                elif prev_state[1] and live.sched_util_min == prev_state[1]:
+                    # A new thread has it from its creator.
+                    self._reset_clamps(tid)
             except OSError:
                 continue
-            if cur_attr.sched_policy in PROTECTED_POLICIES:
-                continue
-            if self._looks_demoted(cur_attr):
-                restore_attr = (
-                    build_restore_sched_attr(existing_baseline, include_uclamp=self.syscalls.uclamp_supported)
-                    if existing_baseline is not None
-                    else self._build_default_cfs_restore_attr()
-                )
-                try:
-                    self.syscalls.sched_setattr(tid, restore_attr)
-                except OSError:
-                    continue
-                restore_ioprio = (
-                    int(existing_baseline["ioprio"])
-                    if existing_baseline is not None and existing_baseline.get("ioprio") is not None
-                    else DEFAULT_IOPRIO_BE
-                )
-                try:
-                    self.syscalls.ioprio_set(tid, restore_ioprio, who=IOPRIO_WHO_PROCESS)
-                except OSError:
-                    pass
-            elif (
-                prev_state is not None
-                and prev_state[0] == TIER_FOCUSED
-                and prev_state[1]
-                and self.syscalls.uclamp_supported
-                and cur_attr.sched_util_min == prev_state[1]
-            ):
-                reset_attr = SchedAttr()
-                reset_attr.sched_flags = (
-                    SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX
-                )
-                reset_attr.sched_util_min = UCLAMP_RESET
-                reset_attr.sched_util_max = UCLAMP_RESET
-                try:
-                    self.syscalls.sched_setattr(tid, reset_attr)
-                except OSError:
-                    pass
         self._applied_pid_state.pop(pid, None)
+        self._applied_pid_start.pop(pid, None)
         self._applied_pid_tids.pop(pid, None)
 
+    def _drop_ended_pids(self) -> None:
+        """Forget apps that have ended. Their numbers can belong to other processes by now."""
+        for pid, start in list(self._applied_pid_start.items()):
+            if read_proc_starttime(pid, proc_root=self.proc_root) != start:
+                self._hidden_pid_since.pop(pid, None)
+                self._restore_pid(pid)
+
     def _apply_tier1_pid(self, pid: int, power: PowerState) -> None:
+        pid_start = read_proc_starttime(pid, proc_root=self.proc_root)
+        if pid_start is None:
+            return
         uclamp_min = compute_tier1_uclamp_min(power)
         desired_state = (TIER_FOCUSED, uclamp_min if self.syscalls.uclamp_supported else None, None)
         prev_state = self._applied_pid_state.get(pid)
+        prev_tier = None if prev_state is None else prev_state[0]
         same_state = prev_state == desired_state
         already_tids = self._applied_pid_tids.get(pid, set()) if same_state else set()
-        existing_baseline = self._find_clean_pid_baseline(pid)
+        existing_baseline = self._find_clean_pid_baseline(pid, pid_start)
+        brake = self.state.brakes.get(str(pid))
         new_applied_tids: set[tuple[int, int]] = set()
 
         # Always scan /proc/<pid>/task so newly spawned threads inherit clean baselines and convergence.
@@ -863,92 +901,50 @@ class QosEnforcer:
             except OSError:
                 continue
             if cur_attr.sched_policy in PROTECTED_POLICIES:
+                self._release_protected(tid, starttime, cur_attr, existing_baseline)
                 continue
 
             saved = self.state.threads.get(str(tid))
-            if saved is not None and saved.get("starttime") == starttime:
-                # Restore original policy/nice/priority and apply Tier-1 uclamp_min in a single syscall!
-                new_attr = build_restore_sched_attr(saved, include_uclamp=self.syscalls.uclamp_supported)
-                if self.syscalls.uclamp_supported:
-                    new_attr.sched_flags |= SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX
-                    new_attr.sched_util_min = uclamp_min if uclamp_min > 0 else UCLAMP_RESET
+            if saved is not None and saved.get("starttime") != starttime:
+                saved = None
+            # Without a record: a new thread of a slowed app has the brake from its creator.
+            if saved is not None or (prev_tier == TIER_HIDDEN and self._carries_brake(cur_attr)):
+                # Restore policy/nice/priority and apply Tier-1 uclamp_min in a single syscall!
+                baseline = saved or DEFAULT_BASELINE
+                if saved is None and brake is not None:
+                    baseline = own_baseline(cur_attr, brake, self._read_ioprio(tid))
+                new_attr = build_release_attr(
+                    cur_attr, baseline, include_uclamp=self.syscalls.uclamp_supported
+                )
+                if prev_tier == TIER_FOCUSED:
+                    # Only the clamp changes.
+                    new_attr.sched_flags |= SCHED_FLAG_KEEP_ALL
+                if self.syscalls.uclamp_supported and uclamp_min > 0:
+                    new_attr.sched_util_min = uclamp_min
                     new_attr.sched_util_max = UCLAMP_RESET
+                    self.state.record_thread_from_baseline(tid, pid, starttime, baseline)
                 try:
                     self.syscalls.sched_setattr(tid, new_attr)
                 except OSError:
                     continue
-                if saved.get("ioprio") is not None:
+                if prev_tier != TIER_FOCUSED:
                     try:
-                        self.syscalls.ioprio_set(tid, int(saved["ioprio"]), who=IOPRIO_WHO_PROCESS)
+                        release_ioprio(tid, baseline, self.syscalls)
                     except OSError:
                         pass
                 if uclamp_min == 0:
                     self.state.forget_thread(tid)
                 new_applied_tids.add(tid_key)
-            elif self._looks_demoted(cur_attr):
-                # Unrecorded thread spawned during Tier-3 demotion (inherited SCHED_BATCH/nice >= 10):
-                # reset cleanly even in power-saver (uclamp_min == 0).
-                if existing_baseline is not None:
-                    restore_attr = build_restore_sched_attr(
-                        existing_baseline, include_uclamp=self.syscalls.uclamp_supported
-                    )
-                    restore_ioprio = (
-                        int(existing_baseline["ioprio"])
-                        if existing_baseline.get("ioprio") is not None
-                        else DEFAULT_IOPRIO_BE
-                    )
-                else:
-                    restore_attr = self._build_default_cfs_restore_attr()
-                    restore_ioprio = DEFAULT_IOPRIO_BE
-
-                if self.syscalls.uclamp_supported:
-                    restore_attr.sched_flags |= SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX
-                    restore_attr.sched_util_min = uclamp_min if uclamp_min > 0 else UCLAMP_RESET
-                    restore_attr.sched_util_max = UCLAMP_RESET
-
-                if uclamp_min > 0 and self.syscalls.uclamp_supported:
-                    clean_seed = (
-                        existing_baseline
-                        if existing_baseline is not None
-                        else {
-                            "policy": SCHED_NORMAL,
-                            "nice": 0,
-                            "priority": 0,
-                            "flags": 0,
-                            "uclamp_min": 0,
-                            "uclamp_max": 1024,
-                            "ioprio": DEFAULT_IOPRIO_BE,
-                        }
-                    )
-                    self.state.record_thread_from_baseline(tid, pid, starttime, clean_seed)
-
-                try:
-                    self.syscalls.sched_setattr(tid, restore_attr)
-                except OSError:
-                    continue
-                try:
-                    self.syscalls.ioprio_set(tid, restore_ioprio, who=IOPRIO_WHO_PROCESS)
-                except OSError:
-                    pass
-                new_applied_tids.add(tid_key)
             else:
                 if uclamp_min == 0 or not self.syscalls.uclamp_supported:
                     # Reset inherited Tier-1 uclamp_min if thread spawned during an earlier boost.
                     if (
-                        prev_state is not None
-                        and prev_state[0] == TIER_FOCUSED
+                        prev_tier == TIER_FOCUSED
                         and prev_state[1]
-                        and self.syscalls.uclamp_supported
                         and cur_attr.sched_util_min == prev_state[1]
                     ):
-                        reset_attr = SchedAttr()
-                        reset_attr.sched_flags = (
-                            SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX
-                        )
-                        reset_attr.sched_util_min = UCLAMP_RESET
-                        reset_attr.sched_util_max = UCLAMP_RESET
                         try:
-                            self.syscalls.sched_setattr(tid, reset_attr)
+                            self._reset_clamps(tid)
                         except OSError:
                             continue
                     new_applied_tids.add(tid_key)
@@ -956,11 +952,7 @@ class QosEnforcer:
                 if existing_baseline is not None:
                     self.state.record_thread_from_baseline(tid, pid, starttime, existing_baseline)
                 else:
-                    try:
-                        orig_ioprio = self.syscalls.ioprio_get(tid, who=IOPRIO_WHO_PROCESS)
-                    except OSError:
-                        orig_ioprio = None
-                    self.state.record_thread(tid, pid, starttime, cur_attr, orig_ioprio)
+                    self.state.record_thread(tid, pid, starttime, cur_attr, self._read_ioprio(tid))
                 boost = SchedAttr()
                 boost.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX
                 boost.sched_util_min = uclamp_min
@@ -971,14 +963,39 @@ class QosEnforcer:
                     continue
                 new_applied_tids.add(tid_key)
 
+        if not self.syscalls.uclamp_supported:
+            # The first clamp that was set may have told.
+            desired_state = (TIER_FOCUSED, None, None)
         self._applied_pid_state[pid] = desired_state
+        self._applied_pid_start[pid] = pid_start
         self._applied_pid_tids[pid] = new_applied_tids
 
-    def _apply_tier3_pid(self, pid: int, ecore_cap: int | None) -> None:
+    def _apply_tier3_pid(
+        self,
+        pid: int,
+        ecore_cap: int | None,
+        cg_dir: str | None = None,
+        inherited: dict | None = None,
+    ) -> bool:
+        """Demote pid. True if what it started before can have an E-core cap that it no longer has."""
+        pid_start = read_proc_starttime(pid, proc_root=self.proc_root)
+        uids = read_proc_uids(pid, proc_root=self.proc_root)
+        if pid_start is None or uids is None:
+            return False
         desired_state = (TIER_HIDDEN, None, ecore_cap if self.syscalls.uclamp_supported else None)
-        same_state = self._applied_pid_state.get(pid) == desired_state
+        prev_state = self._applied_pid_state.get(pid)
+        if prev_state is not None and prev_state[0] == TIER_FOCUSED:
+            # What the program has changed itself while it had the focus belongs to its values now.
+            self._restore_pid(pid)
+        same_state = prev_state == desired_state
         already_tids = self._applied_pid_tids.get(pid, set()) if same_state else set()
-        existing_baseline = self._find_clean_pid_baseline(pid)
+        existing_baseline = self._find_clean_pid_baseline(pid, pid_start)
+        since = self._boot_ticks()
+        if inherited is not None:
+            # What this app started before now runs with the brake it got itself.
+            since = min(since, int(inherited["since"]))
+        # What a thread without a record was started with, by this app or by another hidden one.
+        brake = inherited or self.state.brakes.get(str(pid))
         new_applied_tids: set[tuple[int, int]] = set()
 
         # Always scan /proc/<pid>/task so newly spawned threads get clean baselines (not inherited demotion).
@@ -998,22 +1015,38 @@ class QosEnforcer:
             except OSError:
                 continue
             if cur_attr.sched_policy in PROTECTED_POLICIES:
+                self._release_protected(tid, starttime, cur_attr, existing_baseline)
                 continue
 
             saved = self.state.threads.get(str(tid))
             if saved is None or saved.get("starttime") != starttime:
-                if existing_baseline is not None:
-                    self.state.record_thread_from_baseline(tid, pid, starttime, existing_baseline)
+                ioprio = self._read_ioprio(tid)
+                if brake is not None:
+                    self.state.record_thread_from_baseline(
+                        tid, pid, starttime, own_baseline(cur_attr, brake, ioprio)
+                    )
                 else:
-                    try:
-                        orig_ioprio = self.syscalls.ioprio_get(tid, who=IOPRIO_WHO_PROCESS)
-                    except OSError:
-                        orig_ioprio = None
-                    self.state.record_thread(tid, pid, starttime, cur_attr, orig_ioprio)
+                    self.state.record_thread(tid, pid, starttime, cur_attr, ioprio)
                 saved = self.state.threads.get(str(tid))
 
             base_nice = int(saved["nice"]) if saved else int(cur_attr.sched_nice)
-            demote_nice = max(base_nice, 10)
+            demote_nice = max(base_nice, TIER3_NICE)
+            if looks_demoted(cur_attr):
+                # Slowed down already: what was started since then has this nice value.
+                demote_nice = max(demote_nice, cur_attr.sched_nice)
+            if saved is not None:
+                # Recorded before the brake is set: from here on a new process can inherit it.
+                self.state.record_brake(
+                    pid,
+                    uid=uids[0],
+                    start=pid_start,
+                    since=since,
+                    cgroup=cg_dir,
+                    own_cgroup=is_isolated_app_cgroup(cg_dir),
+                    nice=demote_nice,
+                    cap=self.topology.ecore_uclamp_max,
+                    baseline=saved,
+                )
 
             attr = SchedAttr()
             attr.sched_policy = SCHED_BATCH
@@ -1040,8 +1073,14 @@ class QosEnforcer:
                 pass
             new_applied_tids.add(tid_key)
 
+        had_cap = inherited is not None if prev_state is None else prev_state[2] is not None
+        if not self.syscalls.uclamp_supported:
+            desired_state = (TIER_HIDDEN, None, None)
+            had_cap = False
         self._applied_pid_state[pid] = desired_state
+        self._applied_pid_start[pid] = pid_start
         self._applied_pid_tids[pid] = new_applied_tids
+        return had_cap and desired_state[2] is None
 
     def _apply_tier1_cgroup(self, cg_dir: str, power: PowerState) -> None:
         uclamp_min = compute_tier1_uclamp_min(power)
@@ -1253,6 +1292,11 @@ class QosEnforcer:
 
         fg_busy = self._is_foreground_busy(result.foreground_pids, t)
 
+        self._drop_ended_pids()
+
+        # Apps that a hidden app started and that now have a window of their own.
+        inherited = self._find_inherited(result.pid_tiers)
+
         # 1. Fast promotion FIRST (< 5 ms target): promote Tier-1 cgroups and PIDs immediately.
         promo_t0 = time.monotonic()
         promoted_any = False
@@ -1263,6 +1307,23 @@ class QosEnforcer:
                 self._apply_tier1_cgroup(cg_dir, power)
                 summary.tier1_cgroups += 1
                 promoted_any = True
+
+        # Before the promotion, so that it finds and records the program's own values.
+        started = {}
+        taken = {brake.get("cgroup") for brake in self.state.brakes.values()}
+        for pid, brake in inherited.items():
+            pid_start = read_proc_starttime(pid, proc_root=self.proc_root)
+            if result.pid_tiers[pid] != TIER_HIDDEN and pid_start is not None:
+                cgroup = pid_to_cgroup.get(pid)
+                own_cgroup = is_isolated_app_cgroup(cgroup) and cgroup not in taken
+                started[pid] = {
+                    **brake,
+                    "start": pid_start,
+                    # What else is in a shared one can belong to the app that is still hidden.
+                    "cgroup": cgroup if own_cgroup else None,
+                    "own_cgroup": own_cgroup,
+                }
+        self._change_inherited(release_inherited, started)
 
         for pid, tier in result.pid_tiers.items():
             if tier == TIER_FOCUSED:
@@ -1299,6 +1360,8 @@ class QosEnforcer:
                 self._hidden_pid_since.pop(pid, None)
                 self._restore_pid(pid)
 
+        self._release_passed_on()
+
         # Prune grace timers for entries no longer in Tier 3.
         for pid in list(self._hidden_pid_since):
             if result.pid_tiers.get(pid) != TIER_HIDDEN:
@@ -1324,6 +1387,7 @@ class QosEnforcer:
                 self._apply_tier3_cgroup(cg_dir, cap)
                 summary.tier3_cgroups += 1
 
+            uncapped = {}
             for pid, tier in result.pid_tiers.items():
                 if tier != TIER_HIDDEN:
                     continue
@@ -1338,8 +1402,11 @@ class QosEnforcer:
                     if self._should_apply_tier3_ecore_cap(app_ids, power, fg_busy)
                     else None
                 )
-                self._apply_tier3_pid(pid, cap)
+                if self._apply_tier3_pid(pid, cap, pid_to_cgroup.get(pid), inherited.get(pid)):
+                    if (brake := self.state.brakes.get(str(pid))) is not None:
+                        uncapped[pid] = brake
                 summary.tier3_pids += 1
+            self._change_inherited(lift_inherited_cap, uncapped)
 
         # 4. Optional background.slice E-core cap (opt-in via qos.conf).
         summary.background_slice_capped = self.enforce_background_slice(
@@ -1368,6 +1435,7 @@ class QosEnforcer:
     def restore_all(self) -> None:
         for pid in list(self._applied_pid_state):
             self._restore_pid(pid)
+        self._release_passed_on()
         for cg_dir in list(self._applied_cg_state):
             self._restore_cgroup(cg_dir)
         for bg_dir in list(self._background_slice_capped):
@@ -1375,4 +1443,5 @@ class QosEnforcer:
         self._background_slice_capped.clear()
         self._hidden_pid_since.clear()
         self._hidden_cg_since.clear()
+        self._applied_pid_start.clear()
         self._applied_pid_tids.clear()

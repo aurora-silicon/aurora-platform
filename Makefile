@@ -75,6 +75,7 @@ install-qos:
 		power/aurora_qos/conflict.py \
 		power/aurora_qos/daemon.py \
 		power/aurora_qos/enforcer.py \
+		power/aurora_qos/inherit.py \
 		power/aurora_qos/pipewire.py \
 		power/aurora_qos/power.py \
 		power/aurora_qos/state.py \
