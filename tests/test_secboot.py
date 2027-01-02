@@ -466,9 +466,16 @@ class KeyTests(TempCase):
         self.assertEqual(sorted(p.name for p in d.iterdir()), [])
         self.assertIn('KEY_OWNER=owner', fx.conf())
         self.assertIn('# aurora (default)', fx.conf())
+        self.assertIn('staged unencrypted', r.stderr)
+        self.assertIn('does not guarantee prior copies are removed', r.stderr)
+        self.assertIn('/usr/share/doc/aurora-secboot/own-keys.md', r.stderr)
+        self.assertNotIn('legacy', r.stderr.lower())
+        self.assertIn('flash erasure is not guaranteed', r.stdout)
+        self.assertNotIn('wiped the ESP copies', r.stdout)
         again = fx.run('keys', 'adopt')
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertIn('nothing to adopt', again.stdout)
+        self.assertNotIn('staged unencrypted', again.stderr)
 
     def test_adopt_mismatch_is_refused_and_left(self):
         fx = self.fixture()
@@ -2108,6 +2115,77 @@ class Stage1Tests(TempCase):
         self.assertEqual((m['object_md5'], m['esp_partuuid'], m['stage2_path'], m['padded']),
                          (md5, ESP_UUID, 'm1n1/boot.bin', False))
         self.assertEqual(stat.S_IMODE(manifests[0].stat().st_mode), 0o600)
+
+    def test_replace_esp_staged_stage2_key_before_uefi_keys_and_enforcing(self):
+        # Follows secboot/own-keys.md "Replacing the installer's Stage 2 key" in order,
+        # starting from an audit Stage 1 boot and an ESP-staged Stage 2 key with no UEFI keys yet.
+        fx = self.ready(owner='aurora')
+        old_seed = SEED
+        old_pub = sb.ed25519_public(old_seed)
+        old_kid = sb.stage2_key_id(old_pub)
+        self.record(fx, policy='audit', key_id=hashlib.sha256(old_pub).digest()[:8])
+        boot = fx.esp / 'm1n1/boot.bin'
+        old_pub_tmp = fx.root / 'installer-stage2.pub'
+        old_pub_tmp.write_bytes(old_pub)
+        # First boot adopts the installer's plaintext ESP key.
+        handoff = fx.esp / 'aurora/secboot'
+        handoff.mkdir(parents=True, exist_ok=True)
+        (handoff / 'stage2.key').write_bytes(old_seed)
+        (handoff / 'stage2.pub').write_bytes(old_pub)
+        (handoff / 'owner').write_text('KEY_OWNER=owner\n')
+        r = fx.run('keys', 'adopt')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('/usr/share/doc/aurora-secboot/own-keys.md', r.stderr)
+        self.assertNotIn('legacy', r.stderr.lower())
+        self.assertEqual((fx.keys / 'stage2.pub').read_bytes(), old_pub)
+        self.assertFalse((fx.keys / 'db.key').exists())
+        # Pre-sign Stage 2 with the adopted installer key to prove replacement re-signs over it.
+        pre = fx.run('stage2', 'sign')
+        self.assertEqual(pre.returncode, 0, pre.stderr)
+        self.assertEqual(sb.trailer_key_id(boot.read_bytes()), old_kid)
+
+        # Step 1: remove the adopted Stage 2 key pair.
+        (fx.keys / 'stage2.key').unlink()
+        (fx.keys / 'stage2.pub').unlink()
+
+        # Step 2: keys create, uki build, enable, stage2 sign, stage1 build --audit.
+        for argv in (
+            ('keys', 'create'),
+            ('uki', 'build', KVER),
+            ('enable',),
+            ('stage2', 'sign'),
+            ('stage1', 'build', '--audit', '--volume', 'Fedora'),
+        ):
+            step = fx.run(*argv)
+            self.assertEqual(step.returncode, 0, f'{argv}: {step.stderr}')
+
+        new_pub = (fx.keys / 'stage2.pub').read_bytes()
+        new_kid = sb.stage2_key_id(new_pub)
+        self.assertNotEqual(new_pub, old_pub)
+        self.assertNotEqual(new_kid, old_kid)
+        self.assertEqual(stat.S_IMODE((fx.keys / 'stage2.key').stat().st_mode), 0o600)
+
+        # New Stage 1 embeds the new public key and writes ENROLL-audit.txt.
+        out = self.objects(fx)
+        obj = (out / 'stage1-audit.macho').read_bytes()
+        self.assertEqual(key_block(obj), (1, 1, 0, new_pub))
+        self.assertTrue((out / 'ENROLL-audit.txt').exists())
+
+        # Step 3: stage2 verify passes with the new key and owner U-Boot seed, and old key no longer verifies.
+        v = fx.run('stage2', 'verify')
+        self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
+        self.assertIn(': verified', v.stdout)
+        self.assertIn(f'key id {new_kid}', v.stdout)
+        self.assertIn('U-Boot Secure Boot seed: owner keys', v.stdout)
+        self.assertEqual(sb.trailer_key_id(boot.read_bytes()), new_kid)
+        chk_new = subprocess.run([sys.executable, str(Path(AURA) / 'tools/secboot_sign.py'), 'verify',
+                                  '--pub', str(fx.keys / 'stage2.pub'), str(boot)],
+                                 capture_output=True, text=True)
+        self.assertEqual(chk_new.returncode, 0, chk_new.stdout + chk_new.stderr)
+        chk_old = subprocess.run([sys.executable, str(Path(AURA) / 'tools/secboot_sign.py'), 'verify',
+                                  '--pub', str(old_pub_tmp), str(boot)],
+                                 capture_output=True, text=True)
+        self.assertNotEqual(chk_old.returncode, 0)
 
     def test_esp_from_the_legacy_property(self):
         # LEGACY-ASAHI(2027-02-28): aura builds before the rename write only asahi,efi-system-partition.

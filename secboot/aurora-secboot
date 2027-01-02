@@ -309,7 +309,11 @@ def fsync_dir(d):
 
 
 def wipe(path):
-    """Overwrite a file with zeros, then unlink it (best effort on flash and FAT)."""
+    """Overwrite a file with zeros, then unlink it.
+
+    On flash storage and FAT filesystems, overwriting and unlinking does not
+    guarantee that earlier copies are removed from wear-leveled blocks.
+    """
     try:
         size = os.path.getsize(path)
         with open(path, 'r+b') as f:
@@ -1113,7 +1117,14 @@ def cmd_keys_adopt(sysobj, cfg, args):
     for f in (key, pubf):
         if os.path.exists(f):
             wipe(f)
-    print(f'wiped the ESP copies under {os.path.dirname(key)}')
+    warn(
+        f'{key} was staged unencrypted on the startup partition, and overwriting or deleting '
+        'files on flash storage does not guarantee prior copies are removed. '
+        'Before creating UEFI keys or enforcing Stage 1, see '
+        '/usr/share/doc/aurora-secboot/own-keys.md to replace it.'
+    )
+    print(f'overwrote and unlinked the ESP copies under {os.path.dirname(key)} '
+          '(flash erasure is not guaranteed)')
     return 0
 
 

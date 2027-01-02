@@ -52,10 +52,11 @@ A private key on the machine means root can sign with it. `status` says so whene
 keys.
 
 When the owner chose their own keys at install, the installer writes `aurora/secboot/stage2.key`, `stage2.pub` and `owner`
-(`KEY_OWNER=owner` or `both`) on the ESP. The ESP is not encrypted, so at first boot `aurora-secboot-adopt.service` runs
+(`KEY_OWNER=owner` or `both`) unencrypted on the ESP. At first boot `aurora-secboot-adopt.service` runs
 `aurora-secboot keys adopt`: it checks that the public key belongs to the seed, moves the key into `KEY_DIR` on the encrypted
-root, records `KEY_OWNER`, and overwrites and unlinks the ESP copies. Until that first boot, anyone who can read the ESP can
-read the Stage 2 key. Overwriting is best effort on flash storage.
+root, records `KEY_OWNER`, overwrites and unlinks the ESP copies, and warns that deletion on flash storage does not guarantee
+prior copies are removed. To replace that key before creating UEFI keys or enforcing Stage 1, follow [own-keys.md](own-keys.md);
+replacing it once UEFI keys exist or Stage 1 is enforcing is not supported yet.
 
 Measured boot and SEP attestation are always on with no opt-out: they only record and attest the boot chain and never block
 booting. Enforcing secure boot is opt-in. The installer may write `aurora/secboot/policy` (`ENFORCE=off|on`) on the ESP.
