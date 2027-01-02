@@ -198,7 +198,7 @@ class CmdlineTests(TempCase):
                    'sysctl.kernel.kexec_load_disabled=0', 'sysctl.kernel/kexec_load_disabled=0',
                    'sysctl.kernel.kexec-load-disabled=0', 'iommu.passthrough=1',
                    'iommu=off', 'iommu=pt', 'iommu.strict=0', 'iommu.strict=1', 'selinux=0', 'enforcing=0',
-                   'apparmor=0', 'lsm=landlock,yama,bpf', 'security=none', 'resume=UUID=x',
+                   'apparmor=0', 'lsm=unknown', 'security=none', 'resume=UUID=x',
                    'resume_offset=42', 'mitigations=off', 'nokaslr',
                    'systemd.run=/bad', 'rd.systemd.run_success_action=exit',
                    'systemd.setenv=X=Y', 'rd.systemd.mask=x.service', 'systemd.wants=x.service',
@@ -207,7 +207,8 @@ class CmdlineTests(TempCase):
         kept = ['root=UUID=x', 'sysctl.kernel.panic_on_oops=1', 'ro', 'rhgb', 'quiet', 'rootflags=subvol=root', 'rd.luks.uuid=y',
                 'systemd.show_status=auto', 'initrd_extra=1', 'singleuser=0', 'apple_dcp.show_notch=1',
                 'foo="a b"', 'panicky=1', 'selinux=1', 'enforcing=1', 'apparmor=1',
-                'security=selinux', 'security=apparmor', 'mitigations=auto,nosmt']
+                'security=selinux', 'security=apparmor', 'mitigations=auto,nosmt',
+                'lsm=landlock,yama,bpf', 'lsm=landlock,yama,apparmor,bpf']
         for token in refused:
             self.assertIsNotNone(sb.refused(token, False), token)
             if token not in ('panic=10', 'systemd.watchdog_sec=60', 'systemd.watchdog-sec=60'):
@@ -296,7 +297,23 @@ class CmdlineTests(TempCase):
             with self.subTest(own=own):
                 cmdline.write_text(f'root=UUID=x ro {own}\n')
                 self.assertEqual(security(), [own])
-        for explicit in ('lsm=landlock,yama,bpf', 'lsm=lockdown,yama,integrity,apparmor,bpf',
+        for explicit in ('lsm=landlock,yama,bpf', 'lsm=landlock,yama,apparmor,bpf',
+                         'lsm=landlock,lockdown,yama,selinux,apparmor,ipe,bpf'):
+            with self.subTest(explicit=explicit):
+                cmdline.write_text(f'root=UUID=x ro {explicit} lockdown=none iommu.strict=0\n')
+                self.assertEqual(security(), [explicit])
+                for args in ((), ('--lab',)):
+                    result = fx.run('cmdline', *args)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(result.stdout.rstrip().endswith('lockdown=integrity' + SECURE))
+        for explicit in ('lsm=lockdown,yama,integrity,apparmor,bpf',
+                         'lsm=', 'lsm', 'lsm=landlock,,bpf', 'lsm=landlock,landlock',
+                         'lsm=landlock,yama,bpf,', 'lsm=landlock,YAMA,bpf',
+                         'lsm=landlock,yama,bpf lsm=landlock,yama,apparmor,bpf',
+                         'lsm=landlock,yama,bpf security=apparmor',
+                         'security=apparmor lsm=landlock,yama,bpf',
+                         'security=apparmor security=selinux',
+                         'lsm="landlock,yama,bpf"', '"lsm=landlock,yama,bpf"',
                          '"lsm=lockdown,yama,integrity,apparmor,bpf"',
                          'lsm="lockdown,yama,integrity,apparmor,bpf"', 'l"sm"=apparmor',
                          'security=none', 'security=smack'):
@@ -670,6 +687,30 @@ class UkiTests(TempCase):
         self.assertEqual(sb.verdict(str(fx.uki()), None), 'other-key')
         self.assertEqual([p.name for p in fx.uki().parent.iterdir()], [fx.uki().name])
         self.assertIn('sha256', r.stdout)
+
+    def test_nixos_explicit_lsm_cmdline_is_signed_without_policy_rewrite(self):
+        for names in ('landlock,yama,bpf', 'landlock,yama,apparmor,bpf'):
+            with self.subTest(names=names):
+                fx = Fixture(Path(self.tmp) / names)
+                fx.run('keys', 'create')
+                given = fx.base / 'nixos-cmdline'
+                given.write_text(f'loglevel=4 lsm={names} root=fstab iommu.strict=0 lockdown=none\n')
+                # --cmdline-file paths are resolved inside the synthetic root.
+                (fx.root / 'tmp').mkdir(exist_ok=True)
+                shutil.copyfile(given, fx.root / 'tmp/nixos-cmdline')
+                result = fx.run('uki', 'build', KVER, '--cmdline-file', '/tmp/nixos-cmdline')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = fx.calls('ukify')[-1]
+                self.assertEqual(args[args.index('--cmdline') + 1],
+                                 f'loglevel=4 lsm={names} root=fstab aurora.vendorfw=none lockdown=integrity' + SECURE)
+                self.assertTrue(fx.calls('sbsign'))
+                previous = fx.uki().read_bytes()
+                (fx.root / 'tmp/nixos-cmdline').write_text('root=fstab lsm=invalid\n')
+                nsign = len(fx.calls('sbsign'))
+                result = fx.run('uki', 'build', KVER, '--cmdline-file', '/tmp/nixos-cmdline')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(len(fx.calls('sbsign')), nsign)
+                self.assertEqual(fx.uki().read_bytes(), previous)
 
     def test_build_without_keys_is_unsigned_with_a_warning(self):
         fx = self.fixture(owner='aurora')

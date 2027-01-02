@@ -82,7 +82,7 @@ REFUSED_PREFIX = ('systemd.debug_shell', 'rd.systemd.debug_shell', 'rd.break', '
 REFUSED_KEY = ('init', 'rdinit', 'systemd.unit', 'rd.systemd.unit', 'lockdown',
                'module.sig_enforce', 'efi', 'panic', 'systemd.watchdog_sec',
                'sysctl.kernel.kexec_load_disabled', 'iommu.passthrough', 'iommu.strict',
-                'iommu', 'lsm', 'resume', 'resume_offset', 'nokaslr')
+                'iommu', 'resume', 'resume_offset', 'nokaslr')
 # Set on every secure-path command line after lockdown=: only signed modules load
 # (also implied by lockdown), kexec is off for the whole boot (a kexec'd kernel would
 # not match the verified chain), the IOMMU translates every DMA and invalidates
@@ -103,7 +103,11 @@ VERITY_WEAK = ('ignore-corruption', 'ignore_corruption', 'ignore-zero-blocks', '
 OFF_WORDS = ('0', 'no', 'n', 'false', 'f', 'off')  # systemd parse_boolean()'s false words
 ON_WORDS = ('1', 'yes', 'y', 'true', 't', 'on')
 SECURITY_ENABLE_KEYS = ('selinux', 'enforcing', 'apparmor')
-LSM_REFUSAL = 'specifies an explicit LSM list that needs verified policy review'
+# Shared Aurora distro kernel CONFIG_LSM; lockdown is independently installed
+# by CONFIG_SECURITY_LOCKDOWN_LSM_EARLY. Preserve a deliberate plain order but
+# never accept unknown names, duplicates or kernel/parser-dependent quoting.
+SAFE_LSM_NAMES = frozenset(('landlock', 'lockdown', 'yama', 'selinux', 'apparmor', 'ipe', 'bpf'))
+LSM_REFUSAL = 'specifies an invalid or unapproved explicit LSM list'
 SECURITY_SELECTION_REFUSAL = 'selects an unapproved security module'
 DROPPED_FROM_PROC = ('BOOT_IMAGE', 'initrd')
 
@@ -484,6 +488,7 @@ def refused(token, lab):
     # A whole-token quote is removed by the kernel command-line parser.
     # Refuse ambiguous key quoting rather than guessing how kernel and
     # systemd will reconcile it; retain normal double-quoted values.
+    original = token
     if token.startswith('"'):
         if not token.endswith('"') or token.count('"') != 2:
             return 'has ambiguous parameter quoting'
@@ -503,7 +508,11 @@ def refused(token, lab):
                          key.startswith(VERITY_OPTIONS)):
         return 'has ambiguous security parameter quoting'
     if key == 'lsm':
-        return LSM_REFUSAL
+        names = value.split(',')
+        if original != 'lsm=' + value or not set(names) <= SAFE_LSM_NAMES or \
+                len(names) != len(set(names)):
+            return LSM_REFUSAL
+        return None
     if key in SECURITY_ENABLE_KEYS and value.lower() not in ON_WORDS:
         return 'can disable a secure-path protection'
     if key == 'security' and value not in ('selinux', 'apparmor'):
@@ -882,6 +891,7 @@ def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None, vendorfw=None
     if '\0' in text or text.count('"') % 2:
         raise Refusal('secure-path command line contains a NUL or an unclosed quote.')
     tokens, warnings = [], []
+    explicit_security = None
     for t in split_cmdline(text.replace('\n', ' ')):
         if t in ('--', '"--"'):
             raise Refusal('secure-path command line cannot include an init argument separator.')
@@ -897,7 +907,7 @@ def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None, vendorfw=None
         why = refused(t, lab)
         if why:
             if why == LSM_REFUSAL:
-                raise Refusal('secure-path command line specifies an explicit lsm= list. '
+                raise Refusal('secure-path command line specifies an invalid or unapproved lsm= list. '
                               'Review the complete LSM policy and ordering before signing; '
                               'no automatic replacement will be made.')
             if why == SECURITY_SELECTION_REFUSAL:
@@ -909,6 +919,12 @@ def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None, vendorfw=None
                               'use an unquoted parameter name and a normally quoted value.')
             warnings.append(f"removed '{t}' from the secure-path command line: it {why}")
             continue
+        selection = t.strip('"').split('=', 1)[0]
+        if selection in ('lsm', 'security'):
+            if explicit_security is not None:
+                raise Refusal('secure-path command line contains multiple explicit LSM selections; '
+                              'use one lsm= or security= selection before signing.')
+            explicit_security = selection
         tokens.append(t)
     if source is None:
         check_installed_root(sysobj, cfg, tokens, origin, warnings)

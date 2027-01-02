@@ -27,7 +27,7 @@ if [[ ${5:-} == --efi-guest ]]; then
   [[ ${6:-} =~ ^[a-f0-9]{64}$ ]] || fail 'invalid guest root digest'
   base_cmdline+=" ro roothash=$6 aurora_verity_guest=1"
 fi
-echo "$base_cmdline systemd.debug_shell=1 panic=10 iommu.strict=0 iommu.strict=1" > "$root/etc/kernel/cmdline"
+echo "$base_cmdline lsm=landlock,yama,apparmor,bpf systemd.debug_shell=1 panic=10 iommu.strict=0 iommu.strict=1" > "$root/etc/kernel/cmdline"
 cp "$stub" "$root$stub"
 cp "$image" "$root/usr/lib/modules/$kver/vmlinuz"
 cp "$initrd" "$root/boot/initramfs-$kver.img"
@@ -56,8 +56,8 @@ import json, sys
 info = json.load(open(sys.argv[1]))
 sections = {k.lstrip('.'): v for k, v in info.items()}
 cmdline = sections['cmdline']['text'].strip()
-# The test root has no /etc/selinux/config, so the image selects AppArmor.
-assert cmdline == f'{sys.argv[4]} security=apparmor aurora.vendorfw={sys.argv[3]} lockdown=integrity module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0 iommu.strict=1', cmdline
+# Retain explicit NixOS-style LSM ordering and never add conflicting security=.
+assert cmdline == f'{sys.argv[4]} lsm=landlock,yama,apparmor,bpf aurora.vendorfw={sys.argv[3]} lockdown=integrity module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0 iommu.strict=1', cmdline
 assert sections['uname']['text'].strip() == sys.argv[2]
 assert 'dtb' not in sections, 'a devicetree was embedded'
 assert {'linux', 'initrd', 'osrel'} <= set(sections), sorted(sections)
