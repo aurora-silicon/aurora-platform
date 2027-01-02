@@ -29,6 +29,7 @@ from sep_stage1 import verifier as sep_verifier
 MAX_BODY = 2 << 20
 CHALLENGE_TTL = 120
 MAX_PENDING_CHALLENGES = 1024
+MAX_SECBOOT_POLICY = 512
 SECBOOT_VERIFIED = 0
 SECBOOT_MEASURED = 6
 _UNSIGNED_ESP_COMPONENTS = frozenset({"esp-dtb", "esp-kernel", "esp-initramfs"})
@@ -54,6 +55,7 @@ _CANONICAL_ENFORCING_POLICIES: dict[bytes, str] = {
 def parse_secboot_policy(raw: str) -> dict[str, str]:
     """Parse a semicolon-separated Stage 2 secboot-policy string."""
     require(isinstance(raw, str) and bool(raw), "secboot_policy must be a non-empty string")
+    require(len(raw) <= MAX_SECBOOT_POLICY, "secboot_policy too long")
     require(raw.isascii() and all(32 < ord(ch) < 127 for ch in raw), "secboot_policy must be printable ASCII")
     fields: dict[str, str] = {}
     for item in raw.split(";"):
@@ -338,8 +340,13 @@ class SepCsrVerifierService:
                 local_policy = b64_from(csr_obj, "booted_local_policy_b64")
                 mbl_bytes = b64_from(csr_obj, "measured_boot_log_b64")
                 submitted_policy_ev = body.get("secboot_policy_evidence")
+                inner_policy_ev = csr_obj.get("secboot_policy_evidence")
                 if submitted_policy_ev is None:
-                    submitted_policy_ev = csr_obj.get("secboot_policy_evidence")
+                    submitted_policy_ev = inner_policy_ev
+                require(
+                    inner_policy_ev is None or inner_policy_ev == submitted_policy_ev,
+                    "conflicting secboot_policy_evidence",
+                )
             else:
                 attest_der = b64_from(body, "attestation")
                 local_policy = b64_from(body, "local_policy")
@@ -414,6 +421,10 @@ class SepCsrVerifierService:
                     "release": self.release,
                     "reason": str(exc),
                 }
+            # Only the release decides whether ACCEPT is possible. A submitted policy string can
+            # explain a policy digest the release left unexplained, but must not upgrade it.
+            if enforcing_ok and not self.enforcing_policy:
+                enforcing_ok, policy_reason = False, f"release is not enforcing: {self.policy_reason}"
             if enforcing_ok:
                 return 200, {
                     "decision": "ACCEPT",

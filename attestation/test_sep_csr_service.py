@@ -868,6 +868,10 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
                 list(self.golden_items) + [(6, 6, "initramfs", b"initrd-measured-only")],
             ),
             (
+                "measured-uki",
+                list(self.golden_items) + [(9, 6, "uki", b"uki-read-from-the-esp")],
+            ),
+            (
                 "test-key-kernel",
                 [(k, 7 if n == "kernel" else vd, n, d) for k, vd, n, d in self.golden_items],
             ),
@@ -933,6 +937,25 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
         rel_unpinned = self._write_release("ext-unpinned", ext_items)
         with self.assertRaisesRegex(ValueError, "enforcing"):
             SepCsrVerifierService(rel_unpinned, trust_anchors=self.trust_anchors, now=self.now)
+        # Served as measured-only, it stays measured-only: a client that submits the matching
+        # policy string must not turn it into ACCEPT.
+        unpinned_svc = SepCsrVerifierService(
+            rel_unpinned,
+            trust_anchors=self.trust_anchors,
+            allow_measured_only=True,
+            allow_expired_oic_leaf=True,
+            now=self.now,
+        )
+        self.assertFalse(unpinned_svc.enforcing_policy)
+        for evidence in (None, ext_pol):
+            with self.subTest(unpinned_evidence=evidence):
+                sub = self._make_submission(unpinned_svc.issue_challenge()["challenge"], ext_items)
+                if evidence is not None:
+                    sub["secboot_policy_evidence"] = evidence
+                st, resp = unpinned_svc.appraise(sub)
+                self.assertEqual((st, resp["decision"]), (200, "MEASURED_ONLY"), resp)
+                self.assertFalse(resp["enforcing_policy_verified"])
+                self.assertEqual(resp["boot_policy"], "measured_only")
         # Mismatched secboot_policy pin fails closed at load.
         rel_bad_pin = self._write_release("ext-badpin", ext_items, pins={"secboot_policy": "stage=stage2;policy=enforce;state=verified;flavour=secure"})
         with self.assertRaisesRegex(ValueError, "secboot_policy"):
@@ -969,6 +992,30 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
         st, resp = ext_svc.appraise(sub_bad)
         self.assertEqual(st, 403, resp)
         self.assertEqual(resp["decision"], "REJECT")
+
+        # Overlong evidence, and an envelope that disagrees with its inner report, are refused.
+        sub_long = self._make_submission(ext_svc.issue_challenge()["challenge"], ext_items)
+        sub_long["secboot_policy_evidence"] = ext_pol + ";x=" + "a" * svc_mod.MAX_SECBOOT_POLICY
+        st, resp = ext_svc.appraise(sub_long)
+        self.assertEqual((st, resp["reason"]), (403, "secboot_policy too long"))
+        for outer, inner, conflict in ((ext_pol, "other", True), (ext_pol, ext_pol, False), (None, ext_pol, False)):
+            with self.subTest(outer=outer, inner=inner):
+                sub = self._make_submission(ext_svc.issue_challenge()["challenge"], ext_items)
+                sub["sep_csr"] = {
+                    "collected": True,
+                    "oska_dak_b64": sub.pop("attestation"),
+                    "booted_local_policy_b64": sub.pop("local_policy"),
+                    "measured_boot_log_b64": sub.pop("measured_boot_log"),
+                    "secboot_policy_evidence": inner,
+                }
+                if outer is not None:
+                    sub["secboot_policy_evidence"] = outer
+                st, resp = ext_svc.appraise(sub)
+                if conflict:
+                    self.assertEqual(st, 400, resp)
+                    self.assertIn("conflicting", resp["reason"])
+                else:
+                    self.assertEqual((st, resp["decision"]), (200, "ACCEPT"), resp)
 
         # 5. CLI flag defaults to enforcing-only and supports explicit --allow-measured-only opt-in.
         cli_default = parse_args([str(self.rel_dir), "--trust-anchors", "/tmp/anchors.json"])
