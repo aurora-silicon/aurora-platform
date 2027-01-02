@@ -1018,24 +1018,94 @@ prompt_keyboard() {
   keyboard_settings < <(cat -- "$(prompt_keyboard_file)" 2>/dev/null)
 }
 
+# lsinitcpio -x always extracts the entire image. Check the extraction
+# and the read before treating an empty file as the default US keyboard.
+extract_initrd_keyboard() {
+  local extract result=0
+  extract=$(mktemp -d "$3/aurora-initrd.XXXXXXXX") || return 1
+  if ! (cd "$extract" && TMPDIR="$extract" lsinitcpio -x "$1") >/dev/null 2>&1 ||
+     ! cat -- "$extract/$2" 2>/dev/null; then
+    result=1
+  fi
+  rm -rf -- "$extract"
+  return "$result"
+}
+
+# lsinitrd -f reports success with no text for a symlink. Resolve simple
+# links against the archive listing, without following links on the host.
+dracut_keyboard() {
+  local name=$1 listing=$2 entry target hop
+  for hop in {1..8}; do
+    entry=$(awk -v name="$name" '
+      $1 ~ /^-/ && $NF == name {
+        # A second hard link can carry the data under another name.
+        if ($2 > 1 && $5 == 0) { print "hardlink"; exit }
+        print "file"; exit
+      }
+      $1 ~ /^l/ && NF >= 4 && $(NF-2) == name && $(NF-1) == "->" {
+        print "link " $NF; exit
+      }' <<<"$listing") || return 1
+    if [[ $entry == file ]]; then
+      lsinitrd "$3" -f "$name" 2>/dev/null || return 1
+      return 0
+    fi
+    if [[ $entry == hardlink ]]; then
+      # -f gives no output when cpio stores the data in a later entry.
+      # Extract just this file and let cpio resolve the hard link.
+      local image=$3 extract result=0
+      [[ $image == /* ]] || image=$PWD/$image
+      extract=$(mktemp -d) || return 1
+      if ! (cd "$extract" && lsinitrd --unpack "$image" "$name") >/dev/null 2>&1 ||
+         [[ ! -f $extract/$name || -L $extract/$name || ! -s $extract/$name ]] ||
+         ! cat -- "$extract/$name" 2>/dev/null; then
+        result=1
+      fi
+      rm -rf -- "$extract"
+      return "$result"
+    fi
+    if [[ -z $entry ]]; then
+      (( hop == 1 )) && return 2
+      return 1
+    fi
+    target=${entry#link }
+    [[ $target =~ ^[a-zA-Z0-9_./-]+$ ]] || return 1
+    if [[ $target != /* ]]; then
+      if [[ $name == */* ]]; then target="/${name%/*}/$target"; else target="/$target"; fi
+    fi
+    name=$(realpath -ms -- "$target") || return 1
+    name=${name#/}
+  done
+  return 1
+}
+
 # The same settings in an initrd image (dracut's lsinitrd, mkinitcpio's
 # lsinitcpio). Status 1: the image can't be read. Status 2: it carries no such
 # file, so its prompt types US and no rebuild changes that.
 initrd_keyboard() {
-  local text='' extract name=etc/vconsole.conf listing
+  local text='' name=etc/vconsole.conf listing
   ! follows_debian_keyboard || name=etc/default/keyboard
   if command -v lsinitrd >/dev/null 2>&1; then
     listing=$(lsinitrd "$1" 2>/dev/null) || return 1
-    grep -qE "[[:space:]]$name( -> |\$)" <<<"$listing" || return 2
-    text=$(lsinitrd "$1" -f "$name" 2>/dev/null) || return 1
+    text=$(dracut_keyboard "$name" "$listing" "$1") || return $?
   elif command -v lsinitcpio >/dev/null 2>&1; then
     listing=$(lsinitcpio "$1" 2>/dev/null) || return 1
-    grep -qx "$name" <<<"$listing" || return 2
-    extract=$(mktemp -d) || return 1
-    if (cd "$extract" && lsinitcpio -x "$1" "$name") >/dev/null 2>&1; then
-      text=$(cat -- "$extract/$name" 2>/dev/null || true)
+    if ! grep -Fqx "$name" <<<"$listing"; then
+      # sd-vconsole includes its tools but omits an empty or missing
+      # vconsole.conf. Its US default can follow the first layout change.
+      [[ $name == etc/vconsole.conf ]] &&
+        grep -Fqx usr/lib/systemd/systemd-vconsole-setup <<<"$listing" &&
+        grep -Fqx usr/bin/loadkeys <<<"$listing" || return 2
+      printf 'us\n'
+      return 0
     fi
-    rm -rf -- "$extract"
+    # Read just the settings when possible. An early archive can hide the
+    # main one from bsdtar, and a symlink can give an empty result.
+    if [[ $(grep -Fxc "$name" <<<"$listing") != 1 ]] ||
+       ! text=$(bsdtar -xOf "$1" "$name" 2>/dev/null) || [[ -z $text ]]; then
+      # A small tmpfs might not fit the whole image. Retry on /var/tmp.
+      text=$(extract_initrd_keyboard "$1" "$name" "${TMPDIR:-/tmp}") ||
+        text=$(extract_initrd_keyboard "$1" "$name" /var/tmp) || return 1
+    fi
   else
     return 1
   fi
@@ -1068,6 +1138,40 @@ initrds_have_keyboard() {
   return $result
 }
 
+# During a build mkinitcpio copies modules.order and the builtin lists,
+# then depmod writes indexes. Many of those files are gone by the time
+# the image is packed. Allow room for the installed kernel's metadata
+# alongside the extracted image, even on filesystems that support reflinks.
+initrd_depmod_fits() {
+  local tree source reserve
+  for tree in usr/lib/modules/*; do
+    [[ -d $tree ]] || continue
+    source=/usr/lib/modules/${tree##*/}
+    [[ -f $source/modules.order ]] || continue
+    reserve=$(mktemp -d ./aurora-depmod.XXXXXXXX) || return 1
+    cp --reflink=never --sparse=never -- "$source"/modules.* "$reserve/" || return 1
+  done
+  return 0
+}
+
+# mkinitcpio can replace a working image even after its temporary
+# directory fills up. Check that the current images fit, one at a time,
+# before asking it to rebuild them. A damaged image may itself need a
+# rebuild, so skip images that cannot even be listed.
+initrd_workspace_fits() {
+  local dir=$1 image probe status
+  for image in "$initrd_dir"/initramfs-*.img "$initrd_dir"/initrd.img-*; do
+    [[ -f $image && $image != *rescue* && $image != *kdump* ]] || continue
+    lsinitcpio "$image" >/dev/null 2>&1 || continue
+    probe=$(mktemp -d "$dir/aurora-check.XXXXXXXX") || return 1
+    status=0
+    (cd "$probe" && TMPDIR="$probe" lsinitcpio -x "$image" &&
+      initrd_depmod_fits) >/dev/null 2>&1 || status=1
+    rm -rf -- "$probe"
+    (( status == 0 )) || return 1
+  done
+}
+
 rebuild_initrds() {
   if command -v dracut >/dev/null 2>&1; then
     # --regenerate-all writes each kernel's image under dracut's configured
@@ -1075,7 +1179,13 @@ rebuild_initrds() {
     # 01-debian.conf sets initrdname. The tests stub dracut and don't see this.
     dracut --regenerate-all --force
   elif command -v mkinitcpio >/dev/null 2>&1; then
-    mkinitcpio -P
+    local dir=${TMPDIR:-/tmp}
+    if command -v lsinitcpio >/dev/null 2>&1 && ! initrd_workspace_fits "$dir"; then
+      dir=/var/tmp
+      initrd_workspace_fits "$dir" ||
+        { warn 'cannot stage the current initrds in temporary storage'; return 1; }
+    fi
+    TMPDIR="$dir" mkinitcpio -P
   else
     return 1
   fi
@@ -1084,8 +1194,8 @@ rebuild_initrds() {
 # Rebuild the initrds when the keyboard they carry is not the system's, and
 # read them back. Status 1: the prompt still has another keyboard. With
 # "certain", initrds that can't be read are rebuilt too.
-# The settings can change meanwhile, and systemd doesn't watch their file while
-# the service that it started runs. Debian's tools also write it twice for one
+# The settings can change during a rebuild. A queued check may follow, but
+# the initial setup needs the right keyboard now. Debian also writes twice for one
 # change. So they are read again after each rebuild, and before the end.
 # NixOS builds its initrd from its configuration.
 prompt_follows_keyboard() {

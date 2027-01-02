@@ -5,6 +5,7 @@ Description=Follow console keymap changes in the Aurora initrd
 ConditionPathExists=/etc/aurora/image-layout
 
 [Path]
+Unit=aurora-initrd-keymap-queue.service
 PathChanged=/etc/vconsole.conf
 # Debian and Ubuntu
 PathChanged=/etc/default/keyboard
