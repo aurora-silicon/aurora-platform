@@ -1,0 +1,12 @@
+[Unit]
+Description=Watch for repeated suspend failure with the lid closed
+ConditionPathExists=/sys/power/suspend_stats/fail
+After=systemd-logind.service
+
+[Service]
+Type=exec
+ExecStart=/usr/libexec/aurora/aurora-lid-guard
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
