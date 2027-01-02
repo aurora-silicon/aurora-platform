@@ -117,6 +117,41 @@ class InitrdHookTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('root device', result.stderr)
 
+    def test_mkinitcpio_stops_if_a_required_root_file_is_lost(self):
+        # A failed add_* call alone lets mkinitcpio write the incomplete image.
+        script = r"""
+            source "$1"
+            fail=$2
+            command() { echo "/usr/bin/$2"; }
+            die() { echo "$*" >&2; exit 1; }
+            add_binary() { [[ $1 != "$fail" ]]; }
+            add_module() { :; }
+            add_file() { [[ ${2:-$1} != "$fail" ]]; }
+            add_symlink() { [[ $1 != "$fail" ]]; }
+            build
+            echo continued
+        """
+        with tempfile.TemporaryDirectory() as temporary:
+            layout = Path(temporary) / 'image-layout'
+            layout.write_text(f'format=1\nroot_uuid={UUID}\nboot_uuid=2025cecd-807c-5835-9ad4-e547cfdeb279\n')
+            env = {**os.environ, 'AURORA_IMAGE_LAYOUT': str(layout),
+                   'AURORA_INITRD_ROOT': str(ROOT / 'libexec/aurora-initrd-root')}
+            units = '/usr/lib/systemd/system'
+            for missing in ('/usr/bin/blkid', '/etc/aurora/image-layout',
+                            '/usr/lib/aurora/aurora-initrd-root', '/usr/lib/aurora/vendor/omarchy-mac-encrypt',
+                            f'{units}/aurora-initrd-root.service',
+                            f'{units}/initrd.target.wants/aurora-initrd-root.service',
+                            f'{units}/sysroot.mount.d/aurora-root.conf',
+                            f'{units}/dev-mapper-root.device.d/aurora-root.conf',
+                            f'{units}/{UUID_UNIT}.d/aurora-root.conf',
+                            f'{units}/{LABEL_UNIT}.d/aurora-root.conf'):
+                with self.subTest(missing=missing):
+                    result = subprocess.run(['bash', '-c', script, 'test', ROOT / 'mkinitcpio/aurora-root', missing],
+                                            env=env, capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn('continued', result.stdout)
+                    self.assertIn(missing, result.stderr)
+
     def test_dracut_stops_if_a_required_root_file_is_lost(self):
         # dracut continues after a nonzero install return, without errexit.
         hook = ROOT / 'dracut/97aurora-root/module-setup.sh'
