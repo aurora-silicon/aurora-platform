@@ -72,6 +72,61 @@ SAVED_LOADER = 'EFI/BOOT/BOOTAA64.EFI.aurora-shim'
 UKI_DIR = 'EFI/Linux'
 HANDOFF_DIR = 'aurora/secboot'
 UEFI_KEYS = ('PK', 'KEK', 'db')
+EFI_SYSTEM_PARTITION_GUID = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
+MAX_UBOOT_SEARCH_PARTITIONS = 128
+FAT_FSTYPES = ('vfat', 'msdos', 'fat')
+_CHOSEN_UUID_RE = re.compile(rb'^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$')
+_NVME_PART_RE = re.compile(r'^(nvme\d+n\d+)p(\d+)$')
+
+
+def _parse_chosen_esp_uuid(raw):
+    """Validate a raw /chosen/*,efi-system-partition value like U-Boot's
+    aurora_chosen_valid_uuid() + uuid_str_valid() (21bb08999ff0).
+
+    Requires len(raw) > 36, a NUL terminator, an exact 36-byte ASCII UUID
+    before the first NUL, and no non-NUL trailing payload after the first NUL.
+    Returns lowercase UUID or None.
+    """
+    if raw is None or len(raw) <= 36 or b'\0' not in raw:
+        return None
+    head, tail = raw.split(b'\0', 1)
+    if tail.strip(b'\0'):
+        return None
+    if not _CHOSEN_UUID_RE.fullmatch(head):
+        return None
+    return head.decode('ascii').lower()
+
+
+def _unescape_mountinfo(field):
+    """Decode octal escape sequences in /proc/self/mountinfo fields."""
+    return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), field)
+
+
+def _parse_kv_file(text, *, prefix=''):
+    out = {}
+    for line in (text or '').splitlines():
+        if prefix:
+            if not line.startswith(prefix):
+                continue
+            line = line[len(prefix):]
+        if '=' not in line:
+            continue
+        k, v = line.split('=', 1)
+        out[k] = v
+    return out
+
+
+def _mount_for_path(active, path):
+    """Return (mountpoint, (dev, fs_root, fstype)) for the deepest active mount covering path."""
+    target = os.path.realpath(path)
+    best = None
+    best_len = -1
+    for mp, info in active.items():
+        if target == mp or target.startswith(mp.rstrip('/') + '/'):
+            if len(mp) > best_len:
+                best = (mp, info)
+                best_len = len(mp)
+    return best
 
 # Command line tokens that open a shell, change what init runs, or weaken the
 # lockdown and signature checks. The secure path drops them. Kernel and systemd
@@ -226,6 +281,247 @@ class System:
             if len(right) >= 2 and os.path.realpath(self.path(right[1])) == dev:
                 return self.path(left[4].replace('\\040', ' '))
         return None
+
+    def _read_chosen_prop(self, name):
+        """Read /chosen/<name> across DT_ROOTS; refuse if both exist and disagree."""
+        values = []
+        for root in DT_ROOTS:
+            p = self.path(root + '/chosen/' + name)
+            if not os.path.lexists(p):
+                continue
+            try:
+                with open(p, 'rb') as f:
+                    values.append(f.read())
+            except OSError as e:
+                raise Refusal(f'cannot read /chosen/{name} ({p}): {e.strerror}.')
+        if not values:
+            return False, None
+        if len(values) > 1 and any(v != values[0] for v in values[1:]):
+            raise Refusal(f'device-tree roots disagree on /chosen/{name}; cannot determine the ESP U-Boot will use.')
+        return True, values[0]
+
+    def _enforced_dt_esp_uuid(self):
+        """Derive the binding ESP PARTUUID under enforcement, matching U-Boot 21bb08999ff0.
+
+        aurora,efi-system-partition is binding whenever present (even empty or malformed)
+        and never falls back to asahi,efi-system-partition. asahi,efi-system-partition is
+        consulted only when aurora,efi-system-partition is absent.
+        """
+        aurora_present, aurora_raw = self._read_chosen_prop('aurora,efi-system-partition')
+        if aurora_present:
+            partuuid = _parse_chosen_esp_uuid(aurora_raw)
+            if partuuid is None:
+                raise Refusal('enforcing boot has a malformed /chosen/aurora,efi-system-partition; '
+                              'U-Boot will not fall back to asahi,efi-system-partition or another ESP. '
+                              'Fix Stage 1 before updating Stage 2.')
+            return partuuid, 'aurora,efi-system-partition'
+        legacy_present, legacy_raw = self._read_chosen_prop('asahi,efi-system-partition')
+        if not legacy_present:
+            raise Refusal('enforcing boot names no ESP in /chosen/aurora,efi-system-partition or '
+                          '/chosen/asahi,efi-system-partition; U-Boot will not guess an ESP. '
+                          'Fix Stage 1 before updating Stage 2.')
+        partuuid = _parse_chosen_esp_uuid(legacy_raw)
+        if partuuid is None:
+            raise Refusal('enforcing boot has a malformed /chosen/asahi,efi-system-partition; '
+                          'U-Boot will not guess an ESP. Fix Stage 1 before updating Stage 2.')
+        return partuuid, 'asahi,efi-system-partition'
+
+    def _parse_mountinfo(self):
+        """Return (active_mounts, shadowed_devs) from /proc/self/mountinfo.
+
+        active_mounts maps canonical mountpoint -> (dev_real, fs_root, fstype) for the
+        topmost mount at each mountpoint; shadowed_devs records devices hidden by an overmount.
+        """
+        active = {}
+        shadowed = set()
+        root_real = os.path.realpath(self.root) if self.root else ''
+        for line in (self.read('/proc/self/mountinfo') or '').splitlines():
+            fields = line.split(' - ')
+            if len(fields) != 2:
+                continue
+            left, right = fields[0].split(), fields[1].split()
+            if len(left) < 5 or len(right) < 2:
+                continue
+            fs_root = _unescape_mountinfo(left[3])
+            raw_mp = _unescape_mountinfo(left[4])
+            fstype = right[0]
+            if fstype == 'autofs':
+                mp = os.path.normpath((root_real + raw_mp) if root_real else raw_mp)
+            else:
+                mp = os.path.realpath(self.path(raw_mp))
+            src = _unescape_mountinfo(right[1])
+            dev = os.path.realpath(self.path(src)) if src.startswith('/') else src
+            if mp in active and active[mp][0] != dev:
+                shadowed.add(active[mp][0])
+            active[mp] = (dev, fs_root, fstype)
+        return active, shadowed
+
+    def _resolve_enforced_esp_device(self, partuuid, prop_name):
+        """Resolve the unique internal Apple NVMe GPT ESP matching partuuid, or refuse."""
+        by_pu_dir = self.path('/dev/disk/by-partuuid')
+        try:
+            entries = sorted(os.listdir(by_pu_dir))
+        except OSError:
+            entries = []
+        root_real = os.path.realpath(self.root) if self.root else ''
+        link_devs = set()
+        for name in entries:
+            if name.lower() != partuuid:
+                continue
+            link = os.path.join(by_pu_dir, name)
+            dev = os.path.realpath(link)
+            if root_real and not (dev == root_real or dev.startswith(root_real + '/')):
+                raise Refusal(f'/dev/disk/by-partuuid/{name} escapes {self.root}.')
+            if not os.path.exists(dev):
+                raise Refusal(f'/dev/disk/by-partuuid/{name} is a broken symlink for ESP {partuuid}.')
+            link_devs.add(dev)
+        if not link_devs:
+            raise Refusal(f'the ESP {partuuid} named by /chosen/{prop_name} is absent '
+                          f'(no /dev/disk/by-partuuid/{partuuid}); mount the named ESP before updating Stage 2.')
+        if len(link_devs) > 1:
+            raise Refusal(f'duplicate /dev/disk/by-partuuid aliases for ESP {partuuid}; refusing to guess.')
+        dev = next(iter(link_devs))
+        dev_name = os.path.basename(dev)
+
+        # Inspect /sys/class/block/*/uevent metadata only (never open or scan other filesystems).
+        sys_block = self.path('/sys/class/block')
+        if not os.path.isdir(sys_block):
+            raise Refusal(f'cannot verify block device metadata for ESP {partuuid} ({sys_block} is absent); '
+                          'refusing to guess which partition U-Boot will select.')
+        sys_entries = sorted(os.listdir(sys_block))
+        matches = []
+        for entry in sys_entries:
+            kv = _parse_kv_file(self.read(f'/sys/class/block/{entry}/uevent'))
+            if kv.get('PARTUUID', '').lower() == partuuid:
+                matches.append((entry, kv))
+        if not matches:
+            raise Refusal(f'no block partition in /sys/class/block reports PARTUUID {partuuid} '
+                          f'(named by /chosen/{prop_name}); refusing stale /dev/disk/by-partuuid alias.')
+        if len(matches) > 1:
+            names = ', '.join(e for e, _ in matches)
+            raise Refusal(f'duplicate GPT PARTUUID alias {partuuid} across multiple block devices ({names}); '
+                          'U-Boot selects only the first matching internal Apple NVMe ESP, so refusing to guess.')
+        sys_name, uevent = matches[0]
+        uevent_devname = uevent.get('DEVNAME') or sys_name
+        if sys_name != dev_name or uevent_devname != dev_name:
+            raise Refusal(f'/dev/disk/by-partuuid/{partuuid} resolves to {dev_name}, but /sys/class/block '
+                          f'reports {uevent_devname}; refusing mismatched partition alias.')
+        if uevent.get('DEVTYPE') and uevent['DEVTYPE'] != 'partition':
+            raise Refusal(f'named ESP {partuuid} ({dev_name}) is not a partition (DEVTYPE={uevent["DEVTYPE"]}).')
+
+        # U-Boot searches only internal Apple NVMe controllers (DM_DRIVER_GET(apple_nvme)).
+        m = _NVME_PART_RE.fullmatch(dev_name)
+        if not m:
+            raise Refusal(f'named ESP {partuuid} resolves to {dev_name}, which is not an internal Apple NVMe '
+                          'partition; U-Boot ignores non-NVMe devices under enforce policy.')
+        disk_name, partn_str = m.group(1), m.group(2)
+        partn_raw = uevent.get('PARTN', partn_str)
+        if not partn_raw.isdigit():
+            raise Refusal(f'named ESP {partuuid} ({dev_name}) has invalid PARTN={partn_raw!r}.')
+        partn = int(partn_raw)
+        if partn < 1 or partn > MAX_UBOOT_SEARCH_PARTITIONS:
+            raise Refusal(f'named ESP {partuuid} ({dev_name}) has partition number {partn} outside '
+                          f'U-Boot\'s 1..{MAX_UBOOT_SEARCH_PARTITIONS} scan range.')
+        transport = (self.read(f'/sys/class/block/{disk_name}/device/transport') or '').strip()
+        driver_link = self.path(f'/sys/class/block/{disk_name}/device/device/driver')
+        driver_name = os.path.basename(os.path.realpath(driver_link)) if os.path.exists(driver_link) else ''
+        if transport:
+            if transport != 'apple-nvme':
+                raise Refusal(f'named ESP {partuuid} ({dev_name}) is on {transport} NVMe ({disk_name}), '
+                              'not internal Apple NVMe (apple-nvme); U-Boot ignores external NVMe controllers.')
+        elif driver_name:
+            if driver_name != 'nvme-apple':
+                raise Refusal(f'named ESP {partuuid} ({dev_name}) uses driver {driver_name}, not internal '
+                              'Apple NVMe (nvme-apple); U-Boot ignores non-Apple NVMe controllers.')
+        else:
+            raise Refusal(f'cannot verify that {dev_name} ({partuuid}) is on internal Apple NVMe '
+                          f'(missing /sys/class/block/{disk_name}/device/transport); refusing to guess.')
+
+        # U-Boot's asahi_esp_devpart() stops on the first empty GPT slot (part_get_info() < 0 -> break).
+        if partn > 1:
+            disk_partns = set()
+            prefix = disk_name + 'p'
+            for entry in sys_entries:
+                if entry.startswith(prefix) and entry[len(prefix):].isdigit():
+                    disk_partns.add(int(entry[len(prefix):]))
+            missing_slots = [k for k in range(1, partn) if k not in disk_partns]
+            if missing_slots:
+                raise Refusal(f'named ESP {partuuid} ({dev_name}, slot {partn}) follows empty GPT slot(s) '
+                              f'{missing_slots} on {disk_name}; U-Boot stops scanning at the first empty GPT '
+                              'slot and will not reach this ESP.')
+
+        # U-Boot requires GPT PART_EFI_SYSTEM_PARTITION (type GUID c12a7328-f81f-11d2-ba4b-00a0c93ec93b).
+        maj, min_ = uevent.get('MAJOR', ''), uevent.get('MINOR', '')
+        if not (maj.isdigit() and min_.isdigit()):
+            raise Refusal(f'cannot read MAJOR/MINOR for {dev_name} ({partuuid}) from /sys/class/block.')
+        udev_text = self.read(f'/run/udev/data/b{maj}:{min_}')
+        if udev_text is None:
+            raise Refusal(f'cannot verify GPT partition type for {dev_name} ({partuuid}): udev database '
+                          f'/run/udev/data/b{maj}:{min_} is absent; U-Boot requires a GPT EFI System Partition, '
+                          'so refusing to guess.')
+        udev_kv = _parse_kv_file(udev_text, prefix='E:')
+        scheme = udev_kv.get('ID_PART_ENTRY_SCHEME', '').lower()
+        ptype = udev_kv.get('ID_PART_ENTRY_TYPE', '').lower()
+        puuid = udev_kv.get('ID_PART_ENTRY_UUID', '').lower()
+        if scheme != 'gpt':
+            raise Refusal(f'named ESP {partuuid} ({dev_name}) has partition scheme {scheme or "unknown"}, '
+                          'not GPT; U-Boot requires a GPT EFI System Partition.')
+        if ptype != EFI_SYSTEM_PARTITION_GUID:
+            raise Refusal(f'named ESP {partuuid} ({dev_name}) has GPT partition type {ptype or "unknown"}, '
+                          f'not EFI System Partition ({EFI_SYSTEM_PARTITION_GUID}); U-Boot skips non-ESP partitions.')
+        if puuid and puuid != partuuid:
+            raise Refusal(f'udev metadata for {dev_name} reports PARTUUID {puuid}, not {partuuid}; '
+                          'refusing inconsistent partition metadata.')
+        return dev, dev_name
+
+    def enforced_esp_mount(self, cfg):
+        """Return (mountpoint, dev, dev_name, partuuid, prop_name, active_mounts) for the enforcing ESP.
+
+        Never scans other EFI partitions, never mounts silently, and never lets ESP= or a /boot/efi
+        fallback override the partition named by Stage 1 in /chosen.
+        """
+        partuuid, prop_name = self._enforced_dt_esp_uuid()
+        dev, dev_name = self._resolve_enforced_esp_device(partuuid, prop_name)
+        active, shadowed = self._parse_mountinfo()
+        dev_mounts = [(mp, info) for mp, info in active.items() if info[0] == dev]
+        valid_mounts = [mp for mp, (_, fs_root, fstype) in dev_mounts
+                        if fs_root == '/' and fstype in FAT_FSTYPES]
+        if not valid_mounts:
+            if dev_mounts:
+                _, (_, fs_root, fstype) = dev_mounts[0]
+                if fs_root != '/':
+                    raise Refusal(f'the enforcing ESP {partuuid} (/dev/{dev_name}) is bind-mounted at '
+                                  f'subdirectory {fs_root!r} instead of the partition root; mount the partition '
+                                  'root before updating Stage 2.')
+                raise Refusal(f'the enforcing ESP {partuuid} (/dev/{dev_name}) is mounted as {fstype}, not FAT; '
+                              'U-Boot reads EFI/BOOT/BOOTAA64.EFI from a FAT ESP.')
+            if dev in shadowed:
+                raise Refusal(f'the enforcing ESP {partuuid} (/dev/{dev_name}) is hidden by an overmount; '
+                              'unmount the overmount so the named ESP is visible before updating Stage 2.')
+            raise Refusal(f'the enforcing ESP {partuuid} (/dev/{dev_name}, named by /chosen/{prop_name}) '
+                          f'is not mounted; mount /dev/{dev_name} (for example at /boot/efi) and retry. '
+                          'Not mounting silently and refusing to fall back to another ESP.')
+        if cfg['ESP']:
+            cfg_esp = os.path.realpath(self.path(cfg['ESP']))
+            if cfg_esp not in valid_mounts:
+                shown = ', '.join(sorted(valid_mounts))
+                raise Refusal(f'ESP={cfg["ESP"]} does not point to the mounted enforcing ESP {partuuid} '
+                              f'(/dev/{dev_name}, mounted at {shown}); update or clear ESP= in '
+                              f'{self.config_name} before updating Stage 2.')
+            mountpoint = cfg_esp
+        else:
+            default_mp = os.path.realpath(self.path('/boot/efi'))
+            mountpoint = default_mp if default_mp in valid_mounts else sorted(valid_mounts)[0]
+
+        for rel in ('EFI', 'EFI/BOOT', BOOT_LOADER):
+            if os.path.islink(os.path.join(mountpoint, rel)):
+                raise Refusal(f'{os.path.join(mountpoint, rel)} is a symlink; U-Boot FAT does not follow symlinks.')
+        loader = os.path.join(mountpoint, BOOT_LOADER)
+        lm = _mount_for_path(active, loader)
+        if lm is None or lm[1][0] != dev or lm[1][1] != '/' or lm[1][2] not in FAT_FSTYPES:
+            raise Refusal(f'{loader} is shadowed by another mount instead of the enforcing ESP '
+                          f'{partuuid} (/dev/{dev_name}); unmount the submount before updating Stage 2.')
+        return mountpoint, dev, dev_name, partuuid, prop_name, active
 
     def machine_id(self):
         mid = (self.read('/etc/machine-id') or '').strip() or os.environ.get('KERNEL_INSTALL_MACHINE_ID', '')
@@ -1641,6 +1937,50 @@ def boot_record(sysobj):
     return top, entries
 
 
+def uboot_enforcing_boot(sysobj):
+    """True when /chosen/aurora,boot-security puts U-Boot into its enforced boot path.
+
+    Matches U-Boot's apple_boot_enforced() (arch/arm/mach-apple/board.c): top-level
+    policy == 'enforce', top-level state == 'verified', or any subnode with
+    policy == 'enforce'.
+    """
+    found = []
+    for root in DT_ROOTS:
+        node = sysobj.path(root + '/chosen/aurora,boot-security')
+        if os.path.isdir(node):
+            found.append(node)
+    if not found:
+        return False
+
+    def _read_str(p):
+        try:
+            with open(p, 'rb') as f:
+                raw = f.read()
+        except OSError:
+            return None
+        return raw.split(b'\0', 1)[0].decode(errors='replace')
+
+    def _node_enforced(node):
+        if _read_str(os.path.join(node, 'policy')) == 'enforce':
+            return True
+        if _read_str(os.path.join(node, 'state')) == 'verified':
+            return True
+        try:
+            names = sorted(os.listdir(node))
+        except OSError:
+            return False
+        for n in names:
+            sub = os.path.join(node, n)
+            if os.path.isdir(sub) and _read_str(os.path.join(sub, 'policy')) == 'enforce':
+                return True
+        return False
+
+    states = [_node_enforced(n) for n in found]
+    if len(set(states)) > 1:
+        raise Refusal('device-tree roots disagree on /chosen/aurora,boot-security enforcement policy.')
+    return states[0]
+
+
 def stage1_check(entries):
     """What this boot's Stage 1 recorded about the Stage 2 it loaded, or None."""
     for e in entries:
@@ -1998,14 +2338,54 @@ def stage2_signing(sysobj, cfg):
     return key, f'STAGE2_SIGN={mode}'
 
 
-def stage2_target(sysobj, cfg, args):
+def stage2_target(sysobj, cfg, args, *, esp=None):
     path = getattr(args, 'path', None)
     if path:
         return path
     chip, _ = soc(sysobj)
     if chip is None:
         raise Refusal('the device tree names no Apple chip; pass --path.')
-    return os.path.join(sysobj.esp(cfg), STAGE2_CONFINED if uses_execute_window(chip) else STAGE2_STANDARD)
+    return os.path.join(esp if esp is not None else sysobj.esp(cfg),
+                        STAGE2_CONFINED if uses_execute_window(chip) else STAGE2_STANDARD)
+
+
+def _check_enforced_stage2_write_target(enforced_esp, target_path):
+    """Require that a Stage 2 write target lives on the enforcing named ESP."""
+    mountpoint, dev, dev_name, partuuid, _, active = enforced_esp
+    if os.path.islink(target_path):
+        raise Refusal(f'Stage 2 target {target_path} is a symlink; refusing to write through a symlink '
+                      f'on enforcing ESP {partuuid}.')
+    m = _mount_for_path(active, target_path)
+    if m is None or m[1][0] != dev or m[1][1] != '/' or m[1][2] not in FAT_FSTYPES:
+        raise Refusal(f'Stage 2 target {target_path} is not on the enforcing ESP {partuuid} '
+                      f'(/dev/{dev_name}, mounted at {mountpoint}); write Stage 2 to the named ESP before updating.')
+
+
+def _check_enforced_stage2_hook_target(sysobj, enforced_esp, output_path):
+    """Refuse when stage2 hook writes directly to another FAT partition or updater env targets another ESP."""
+    mountpoint, dev, dev_name, partuuid, _, active = enforced_esp
+    if os.path.islink(output_path):
+        raise Refusal(f'Stage 2 hook output {output_path} is a symlink.')
+    om = _mount_for_path(active, output_path)
+    if om is not None and om[1][2] in FAT_FSTYPES and not (om[1][0] == dev and om[1][1] == '/'):
+        raise Refusal(f'Stage 2 hook output {output_path} is on a different FAT partition than the enforcing ESP '
+                      f'{partuuid} (/dev/{dev_name}, mounted at {mountpoint}).')
+    esp_root = os.environ.get('ESP_ROOT', '').strip()
+    if esp_root:
+        er = os.path.realpath(sysobj.arg_path(esp_root))
+        em = _mount_for_path(active, er)
+        if em is None or em[0] != er or em[1][0] != dev or em[1][1] != '/' or em[1][2] not in FAT_FSTYPES:
+            raise Refusal(f'ESP_ROOT={esp_root} does not point to the enforcing ESP {partuuid} '
+                          f'(/dev/{dev_name}, mounted at {mountpoint}).')
+    for var in ('TARGET', 'STAGE2_TARGET'):
+        val = os.environ.get(var, '').strip()
+        if not val:
+            continue
+        tp = sysobj.arg_path(val)
+        tm = _mount_for_path(active, tp)
+        if tm is None or tm[1][0] != dev or tm[1][1] != '/' or tm[1][2] not in FAT_FSTYPES:
+            raise Refusal(f'{var}={val} is not on the enforcing ESP {partuuid} '
+                          f'(/dev/{dev_name}, mounted at {mountpoint}).')
 
 
 # Text an ESP Stage 2 that steps over an image trailer to the lines a Stage 1 appended after it
@@ -2097,14 +2477,16 @@ def enforcing_stage2_seeds(sysobj, cfg):
     return out
 
 
-def check_stage2_update(sysobj, cfg, signed, why=None, *, require_payloads=False):
+def check_stage2_update(sysobj, cfg, signed, why=None, *, require_payloads=False, enforced_esp=None):
     """Keep an enforcing install bootable. The installer preference alone is not a live policy."""
     _, entries = boot_record(sysobj)
     checks = [e for e in entries if e['stage'] == 'stage1' and e['component'] == 'next-stage']
     enforce = any(e['policy'] == 'enforce' for e in checks)
+    uboot_enforced = enforce or uboot_enforcing_boot(sysobj)
     if not enforce and not require_payloads:
-        if signed is not None and seed_db_certs(signed) and stage2_enforcing(sysobj, cfg, signed):
-            loader = os.path.join(sysobj.esp(cfg), BOOT_LOADER)
+        if signed is not None and seed_db_certs(signed) and (uboot_enforced or stage2_enforcing(sysobj, cfg, signed)):
+            esp = (enforced_esp or sysobj.enforced_esp_mount(cfg))[0] if uboot_enforced else sysobj.esp(cfg)
+            loader = os.path.join(esp, BOOT_LOADER)
             if not os.path.exists(loader) or not is_uki(loader) or seed_verdict(loader, seed_db_certs(signed)) != 'verified':
                 raise Refusal(f'Stage 2 enforces UEFI Secure Boot: {loader} must be a UKI that its U-Boot '
                               'verifies (an unsigned loader causes a boot loop). Run "aurora-secboot enable" '
@@ -2117,6 +2499,8 @@ def check_stage2_update(sysobj, cfg, signed, why=None, *, require_payloads=False
     s1 = checks[0]
     if signed is None:
         raise Refusal(f'Stage 1 enforces signatures: refusing an unsigned Stage 2 update ({why}).')
+    if uboot_enforced and enforced_esp is None:
+        enforced_esp = sysobj.enforced_esp_mount(cfg)
     kid = trailer_key_id(signed)
     if not kid or s1['verdict'] != 'verified' or kid != s1['key_id']:
         raise Refusal(f'Stage 1 did not verify this boot with Stage 2 key id {kid}. '
@@ -2132,8 +2516,14 @@ def check_stage2_update(sysobj, cfg, signed, why=None, *, require_payloads=False
                       f'Set STAGE2_SECVER to at least {live} before updating.')
     if uboot_seed_state(signed) != 'owner keys':
         raise Refusal('Stage 1 enforces signatures: the new U-Boot needs Secure Boot keys.')
-    loader = os.path.join(sysobj.esp(cfg), BOOT_LOADER)
+    esp = enforced_esp[0] if uboot_enforced else sysobj.esp(cfg)
+    loader = os.path.join(esp, BOOT_LOADER)
     if not os.path.exists(loader) or not is_uki(loader) or seed_verdict(loader, seed_db_certs(signed)) != 'verified':
+        if uboot_enforced:
+            _, _, dev_name, partuuid, _, _ = enforced_esp
+            raise Refusal(f'Stage 1 enforces signatures: {loader} on the named ESP {partuuid} (/dev/{dev_name}) '
+                          'must be a UKI that the new U-Boot verifies (U-Boot will not boot a loader on another '
+                          'partition). Install and verify the UKI on the named ESP before updating Stage 2.')
         raise Refusal(f'Stage 1 enforces signatures: {loader} must be a UKI that the new U-Boot verifies. '
                       'Check the ESP and signing certificates before updating.')
 
@@ -2143,8 +2533,12 @@ def cmd_stage2_sign(sysobj, cfg, args):
     if key is None:
         raise Refusal(f'Stage 2 signing is off ({why}).')
     secver = stage2_secver(cfg)
-    target = stage2_target(sysobj, cfg, args)
+    enforced_esp = sysobj.enforced_esp_mount(cfg) if uboot_enforcing_boot(sysobj) else None
+    target = stage2_target(sysobj, cfg, args, esp=enforced_esp[0] if enforced_esp else None)
     paths = [target] + [p for p in (target + '.next',) if os.path.exists(p) and not args.path]
+    if enforced_esp is not None:
+        for p in paths:
+            _check_enforced_stage2_write_target(enforced_esp, p)
     images = []
     # Check every file before writing any, so a refusal leaves all of them as they were.
     for p in paths:
@@ -2158,7 +2552,7 @@ def cmd_stage2_sign(sysobj, cfg, args):
         if TRAILER not in data[:-16] and b'aurora,boot-security-v1' not in data:
             warn(f'{p} looks older than aura 1.0.0b11: it neither skips a trailer nor writes the boot record')
         out = sign_stage2_bytes(sysobj, cfg, args, data, key, secver)
-        check_stage2_update(sysobj, cfg, out)
+        check_stage2_update(sysobj, cfg, out, enforced_esp=enforced_esp)
         images.append((p, out, out == data))
     for p, out, unchanged in images:
         if unchanged:
@@ -2203,8 +2597,12 @@ def cmd_stage2_hook(sysobj, cfg, args):
     strict = getattr(args, 'require_payloads', False)
     if key is None and (strict or enforced_stage2(data)):
         raise Refusal(f'enforcing Stage 2 requires signing ({why}).')
+    enforced_esp = sysobj.enforced_esp_mount(cfg) if (key is not None and uboot_enforcing_boot(sysobj)) else None
+    if enforced_esp is not None:
+        _check_enforced_stage2_hook_target(sysobj, enforced_esp, args.output)
     out = data if key is None else sign_stage2_bytes(sysobj, cfg, args, data, key, stage2_secver(cfg))
-    check_stage2_update(sysobj, cfg, out if key is not None else None, why, require_payloads=strict)
+    check_stage2_update(sysobj, cfg, out if key is not None else None, why,
+                        require_payloads=strict, enforced_esp=enforced_esp)
     atomic_write(args.output, out, 0o644)
     if key is not None:
         print(f'aurora-secboot: Stage 2 signed, key id {trailer_key_id(out)}, secver {stage2_secver(cfg)}')

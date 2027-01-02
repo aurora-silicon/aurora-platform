@@ -2039,6 +2039,78 @@ def key_block(obj):
 
 @unittest.skipUnless(HAVE_AURA, 'needs aura tools (an aura checkout next to this repo, or AURORA_TEST_AURA)')
 class Stage1Tests(TempCase):
+    def mount_esp(self, fx, partuuid=ESP_UUID, dev='/dev/nvme0n1p4', mountpoint='/boot/efi',
+                  fstype='vfat', fs_root='/', transport='apple-nvme',
+                  part_type='c12a7328-f81f-11d2-ba4b-00a0c93ec93b', scheme='gpt',
+                  major=None, minor=None, create_prior_slots=True, add_mount=True, reset=False):
+        dev_name = os.path.basename(dev)
+        dev_path = fx.root / dev.lstrip('/')
+        dev_path.parent.mkdir(parents=True, exist_ok=True)
+        dev_path.write_bytes(b'')
+        m_nvme = sb.re.fullmatch(r'(nvme\d+n\d+)p(\d+)', dev_name)
+        m_num = sb.re.search(r'(\d+)$', dev_name)
+        partn = int(m_nvme.group(2)) if m_nvme else (int(m_num.group(1)) if m_num else 1)
+        if major is None:
+            major = 259 if m_nvme else 8
+        if minor is None:
+            minor = partn
+        sys_block = fx.root / 'sys/class/block'
+        if m_nvme:
+            disk = m_nvme.group(1)
+            if transport is not None:
+                tfile = sys_block / disk / 'device/transport'
+                tfile.parent.mkdir(parents=True, exist_ok=True)
+                tfile.write_text(transport + '\n')
+            if create_prior_slots:
+                for k in range(1, partn):
+                    prior = sys_block / f'{disk}p{k}/uevent'
+                    if not prior.exists():
+                        prior.parent.mkdir(parents=True, exist_ok=True)
+                        prior.write_text(
+                            f'MAJOR={major}\nMINOR={k}\nDEVNAME={disk}p{k}\n'
+                            f'DEVTYPE=partition\nPARTN={k}\n'
+                            f'PARTUUID=00000000-0000-0000-0000-{k:012d}\n'
+                        )
+        uevent = sys_block / dev_name / 'uevent'
+        uevent.parent.mkdir(parents=True, exist_ok=True)
+        uevent_lines = [
+            f'MAJOR={major}',
+            f'MINOR={minor}',
+            f'DEVNAME={dev_name}',
+            'DEVTYPE=partition',
+            f'PARTN={partn}',
+        ]
+        if partuuid is not None:
+            uevent_lines.append(f'PARTUUID={partuuid.lower()}')
+        uevent.write_text('\n'.join(uevent_lines) + '\n')
+        if scheme is not None or part_type is not None:
+            udev_file = fx.root / f'run/udev/data/b{major}:{minor}'
+            udev_file.parent.mkdir(parents=True, exist_ok=True)
+            udev_lines = []
+            if scheme is not None:
+                udev_lines.append(f'E:ID_PART_ENTRY_SCHEME={scheme}')
+            if part_type is not None:
+                udev_lines.append(f'E:ID_PART_ENTRY_TYPE={part_type}')
+            if partuuid is not None:
+                udev_lines.append(f'E:ID_PART_ENTRY_UUID={partuuid.lower()}')
+            udev_lines.append(f'E:ID_PART_ENTRY_NUMBER={partn}')
+            udev_file.write_text('\n'.join(udev_lines) + '\n')
+        if partuuid is not None:
+            by_pu = fx.root / 'dev/disk/by-partuuid'
+            by_pu.mkdir(parents=True, exist_ok=True)
+            link = by_pu / partuuid.lower()
+            if link.is_symlink() or link.exists():
+                link.unlink()
+            os.symlink('../../' + dev_name, str(link))
+        if add_mount and mountpoint is not None:
+            mp_path = fx.root / mountpoint.lstrip('/')
+            mp_path.mkdir(parents=True, exist_ok=True)
+            mi = fx.root / 'proc/self/mountinfo'
+            mi.parent.mkdir(parents=True, exist_ok=True)
+            line = f'50 1 {major}:{minor} {fs_root} {mountpoint} rw,relatime - {fstype} {dev} rw\n'
+            existing = '' if reset or not mi.exists() else mi.read_text()
+            mi.write_text(existing + line)
+
     def ready(self, chip='t8112', board='j413', owner='owner', extra='', flavour='secure', stage2=True,
               esp_props=('aurora,efi-system-partition',)):
         fx = Fixture(tempfile.mkdtemp(dir=self.tmp), owner=owner, extra_conf='ESP=/boot/efi\n' + extra)
@@ -2047,6 +2119,8 @@ class Stage1Tests(TempCase):
         (dt / 'compatible').write_bytes(f'apple,{board}\0apple,{chip}\0apple,arm-platform\0'.encode())
         for prop in esp_props:
             (dt / 'chosen' / prop).write_bytes(ESP_UUID.encode() + b'\0')
+        if esp_props:
+            self.mount_esp(fx)
         aura = fx.root / 'usr/share/aura'
         (aura / 'stage1').mkdir(parents=True)
         (aura / 'tools').mkdir()
@@ -2616,6 +2690,450 @@ class Stage1Tests(TempCase):
         (fx.keys / 'stage2.key').write_bytes(bytes(32))
         (fx.keys / 'stage2.pub').write_bytes(sb.ed25519_public(bytes(32)))
         refused('key id')
+
+    def _enforcing_ready_with_uki(self, *, esp_props=('aurora,efi-system-partition',), conf_esp='/boot/efi'):
+        fx = self.ready(esp_props=esp_props)
+        self.record(fx, policy='enforce')
+        self.assertEqual(fx.run('keys', 'create').returncode, 0)
+        self.assertEqual(fx.run('uki', 'build', KVER).returncode, 0)
+        self.assertEqual(fx.run('enable').returncode, 0)
+        if conf_esp is None:
+            fx.write_conf('owner', '')
+        elif conf_esp != '/boot/efi':
+            fx.write_conf('owner', f'ESP={conf_esp}\n')
+        (fx.root / 'in.bin').write_bytes(stage2_image())
+        return fx
+
+    def test_enforcing_stage1_esp_normal_legacy_and_audit_compatibility(self):
+        # 1) Normal aurora,efi-system-partition with ESP=/boot/efi and with ESP= unset.
+        for conf_esp in ('/boot/efi', None):
+            with self.subTest(conf_esp=conf_esp):
+                fx = self._enforcing_ready_with_uki(conf_esp=conf_esp)
+                dst = fx.root / 'out.bin'
+                for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
+                    r = fx.run('stage2', *args)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(dst.read_bytes(), (fx.esp / 'm1n1/boot.bin').read_bytes())
+
+        # 2) Uppercase UUID in aurora,efi-system-partition (U-Boot compares case-insensitively).
+        fx = self._enforcing_ready_with_uki(conf_esp=None)
+        (fx.root / 'proc/device-tree/chosen/aurora,efi-system-partition').write_bytes(
+            ESP_UUID.upper().encode() + b'\0'
+        )
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 0)
+
+        # 3) Named ESP mounted at a non-/boot/efi mountpoint with ESP= unset:
+        #    checks loader AND writes Stage 2 on the named mountpoint, leaving /boot/efi untouched.
+        fx = self._enforcing_ready_with_uki(conf_esp=None)
+        named_mp = fx.root / 'mnt/named-esp'
+        other_uuid = '99999999-8888-7777-6666-555555555555'
+        self.mount_esp(fx, partuuid=other_uuid, dev='/dev/nvme0n1p5', mountpoint='/boot/efi', reset=True)
+        self.mount_esp(fx, partuuid=ESP_UUID, dev='/dev/nvme0n1p4', mountpoint='/mnt/named-esp')
+        (named_mp / 'EFI/BOOT').mkdir(parents=True, exist_ok=True)
+        (named_mp / 'm1n1').mkdir(parents=True, exist_ok=True)
+        shutil.copy2(fx.esp / sb.BOOT_LOADER, named_mp / sb.BOOT_LOADER)
+        (named_mp / 'm1n1/boot.bin').write_bytes(stage2_image())
+        other_boot_before = (fx.esp / 'm1n1/boot.bin').read_bytes()
+        r = fx.run('stage2', 'sign')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotEqual((named_mp / 'm1n1/boot.bin').read_bytes(), other_boot_before)
+        self.assertEqual((fx.esp / 'm1n1/boot.bin').read_bytes(), other_boot_before)
+
+        # 4) Legacy asahi,efi-system-partition works when aurora,efi-system-partition is absent.
+        fx = self._enforcing_ready_with_uki(esp_props=('asahi,efi-system-partition',), conf_esp=None)
+        for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
+            r = fx.run('stage2', *args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+        # 5) Conflicting aurora, vs asahi,: valid aurora, wins (matches U-Boot 21bb08999ff0).
+        fx = self._enforcing_ready_with_uki(
+            esp_props=('aurora,efi-system-partition', 'asahi,efi-system-partition'),
+            conf_esp=None,
+        )
+        (fx.root / 'proc/device-tree/chosen/asahi,efi-system-partition').write_bytes(
+            other_uuid.encode() + b'\0'
+        )
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 0)
+
+        # 6) Non-enforcing compatibility (policy=audit, state=partial): behavior unchanged even when
+        #    named ESP is unmounted, aurora, is malformed, ESP= points elsewhere, or sysfs has duplicate alias.
+        for case in ('unmounted', 'malformed_aurora', 'esp_elsewhere', 'duplicate_sysfs_partuuid'):
+            with self.subTest(audit_case=case):
+                fx = self.ready(esp_props=('aurora,efi-system-partition', 'asahi,efi-system-partition'))
+                self.record(fx, policy='audit')
+                self.assertEqual(fx.run('keys', 'create').returncode, 0)
+                (fx.root / 'in.bin').write_bytes(stage2_image())
+                if case == 'unmounted':
+                    (fx.root / 'proc/self/mountinfo').unlink()
+                elif case == 'malformed_aurora':
+                    (fx.root / 'proc/device-tree/chosen/aurora,efi-system-partition').write_bytes(b'bad\0')
+                elif case == 'esp_elsewhere':
+                    self.mount_esp(fx, partuuid=other_uuid, dev='/dev/nvme0n1p5', mountpoint='/boot/efi', reset=True)
+                elif case == 'duplicate_sysfs_partuuid':
+                    dup = fx.root / 'sys/class/block/sda1/uevent'
+                    dup.parent.mkdir(parents=True, exist_ok=True)
+                    dup.write_text(f'MAJOR=8\nMINOR=1\nDEVNAME=sda1\nDEVTYPE=partition\nPARTN=1\nPARTUUID={ESP_UUID}\n')
+                for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
+                    r = fx.run('stage2', *args)
+                    self.assertEqual(r.returncode, 0, f'audit {case} {args} regressed: {r.stderr}')
+
+    def test_enforcing_stage1_refuses_stage2_only_stub_and_absent_loader(self):
+        # 1) Early Stage 2-only named partition (stub ESP): holds only m1n1/boot.bin (no BOOTAA64.EFI),
+        #    while another ESP at /boot/efi holds a verified signed UKI.
+        other_uuid = '99999999-8888-7777-6666-555555555555'
+        for conf_esp in ('/boot/efi', None):
+            with self.subTest(case='stub_esp', conf_esp=conf_esp):
+                fx = self._enforcing_ready_with_uki(conf_esp=conf_esp)
+                named_mp = fx.root / 'mnt/named-esp'
+                self.mount_esp(fx, partuuid=other_uuid, dev='/dev/nvme0n1p5', mountpoint='/boot/efi', reset=True)
+                self.mount_esp(fx, partuuid=ESP_UUID, dev='/dev/nvme0n1p4', mountpoint='/mnt/named-esp')
+                (named_mp / 'm1n1').mkdir(parents=True, exist_ok=True)
+                (named_mp / 'm1n1/boot.bin').write_bytes(stage2_image())
+                named_before = (named_mp / 'm1n1/boot.bin').read_bytes()
+                other_before = (fx.esp / 'm1n1/boot.bin').read_bytes()
+                dst = fx.root / 'out.bin'
+                for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
+                    r = fx.run('stage2', *args)
+                    self.assertEqual(r.returncode, 1, f'{args} unexpectedly passed: {r.stdout}\n{r.stderr}')
+                    self.assertEqual((named_mp / 'm1n1/boot.bin').read_bytes(), named_before)
+                    self.assertEqual((fx.esp / 'm1n1/boot.bin').read_bytes(), other_before)
+                    self.assertFalse(dst.exists())
+
+        # 2) Absent loader on the mounted named partition at /boot/efi (even when another ESP mounted at
+        #    /mnt/other-esp holds a valid signed UKI — must never scan other EFI partitions).
+        with self.subTest(case='absent_loader_other_esp_mounted'):
+            fx = self._enforcing_ready_with_uki(conf_esp=None)
+            other_mp = fx.root / 'mnt/other-esp'
+            self.mount_esp(fx, partuuid=other_uuid, dev='/dev/nvme0n1p5', mountpoint='/mnt/other-esp')
+            (other_mp / 'EFI/BOOT').mkdir(parents=True, exist_ok=True)
+            shutil.move(str(fx.esp / sb.BOOT_LOADER), str(other_mp / sb.BOOT_LOADER))
+            boot_before = (fx.esp / 'm1n1/boot.bin').read_bytes()
+            dst = fx.root / 'out.bin'
+            for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
+                r = fx.run('stage2', *args)
+                self.assertEqual(r.returncode, 1, f'{args} passed with absent loader on named ESP')
+                self.assertIn('BOOTAA64.EFI', r.stderr)
+                self.assertEqual((fx.esp / 'm1n1/boot.bin').read_bytes(), boot_before)
+                self.assertFalse(dst.exists())
+
+    def test_enforcing_stage1_refuses_unmounted_or_absent_named_partition(self):
+        # Named ESP is unmounted (present on disk vs completely absent vs autofs-only), while /boot/efi
+        # has another partition with a verified UKI and Stage 2. Never mount silently or fall back.
+        other_uuid = '99999999-8888-7777-6666-555555555555'
+        for conf_esp in (None, '/boot/efi'):
+            for mode in ('unmounted', 'absent_partition', 'autofs_only'):
+                with self.subTest(conf_esp=conf_esp, mode=mode):
+                    fx = self._enforcing_ready_with_uki(conf_esp=conf_esp)
+                    if mode == 'autofs_only':
+                        mi = fx.root / 'proc/self/mountinfo'
+                        mi.write_text('50 1 0:42 / /boot/efi rw,relatime - autofs systemd-1 rw\n')
+                    else:
+                        self.mount_esp(fx, partuuid=other_uuid, dev='/dev/nvme0n1p5', mountpoint='/boot/efi', reset=True)
+                    if mode == 'absent_partition':
+                        link = fx.root / 'dev/disk/by-partuuid' / ESP_UUID
+                        if link.is_symlink() or link.exists():
+                            link.unlink()
+                        shutil.rmtree(fx.root / 'sys/class/block/nvme0n1p4', ignore_errors=True)
+                    mountinfo_before = (fx.root / 'proc/self/mountinfo').read_text()
+                    boot_before = (fx.esp / 'm1n1/boot.bin').read_bytes()
+                    dst = fx.root / 'out.bin'
+                    for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
+                        r = fx.run('stage2', *args)
+                        self.assertEqual(r.returncode, 1, f'{args} passed with {mode}: {r.stdout}')
+                        self.assertIn(ESP_UUID, r.stderr)
+                        self.assertEqual((fx.esp / 'm1n1/boot.bin').read_bytes(), boot_before)
+                        self.assertEqual((fx.root / 'proc/self/mountinfo').read_text(), mountinfo_before)
+                        self.assertFalse(dst.exists())
+
+    def test_enforcing_stage1_refuses_esp_config_or_target_on_other_partition(self):
+        other_uuid = '99999999-8888-7777-6666-555555555555'
+        fx = self._enforcing_ready_with_uki(conf_esp='/boot/efi')
+        named_mp = fx.root / 'mnt/named-esp'
+        self.mount_esp(fx, partuuid=other_uuid, dev='/dev/nvme0n1p5', mountpoint='/boot/efi', reset=True)
+        self.mount_esp(fx, partuuid=ESP_UUID, dev='/dev/nvme0n1p4', mountpoint='/mnt/named-esp')
+        (named_mp / 'EFI/BOOT').mkdir(parents=True, exist_ok=True)
+        (named_mp / 'm1n1').mkdir(parents=True, exist_ok=True)
+        shutil.copy2(fx.esp / sb.BOOT_LOADER, named_mp / sb.BOOT_LOADER)
+        (named_mp / 'm1n1/boot.bin').write_bytes(stage2_image())
+        named_before = (named_mp / 'm1n1/boot.bin').read_bytes()
+        other_before = (fx.esp / 'm1n1/boot.bin').read_bytes()
+        dst = fx.root / 'out.bin'
+
+        # 1) ESP=/boot/efi points to a different mounted partition -> refused even though both have valid UKIs.
+        for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
+            r = fx.run('stage2', *args)
+            self.assertEqual(r.returncode, 1, f'{args} accepted mismatched ESP=: {r.stdout}')
+            self.assertIn('ESP=/boot/efi', r.stderr)
+            self.assertEqual((named_mp / 'm1n1/boot.bin').read_bytes(), named_before)
+            self.assertEqual((fx.esp / 'm1n1/boot.bin').read_bytes(), other_before)
+            self.assertFalse(dst.exists())
+
+        # 2) ESP=/mnt/unmounted points to an unmounted path -> refused.
+        (fx.root / 'mnt/unmounted').mkdir(parents=True, exist_ok=True)
+        fx.write_conf('owner', 'ESP=/mnt/unmounted\n')
+        for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
+            r = fx.run('stage2', *args)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn('ESP=/mnt/unmounted', r.stderr)
+            self.assertFalse(dst.exists())
+
+        # 3) ESP=/mnt/named-esp matches, but the Stage 2 write target is on the OTHER partition -> refused!
+        fx.write_conf('owner', 'ESP=/mnt/named-esp\n')
+        r_sign_other = fx.run('stage2', 'sign', '--path', '/boot/efi/m1n1/boot.bin')
+        self.assertEqual(r_sign_other.returncode, 1, r_sign_other.stdout)
+        self.assertIn(ESP_UUID, r_sign_other.stderr)
+        self.assertEqual((fx.esp / 'm1n1/boot.bin').read_bytes(), other_before)
+
+        r_hook_direct = fx.run('stage2', 'hook', '/in.bin', '/boot/efi/m1n1/boot.bin')
+        self.assertEqual(r_hook_direct.returncode, 1, r_hook_direct.stdout)
+        self.assertEqual((fx.esp / 'm1n1/boot.bin').read_bytes(), other_before)
+
+        for env_key, env_val in (
+            ('TARGET', '/boot/efi/m1n1/boot.bin'),
+            ('STAGE2_TARGET', '/boot/efi/m1n1/boot.bin'),
+            ('ESP_ROOT', '/boot/efi'),
+        ):
+            env = dict(fx.env)
+            env[env_key] = env_val
+            r_env = fx.run('stage2', 'hook', '/in.bin', '/out.bin', env=env)
+            self.assertEqual(r_env.returncode, 1, f'{env_key}={env_val} accepted: {r_env.stdout}')
+            self.assertFalse(dst.exists())
+
+        # Matching TARGET + ESP_ROOT on the named partition succeeds.
+        env_ok = dict(fx.env)
+        env_ok['TARGET'] = '/mnt/named-esp/m1n1/boot.bin'
+        env_ok['ESP_ROOT'] = '/mnt/named-esp'
+        r_ok = fx.run('stage2', 'hook', '/in.bin', '/out.bin', env=env_ok)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertTrue(dst.exists())
+
+    def test_enforcing_stage1_refuses_malformed_or_missing_dt_esp(self):
+        # Match U-Boot 21bb08999ff0 rules: aurora,efi-system-partition is binding when present;
+        # malformed or missing-on-disk values never fall back to asahi,efi-system-partition or /boot/efi.
+        other_uuid = '99999999-8888-7777-6666-555555555555'
+        malformed_values = (
+            b'bad\0',
+            b'',
+            b'\0',
+            ('z' + ESP_UUID[1:] + '\0').encode(),
+            ESP_UUID.encode(),              # missing NUL terminator (len == 36 <= UUID_STR_LEN)
+            (ESP_UUID + '\n\0').encode(),   # trailing newline before NUL
+            (' ' + ESP_UUID + '\0').encode(),
+            (ESP_UUID + '\0' + other_uuid + '\0').encode(),  # multi-string duplicate alias
+        )
+        for raw in malformed_values:
+            for conf_esp in ('/boot/efi', None):
+                with self.subTest(raw=raw, conf_esp=conf_esp):
+                    fx = self._enforcing_ready_with_uki(
+                        esp_props=('aurora,efi-system-partition', 'asahi,efi-system-partition'),
+                        conf_esp=conf_esp,
+                    )
+                    (fx.root / 'proc/device-tree/chosen/aurora,efi-system-partition').write_bytes(raw)
+                    boot_before = (fx.esp / 'm1n1/boot.bin').read_bytes()
+                    dst = fx.root / 'out.bin'
+                    for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
+                        r = fx.run('stage2', *args)
+                        self.assertEqual(r.returncode, 1, f'malformed {raw!r} accepted by {args}')
+                        self.assertIn('aurora,efi-system-partition', r.stderr)
+                        self.assertEqual((fx.esp / 'm1n1/boot.bin').read_bytes(), boot_before)
+                        self.assertFalse(dst.exists())
+
+        # Valid aurora, naming an absent partition must NOT fall back to mounted asahi, (matches U-Boot GONE/OS_B).
+        with self.subTest(case='aurora_gone_does_not_fallback_to_asahi'):
+            gone_uuid = '44444444-4444-4444-4444-444444444444'
+            fx = self._enforcing_ready_with_uki(
+                esp_props=('aurora,efi-system-partition', 'asahi,efi-system-partition'),
+                conf_esp='/boot/efi',
+            )
+            (fx.root / 'proc/device-tree/chosen/aurora,efi-system-partition').write_bytes(gone_uuid.encode() + b'\0')
+            boot_before = (fx.esp / 'm1n1/boot.bin').read_bytes()
+            for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
+                r = fx.run('stage2', *args)
+                self.assertEqual(r.returncode, 1, f'gone aurora fell back to asahi for {args}')
+                self.assertIn(gone_uuid, r.stderr)
+                self.assertEqual((fx.esp / 'm1n1/boot.bin').read_bytes(), boot_before)
+
+        # aurora, absent and asahi, malformed -> refused; both absent -> refused.
+        for asahi_raw in (b'bad\0', ESP_UUID.encode(), None):
+            with self.subTest(asahi_raw=asahi_raw):
+                fx = self._enforcing_ready_with_uki(esp_props=('asahi,efi-system-partition',), conf_esp='/boot/efi')
+                p = fx.root / 'proc/device-tree/chosen/asahi,efi-system-partition'
+                if asahi_raw is None:
+                    p.unlink()
+                else:
+                    p.write_bytes(asahi_raw)
+                boot_before = (fx.esp / 'm1n1/boot.bin').read_bytes()
+                dst = fx.root / 'out.bin'
+                for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
+                    r = fx.run('stage2', *args)
+                    self.assertEqual(r.returncode, 1, f'asahi={asahi_raw!r} accepted by {args}')
+                    self.assertEqual((fx.esp / 'm1n1/boot.bin').read_bytes(), boot_before)
+                    self.assertFalse(dst.exists())
+
+    def test_enforcing_stage1_refuses_duplicate_aliases_and_visibility_mismatches(self):
+        other_uuid = '99999999-8888-7777-6666-555555555555'
+
+        def check_refused(fx, needle):
+            boot_before = (fx.esp / 'm1n1/boot.bin').read_bytes()
+            dst = fx.root / 'out.bin'
+            for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
+                r = fx.run('stage2', *args)
+                self.assertEqual(r.returncode, 1, f'{args} unexpectedly passed ({needle}): {r.stdout}\n{r.stderr}')
+                self.assertIn(needle.lower(), r.stderr.lower(), r.stderr)
+                self.assertEqual((fx.esp / 'm1n1/boot.bin').read_bytes(), boot_before)
+                self.assertFalse(dst.exists())
+
+        # 1) Duplicate GPT PARTUUID across two block devices in /sys/class/block/*/uevent (e.g. cloned USB/partition).
+        with self.subTest(case='duplicate_partuuid_sysfs'):
+            fx = self._enforcing_ready_with_uki(conf_esp='/boot/efi')
+            dup = fx.root / 'sys/class/block/sda1/uevent'
+            dup.parent.mkdir(parents=True, exist_ok=True)
+            dup.write_text(f'MAJOR=8\nMINOR=1\nDEVNAME=sda1\nDEVTYPE=partition\nPARTN=1\nPARTUUID={ESP_UUID}\n')
+            check_refused(fx, 'duplicate')
+
+        # 2) Conflicting case aliases in /dev/disk/by-partuuid/.
+        with self.subTest(case='duplicate_partuuid_symlink_case'):
+            fx = self._enforcing_ready_with_uki(conf_esp='/boot/efi')
+            (fx.root / 'dev/nvme0n1p5').write_bytes(b'')
+            os.symlink('../../nvme0n1p5', str(fx.root / 'dev/disk/by-partuuid' / ESP_UUID.upper()))
+            check_refused(fx, 'duplicate')
+
+        # 3) Conflicting DT roots (/proc/device-tree vs /sys/firmware/devicetree/base).
+        with self.subTest(case='conflicting_dt_roots'):
+            fx = self._enforcing_ready_with_uki(conf_esp='/boot/efi')
+            alt = fx.root / 'sys/firmware/devicetree/base/chosen/aurora,efi-system-partition'
+            alt.parent.mkdir(parents=True, exist_ok=True)
+            alt.write_bytes(other_uuid.encode() + b'\0')
+            check_refused(fx, 'disagree')
+
+        # 4) Overmounted /boot/efi where another partition shadows the named ESP.
+        with self.subTest(case='overmounted_esp'):
+            fx = self._enforcing_ready_with_uki(conf_esp='/boot/efi')
+            self.mount_esp(fx, partuuid=other_uuid, dev='/dev/nvme0n1p5', mountpoint='/boot/efi', reset=False)
+            check_refused(fx, 'overmount')
+
+        # 5) Subdirectory bind-mount (fs_root != '/') of the named ESP.
+        with self.subTest(case='subdir_bind_mount'):
+            fx = self._enforcing_ready_with_uki(conf_esp='/boot/efi')
+            self.mount_esp(fx, partuuid=ESP_UUID, dev='/dev/nvme0n1p4', mountpoint='/boot/efi',
+                           fs_root='/subdir', reset=True)
+            check_refused(fx, '/subdir')
+
+        # 6) Submount shadowing /boot/efi/EFI/BOOT with another device.
+        with self.subTest(case='submount_over_efi_boot'):
+            fx = self._enforcing_ready_with_uki(conf_esp='/boot/efi')
+            self.mount_esp(fx, partuuid=other_uuid, dev='/dev/nvme0n1p5',
+                           mountpoint='/boot/efi/EFI/BOOT', reset=False)
+            check_refused(fx, 'BOOTAA64.EFI')
+
+        # 7) Non-NVMe USB block device (/dev/sda1) — U-Boot only searches internal apple_nvme.
+        with self.subTest(case='non_nvme_usb'):
+            fx = self._enforcing_ready_with_uki(conf_esp='/boot/efi')
+            shutil.rmtree(fx.root / 'sys/class/block/nvme0n1p4', ignore_errors=True)
+            self.mount_esp(fx, partuuid=ESP_UUID, dev='/dev/sda1', mountpoint='/boot/efi',
+                           transport=None, create_prior_slots=False, reset=True)
+            check_refused(fx, 'apple nvme')
+
+        # 8) External PCIe/Thunderbolt NVMe (transport=pcie, not apple-nvme).
+        with self.subTest(case='external_pcie_nvme'):
+            fx = self._enforcing_ready_with_uki(conf_esp='/boot/efi')
+            (fx.root / 'sys/class/block/nvme0n1/device/transport').write_text('pcie\n')
+            check_refused(fx, 'apple-nvme')
+
+        # 9) Non-ESP GPT partition type GUID (Basic Data instead of EFI System Partition).
+        with self.subTest(case='non_esp_gpt_type'):
+            fx = self._enforcing_ready_with_uki(conf_esp='/boot/efi')
+            self.mount_esp(fx, partuuid=ESP_UUID, dev='/dev/nvme0n1p4', mountpoint='/boot/efi',
+                           part_type='ebd0a0a2-b9e5-4433-87c0-68b6b72699c7', reset=True)
+            check_refused(fx, 'efi system partition')
+
+        # 10) Missing udev GPT partition metadata -> refuse instead of guessing.
+        with self.subTest(case='missing_udev_metadata'):
+            fx = self._enforcing_ready_with_uki(conf_esp='/boot/efi')
+            (fx.root / 'run/udev/data/b259:4').unlink()
+            check_refused(fx, 'udev')
+
+        # 11) Sparse GPT slot gap before the ESP (p3 missing before p4) -> U-Boot breaks on empty slot.
+        with self.subTest(case='sparse_gpt_slot_gap'):
+            fx = self._enforcing_ready_with_uki(conf_esp='/boot/efi')
+            shutil.rmtree(fx.root / 'sys/class/block/nvme0n1p3')
+            check_refused(fx, 'empty gpt slot')
+
+        # 12) Non-FAT filesystem mounted for the named ESP (ext4).
+        with self.subTest(case='non_fat_fstype'):
+            fx = self._enforcing_ready_with_uki(conf_esp='/boot/efi')
+            self.mount_esp(fx, partuuid=ESP_UUID, dev='/dev/nvme0n1p4', mountpoint='/boot/efi',
+                           fstype='ext4', reset=True)
+            check_refused(fx, 'ext4')
+
+        # 13) Symlinked EFI/BOOT/BOOTAA64.EFI (U-Boot FAT does not follow symlinks).
+        with self.subTest(case='symlinked_loader'):
+            fx = self._enforcing_ready_with_uki(conf_esp='/boot/efi')
+            loader = fx.esp / sb.BOOT_LOADER
+            real = fx.esp / 'EFI/BOOT/REAL.EFI'
+            shutil.move(str(loader), str(real))
+            os.symlink('REAL.EFI', str(loader))
+            check_refused(fx, 'symlink')
+
+        # 14) Top-level state=verified / policy=enforce (without stage1 enforce subnode) still enforces named ESP
+        #     like U-Boot's apple_boot_enforced().
+        for prop_k, prop_v in (('policy', b'enforce\0'), ('state', b'verified\0')):
+            with self.subTest(case=f'top_level_{prop_k}'):
+                fx = self.ready()
+                self.record(fx, policy='audit')
+                self.assertEqual(fx.run('keys', 'create').returncode, 0)
+                self.assertEqual(fx.run('uki', 'build', KVER).returncode, 0)
+                self.assertEqual(fx.run('enable').returncode, 0)
+                (fx.root / 'in.bin').write_bytes(stage2_image())
+                (fx.root / 'proc/device-tree/chosen/aurora,boot-security' / prop_k).write_bytes(prop_v)
+                self.mount_esp(fx, partuuid=other_uuid, dev='/dev/nvme0n1p5', mountpoint='/boot/efi', reset=True)
+                check_refused(fx, ESP_UUID)
+
+    def test_enforcing_stage1_esp_interruption_and_rollback_keep_system_bootable(self):
+        # Start from a working enforcing install with a signed, verified Stage 2 and verified UKI on named ESP.
+        fx = self._enforcing_ready_with_uki(conf_esp='/boot/efi')
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 0)
+        self.assertEqual(fx.run('stage2', 'verify').returncode, 0)
+        boot = fx.esp / 'm1n1/boot.bin'
+        working_stage2 = boot.read_bytes()
+        working_loader = (fx.esp / sb.BOOT_LOADER).read_bytes()
+
+        # 1) Refusal during a later update (e.g. named ESP unmounted or ESP= mismatch) keeps working Stage 2 intact.
+        other_uuid = '99999999-8888-7777-6666-555555555555'
+        self.mount_esp(fx, partuuid=other_uuid, dev='/dev/nvme0n1p5', mountpoint='/boot/efi', reset=True)
+        hook_dst = fx.root / 'out.bin'
+        hook_dst.write_bytes(b'previous-hook-output')
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 1)
+        self.assertEqual(fx.run('stage2', 'hook', '/in.bin', '/out.bin').returncode, 1)
+        self.assertEqual(boot.read_bytes(), working_stage2)
+        self.assertEqual((fx.esp / sb.BOOT_LOADER).read_bytes(), working_loader)
+        self.assertEqual(hook_dst.read_bytes(), b'previous-hook-output')
+
+        # Restore named ESP mount and confirm working Stage 2 still verifies cleanly.
+        self.mount_esp(fx, partuuid=ESP_UUID, dev='/dev/nvme0n1p4', mountpoint='/boot/efi', reset=True)
+        self.assertEqual(fx.run('stage2', 'verify').returncode, 0)
+
+        # 2) Simulated crash mid-stage2 sign (I/O error during os.replace after staging temp file):
+        #    previous working Stage 2 remains intact and verified, temp file is cleaned up, and retry succeeds.
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=2\n')
+        system = sb.System(str(fx.root))
+        args = sb.parser().parse_args(['stage2', 'sign'])
+        with mock.patch.dict(os.environ, fx.env, clear=True), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             contextlib.redirect_stderr(io.StringIO()), \
+             mock.patch.object(sb.os, 'replace', side_effect=OSError(errno.EIO, 'power loss')):
+            with self.assertRaisesRegex(OSError, 'power loss'):
+                sb.cmd_stage2_sign(system, system.config(), args)
+        self.assertEqual(boot.read_bytes(), working_stage2)
+        self.assertEqual([p.name for p in boot.parent.iterdir()], ['boot.bin'])
+        self.assertEqual(fx.run('stage2', 'verify').returncode, 0)
+
+        # Retry succeeds after interruption and advances Stage 2 to secver 2.
+        r_retry = fx.run('stage2', 'sign')
+        self.assertEqual(r_retry.returncode, 0, r_retry.stderr)
+        self.assertEqual(fx.run('stage2', 'verify').returncode, 0)
+        rec = sb.read_trailer(boot.read_bytes())[1]
+        self.assertEqual(struct.unpack_from('<I', rec, 28)[0], 2)
 
     def test_audit_boot_allows_staging_before_enrolment(self):
         fx = self.ready(extra='ENFORCE=on\n')
