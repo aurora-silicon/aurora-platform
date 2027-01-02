@@ -1965,6 +1965,7 @@ INSTALLER = os.environ.get('AURORA_TEST_INSTALLER') or (
 HAVE_AURA = all(os.path.exists(os.path.join(AURA, 'tools', n)) for n in
                 ('fill_stage1_config.py', 'secboot_sign.py', 'macho_boot_object.py', 'recovery/enroll-stage1.sh'))
 HAVE_PAYLOAD_TOOLS = HAVE_AURA and 'def sign_enforced_payloads(' in (Path(AURA) / 'tools/secboot_sign.py').read_text()
+HAVE_STAGE2_VALIDATOR = HAVE_AURA and 'def validate_stage2_image(' in (Path(AURA) / 'tools/secboot_sign.py').read_text()
 ESP_UUID = '5a3c8f1e-2b4d-4c6e-8f00-1234567890ab'
 SEED = bytes(range(32))
 
@@ -1994,7 +1995,16 @@ def uboot_image(size=None):
     return b'u-boot code ' * 64 + region + b'u-boot data ' * 64
 
 
-def stage2_image(old=False, lines=b'chosen.x=1\n', uboot='gzip'):
+def minimal_fdt():
+    """A minimal valid version 17 FDT (40-byte header, empty reserve map, empty root node)."""
+    return (
+        struct.pack('>10I', 0xD00DFEED, 72, 56, 72, 40, 17, 16, 0, 0, 16)
+        + bytes(16)
+        + struct.pack('>4I', 1, 0, 2, 9)
+    )
+
+
+def stage2_image(old=False, lines=b'chosen.x=1\n', uboot='gzip', trailer_skip=None, fdt=None):
     """An aura Stage 2 laid out like the build (footprint = image size, STACKBOT at its end); a
     current one holds the measure line format string in its code, as aura's does. U-Boot follows
     the DTBs gzipped, as update-aura writes it."""
@@ -2005,12 +2015,14 @@ def stage2_image(old=False, lines=b'chosen.x=1\n', uboot='gzip'):
         head[0x9000:0x9008] = b'AURSIGT1'
         head[0x9100:0x9117] = b'aurora,boot-security-v1'
         head[0x9200:0x9220] = b'chosen.aurora,measure-%d=%s;%s;\0'
+    if trailer_skip is not None:
+        head[0x9300:0x9300 + len(trailer_skip)] = trailer_skip
     head[-8:] = b'STACKBOT'
     payload = {'gzip': gzip.compress(uboot_image(), mtime=0), 'raw': uboot_image(),
                'none': gzip.compress(b'an older u-boot' * 64, mtime=0),
                'twice': gzip.compress(uboot_image(), mtime=0) * 2,
                'malformed': gzip.compress(uboot_image(8192), mtime=0)}[uboot]
-    return bytes(head) + b'\xd0\x0d\xfe\xed' + bytes(60) + payload + lines
+    return bytes(head) + (minimal_fdt() if fdt is None else fdt) + payload + lines
 
 
 def enforcing_image(key=SEED, floor=1):
@@ -2376,8 +2388,14 @@ class Stage1Tests(TempCase):
         fx = self.ready()
         self.assertEqual(fx.run('keys', 'create').returncode, 0)
         sysobj = sb.System(str(fx.root))
-        want = sb.parse_seed(sb.owner_seed(sysobj, sysobj.config()))
-        for uboot in ('gzip', 'raw'):
+        want_raw = sb.owner_seed(sysobj, sysobj.config())
+        want = sb.parse_seed(want_raw)
+        has_validator = hasattr(sb.aura_signer(sysobj, mock.Mock(aura_dir=None)), 'validate_stage2_image')
+        # Raw U-Boot seed filling works at the helper level; a validating aura signer refuses raw
+        # U-Boot because Stage 2 cannot scan past an uncompressed arm64 image to appended lines.
+        self.assertEqual(uboot_seed(sb.fill_uboot_seed(stage2_image(uboot='raw'), want_raw)), want)
+        uboot_modes = ('gzip',) if has_validator else ('gzip', 'raw')
+        for uboot in uboot_modes:
             with self.subTest(uboot=uboot):
                 boot = fx.esp / 'm1n1/boot.bin'
                 boot.write_bytes(stage2_image(uboot=uboot))
@@ -2436,8 +2454,8 @@ class Stage1Tests(TempCase):
         version = fx.root / 'proc/device-tree/chosen/asahi,m1n1-stage1-version'
         boot = fx.esp / 'm1n1/boot.bin'
         stops = stage2_image()
-        steps = stage2_image(lines=b'chosen.x=1\n' + sb.TRAILER_SKIP[1])
-        steps_off = stage2_image(lines=b'chosen.x=1\n' + sb.TRAILER_SKIP[0])
+        steps = stage2_image(trailer_skip=sb.TRAILER_SKIP[1])
+        steps_off = stage2_image(trailer_skip=sb.TRAILER_SKIP[0])
         src, dst = fx.root / 'in.bin', fx.root / 'out.bin'
         for v in ('1.0.0b10-gdab56f2f', '0.9.4', 'dev-33ec969c97d2'):
             with self.subTest(stage1=v):
@@ -2572,7 +2590,7 @@ class Stage1Tests(TempCase):
         self.record(fx, policy='enforce')
         boot = fx.esp / 'm1n1/boot.bin'
         nxt = boot.with_suffix('.bin.next')
-        nxt.write_bytes(stage2_image(uboot='raw'))
+        nxt.write_bytes(stage2_image(lines=b'chosen.x=2\n'))
         src = fx.root / 'in.bin'
         src.write_bytes(stage2_image())
         dst = fx.root / 'out.bin'
@@ -2606,7 +2624,7 @@ class Stage1Tests(TempCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn('0 U-Boot Secure Boot seed regions', r.stderr)
         self.assertEqual(boot.read_bytes(), before)
-        nxt.write_bytes(stage2_image(uboot='raw'))
+        nxt.write_bytes(stage2_image(lines=b'chosen.x=2\n'))
         for args in (('sign',), ('hook', '/in.bin', '/out.bin')):
             r = fx.run('stage2', *args)
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -2674,7 +2692,8 @@ class Stage1Tests(TempCase):
         self.assertEqual(dst.read_bytes(), b'previous')
         # A matching string in appended data does not select a new signing mode.
         fx.write_conf('owner', 'ESP=/boot/efi\n')
-        src.write_bytes(stage2_image(lines=sb.S2_ENFORCE_MAGIC))
+        initrd_magic = b'aura_initramfs' + struct.pack('<I', len(sb.S2_ENFORCE_MAGIC)) + sb.S2_ENFORCE_MAGIC
+        src.write_bytes(stage2_image(lines=initrd_magic + b'chosen.x=1\n'))
         self.assertEqual(fx.run(*hook, '--require-payloads').returncode, 1)
         self.assertEqual(fx.run(*hook).returncode, 0)
         verify = ('stage2', 'verify', '--path', '/out.bin')
@@ -2775,6 +2794,139 @@ class Stage1Tests(TempCase):
         self.assertEqual((r.returncode, dst.read_bytes(), r.stdout), (0, src.read_bytes(), ''))
         fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SIGN=yes\n')
         self.assertIn('no', fx.run('stage2', 'hook', '/in.bin', '/out.bin').stderr)
+
+    def test_stage2_sign_and_hook_refuse_when_validator_rejects(self):
+        fx = self.ready()
+        tool = fx.root / 'usr/share/aura/tools/secboot_sign.py'
+        tool.write_text(tool.read_text() + """
+
+def validate_stage2_image(data):
+    if data.endswith(FOOTER):
+        raise ValueError('trailer was not stripped before validation')
+    if b'bad-line' in data:
+        raise ValueError("config line at offset 0x42 has no '='")
+""")
+        boot = fx.esp / 'm1n1/boot.bin'
+        nxt = fx.esp / 'm1n1/boot.bin.next'
+        boot.write_bytes(stage2_image(lines=b'chosen.x=1\n'))
+        r = fx.run('stage2', 'sign')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        good_signed = boot.read_bytes()
+        # Re-signing strips the existing trailer before calling validate_stage2_image().
+        r = fx.run('stage2', 'sign')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(boot.read_bytes(), good_signed)
+
+        bad_img = stage2_image(lines=b'bad-line\n')
+        nxt.write_bytes(bad_img)
+        r = fx.run('stage2', 'sign')
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("config line at offset 0x42 has no '='", r.stderr)
+        self.assertEqual(boot.read_bytes(), good_signed)
+        self.assertEqual(nxt.read_bytes(), bad_img)
+        self.assertEqual(fx.run('stage2', 'verify', '--path', '/boot/efi/m1n1/boot.bin').returncode, 0)
+        nxt.unlink()
+
+        src = fx.root / 'in.bin'
+        fresh_dst = fx.root / 'fresh.bin'
+        src.write_bytes(bad_img)
+        for target_arg, expected_path, expected_bytes in (
+            ('/boot/efi/m1n1/boot.bin', boot, good_signed),
+            ('/fresh.bin', fresh_dst, None),
+        ):
+            r = fx.run('stage2', 'hook', '/in.bin', target_arg)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("config line at offset 0x42 has no '='", r.stderr)
+            if expected_bytes is None:
+                self.assertFalse(expected_path.exists())
+            else:
+                self.assertEqual(expected_path.read_bytes(), expected_bytes)
+                self.assertEqual(fx.run('stage2', 'verify', '--path', target_arg).returncode, 0)
+
+    @unittest.skipUnless(HAVE_STAGE2_VALIDATOR, 'needs aura tools with validate_stage2_image')
+    def test_stage2_sign_and_hook_validate_payloads_and_config_lines(self):
+        fx = self.ready()
+        boot = fx.esp / 'm1n1/boot.bin'
+        # Baseline: sign a valid Stage 2 with the exact limit of 10 owner chosen.* lines.
+        ten_chosen = b''.join(f'chosen.opt{i}={i}\n'.encode() for i in range(10))
+        boot.write_bytes(stage2_image(lines=ten_chosen + b'display=auto\n'))
+        r = fx.run('stage2', 'sign')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        good_signed = boot.read_bytes()
+        self.assertEqual(fx.run('stage2', 'verify').returncode, 0)
+        # Re-signing an already-signed valid image strips the trailer before validating.
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 0)
+        src, dst = fx.root / 'in.bin', fx.root / 'out.bin'
+        src.write_bytes(stage2_image(lines=ten_chosen))
+        r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        good_hook = dst.read_bytes()
+        self.assertEqual(fx.run('stage2', 'verify', '--path', '/out.bin').returncode, 0)
+
+        # Malformed lines, >10 chosen.* lines, and unreadable payloads are refused before any write.
+        eleven_chosen = b''.join(f'chosen.opt{i}={i}\n'.encode() for i in range(11))
+        raw_arm64 = minimal_fdt() + bytes(0x38) + b'ARM\x64' + bytes(4)
+        cases = (
+            ('missing_equals', stage2_image(lines=b'not_a_key_value_line\n'), "has no '='"),
+            ('comment_line', stage2_image(lines=b'# comment\nchosen.x=1\n'), "has no '='"),
+            ('blank_line', stage2_image(lines=b'chosen.x=1\n\nchosen.y=2\n'), 'empty config line'),
+            ('missing_newline', stage2_image(lines=b'chosen.x=1'), 'trailing newline'),
+            ('empty_name', stage2_image(lines=b'=1\n'), 'empty name'),
+            ('nul_in_line', stage2_image(lines=b'chosen.x=a\x00b\n'), 'NUL byte'),
+            ('eleven_chosen', stage2_image(lines=eleven_chosen), 'too many chosen.* lines'),
+            ('invalid_fdt', stage2_image(fdt=b'\xd0\x0d\xfe\xed' + bytes(60)), 'FDT'),
+            ('raw_arm64_payload', stage2_image(fdt=raw_arm64), 'arm64 kernel'),
+        )
+        nxt = fx.esp / 'm1n1/boot.bin.next'
+        fresh_dst = fx.root / 'fresh.bin'
+        for name, bad_img, token in cases:
+            with self.subTest(case=name):
+                # stage2 sign: bad .next must fail and leave both boot.bin and boot.bin.next intact.
+                nxt.write_bytes(bad_img)
+                r = fx.run('stage2', 'sign')
+                self.assertEqual(r.returncode, 1, f'{name}: sign unexpectedly passed')
+                self.assertIn(token, r.stderr)
+                self.assertEqual(boot.read_bytes(), good_signed)
+                self.assertEqual(nxt.read_bytes(), bad_img)
+                self.assertEqual(fx.run('stage2', 'verify', '--path', '/boot/efi/m1n1/boot.bin').returncode, 0)
+                nxt.unlink()
+                # stage2 hook: must refuse before writing anything, leaving installed Stage 2 and outputs intact.
+                src.write_bytes(bad_img)
+                fresh_dst.unlink(missing_ok=True)
+                for target_arg, expected_path, expected_bytes in (
+                    ('/boot/efi/m1n1/boot.bin', boot, good_signed),
+                    ('/out.bin', dst, good_hook),
+                    ('/fresh.bin', fresh_dst, None),
+                ):
+                    r = fx.run('stage2', 'hook', '/in.bin', target_arg)
+                    self.assertEqual(r.returncode, 1, f'{name}: hook unexpectedly passed')
+                    self.assertIn(token, r.stderr)
+                    if expected_bytes is None:
+                        self.assertFalse(expected_path.exists())
+                    else:
+                        self.assertEqual(expected_path.read_bytes(), expected_bytes)
+                        self.assertEqual(fx.run('stage2', 'verify', '--path', target_arg).returncode, 0)
+                self.assertEqual(boot.read_bytes(), good_signed)
+
+    def test_stage2_sign_and_hook_warn_once_with_older_signer_without_validator(self):
+        fx = self.ready()
+        tool = fx.root / 'usr/share/aura/tools/secboot_sign.py'
+        tool.write_text(tool.read_text() + "\nglobals().pop('validate_stage2_image', None)\n")
+        bad_lines = b'chosen.x=1\n\n# legacy comment\n'
+        boot = fx.esp / 'm1n1/boot.bin'
+        nxt = fx.esp / 'm1n1/boot.bin.next'
+        boot.write_bytes(stage2_image(lines=bad_lines))
+        nxt.write_bytes(stage2_image(lines=bad_lines))
+        r = fx.run('stage2', 'sign')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr.count('validate_stage2_image'), 1, r.stderr)
+        self.assertEqual(fx.run('stage2', 'verify').returncode, 0)
+        src, dst = fx.root / 'in.bin', fx.root / 'out.bin'
+        src.write_bytes(stage2_image(lines=bad_lines))
+        r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr.count('validate_stage2_image'), 1, r.stderr)
+        self.assertEqual(fx.run('stage2', 'verify', '--path', '/out.bin').returncode, 0)
 
 
 class ExecuteWindowTests(unittest.TestCase):

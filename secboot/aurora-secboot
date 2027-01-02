@@ -1946,6 +1946,17 @@ def sign_stage2_bytes(sysobj, cfg, args, data, key, secver):
     # string in aura's own code and refused every Stage 2.
     if b'chosen.aurora,measure-' in payload_region(data):
         raise Refusal('this Stage 2 carries chosen.aurora,measure- lines, which only a loading stage may add.')
+    mod = aura_signer(sysobj, args)
+    validate = getattr(mod, 'validate_stage2_image', None)
+    if callable(validate):
+        try:
+            validate(data)
+        except ValueError as e:
+            raise Refusal(f'Stage 2 cannot read its appended payloads or config: {e}.') from e
+    elif not getattr(sysobj, '_warned_no_stage2_validator', False):
+        sysobj._warned_no_stage2_validator = True
+        warn('installed aura secboot_sign.py has no validate_stage2_image(); '
+             'skipping Stage 2 payload and config validation')
     # U-Boot's Secure Boot keys, signed with the rest so Stage 1 checks them too.
     try:
         seed = owner_seed(sysobj, cfg)
@@ -1955,7 +1966,6 @@ def sign_stage2_bytes(sysobj, cfg, args, data, key, secver):
         warn(f'U-Boot gets no Secure Boot keys ({e}): under an enforcing Stage 1 it boots nothing')
         seed = EMPTY_SEED
     data = fill_uboot_seed(data, seed)
-    mod = aura_signer(sysobj, args)
     with open(key, 'rb') as f:
         seed = f.read()
     if len(seed) != 32:
