@@ -233,10 +233,17 @@ signed `https://aurorasilicon.org/attestation/sep-csr/1` SHA-384 CoRIM
 
 * `GET /health` returns `200` with release metadata while the signed CoRIM is
   valid, or `503` once expired.
-* `POST /challenge` issues a single-use 32-byte nonce (`<64-hex>`).
-* `POST /sep-csr-attest` consumes the nonce before appraisal (so replays fail
-  closed even after malformed submissions) and accepts either the flat wire
-  schema or a direct `aurora-attest-collect --sep-csr --include-blobs`
+* `POST /challenge` issues a stateless 32-byte authenticated challenge
+  (`<64-hex>`) bound to wall-clock and monotonic deadlines via an ephemeral
+  HMAC-SHA256 key, allocating no per-challenge queue state.
+* `POST /sep-csr-attest` authenticates the challenge and records it in a
+  bounded, monotonic-pruned replay cache before appraisal (so replays fail
+  closed even after malformed submissions, non-loopback peers are capped
+  per `REMOTE_ADDR` so one client cannot exhaust the cache for others,
+  loopback reverse-proxy peers skip the per-peer cap while staying within
+  the global cache bound, `X-Forwarded-For` is never trusted, and entries
+  are never evicted before their monotonic deadline) and accepts either the
+  flat wire schema or a direct `aurora-attest-collect --sep-csr --include-blobs`
   `sep_csr` envelope.
 
 A release directory holds `manifest.json`, `publisher.pem`, `release.cbor`,
@@ -269,8 +276,9 @@ default, whether constructed in Python or launched through the CLI. The
 existing `--require-sealed-hashes-bound` option remains accepted. This does
 not attest a separate disk key, nor does it turn measured-only policy into
 OS enforcement. Keep the reference service loopback-only unless protected
-by authenticated admission and request rate limiting: the bounded pending
-challenge queue is not a denial-of-service defense.
+by authenticated admission and request rate limiting: the stateless challenge
+and bounded replay cache do not replace admission control or front-end rate
+limiting.
 
 Pass `--allow-expired-oic-leaf` when verifying installed Macs whose
 `LocalPolicy` `OIC` leaf certificate has passed its 72-hour issuance window
