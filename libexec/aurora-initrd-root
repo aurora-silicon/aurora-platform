@@ -3,9 +3,18 @@
 # Aurora image adapter for the captured Btrfs conversion state machine.
 set -euo pipefail
 # For initramfs builders: print the device units that root= can name for this
-# image (its Btrfs UUID and label), one per line.
+# image (its Btrfs UUID and label, or its APFS partition UUID), one per line.
 if [[ ${1:-} == --root-device-units ]]; then
-  uuid=$(sed -n 's/^root_uuid=//p' "${2:?image layout required}")
+  layout_arg=${2:?image layout required}
+  layout_fmt=$(sed -n 's/^format=//p' "$layout_arg")
+  layout_fstype=$(sed -n 's/^root_fstype=//p' "$layout_arg")
+  if [[ $layout_fmt == 2 && $layout_fstype == apfs ]]; then
+    partuuid=$(sed -n 's/^root_partuuid=//p' "$layout_arg")
+    [[ $partuuid =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || { echo 'Aurora image layout has no APFS root PARTUUID' >&2; exit 1; }
+    systemd-escape --path --suffix=device "/dev/disk/by-partuuid/$partuuid"
+    exit 0
+  fi
+  uuid=$(sed -n 's/^root_uuid=//p' "$layout_arg")
   [[ $uuid =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || { echo 'Aurora image layout has no root UUID' >&2; exit 1; }
   systemd-escape --path --suffix=device "/dev/disk/by-uuid/$uuid"
   systemd-escape --path --suffix=device /dev/disk/by-label/AURORA_ROOT
@@ -19,20 +28,34 @@ source "$library"
 ROOT_PARTLABEL=AURORA_ROOT
 PROVISIONING_DIR=/var/lib/aurora/firstboot
 ROOT_SUBVOLUME=root
+AURORA_ROOT_FSTYPE=btrfs
 AURORA_ROOT_UUID=""
+AURORA_LAYOUT_ROOT_PARTUUID=""
+AURORA_ROOT_VOLUME_UUID=""
+AURORA_ROOT_ENCRYPTED=0
 BOOT_UUID=""
 format=""
 while IFS='=' read -r key value; do
   case $key in
-    format) [[ -z $format && $value == 1 ]] || exit 1; format=$value ;;
+    format) [[ -z $format && ($value == 1 || $value == 2) ]] || exit 1; format=$value ;;
+    root_fstype) [[ $value == btrfs || $value == apfs ]] || exit 1; AURORA_ROOT_FSTYPE=$value ;;
     root_uuid) [[ -z $AURORA_ROOT_UUID && $value =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || exit 1; AURORA_ROOT_UUID=$value ;;
     boot_uuid) [[ -z $BOOT_UUID && $value =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || exit 1; BOOT_UUID=$value ;;
     root_subvolume) [[ $value == root ]] || exit 1 ;;
+    root_partuuid) [[ -z $AURORA_LAYOUT_ROOT_PARTUUID && $value =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || exit 1; AURORA_LAYOUT_ROOT_PARTUUID=$value ;;
+    root_volume_uuid) [[ -z $AURORA_ROOT_VOLUME_UUID && $value =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || exit 1; AURORA_ROOT_VOLUME_UUID=$value ;;
+    root_encrypted) [[ $value == 0 || $value == 1 ]] || exit 1; AURORA_ROOT_ENCRYPTED=$value ;;
     '') ;;
     *) echo 'Unsupported Aurora image layout field' >&2; exit 1 ;;
   esac
 done < "$layout"
-[[ $format == 1 && -n $BOOT_UUID && -n $AURORA_ROOT_UUID ]] || exit 1
+if [[ $format == 1 ]]; then
+  [[ $AURORA_ROOT_FSTYPE == btrfs && -n $BOOT_UUID && -n $AURORA_ROOT_UUID ]] || exit 1
+elif [[ $format == 2 ]]; then
+  [[ $AURORA_ROOT_FSTYPE == apfs && -n $BOOT_UUID && -n $AURORA_LAYOUT_ROOT_PARTUUID && -n $AURORA_ROOT_VOLUME_UUID ]] || exit 1
+else
+  exit 1
+fi
 ESP_PARTUUID=""
 ESP_DEVICE=""
 AURORA_HANDOFF_PROBLEM=""
@@ -590,6 +613,11 @@ AURORA_IMAGE_BOOT_UUID=""
 AURORA_IMAGE_ROOT_UUID=""
 AURORA_IMAGE_ESP_SERIAL=""
 AURORA_IDS_ESP_SERIAL=""
+AURORA_IDS_FORMAT=""
+AURORA_IDS_ROOT_FSTYPE=btrfs
+AURORA_IDS_ROOT_VOLUME_UUID=""
+AURORA_IDS_ROOT_ENCRYPTED=0
+AURORA_APFS_HANDLED=0
 
 aurora_ids_fail() {
   omarchy_mac_encrypt_fail "This installation's own partition IDs could not be set up: $1. Aurora stopped before encrypting the disk. Start macOS and install again."
@@ -598,11 +626,13 @@ aurora_ids_fail() {
 aurora_read_install_ids() {
   local file=$1 key value
   local -A seen=()
-  local format="" image_esp="" esp="" image_boot="" image_root="" boot_part="" root_part="" boot="" root=""
+  local format="" root_fstype="btrfs" image_esp="" esp="" image_boot="" image_root="" boot_part="" root_part="" boot="" root=""
+  local apfs_vol_uuid="" apfs_encrypted=""
   [[ -f $file && ! -L $file ]] || aurora_ids_fail "$AURORA_INSTALL_IDS is not a regular file"
   while IFS='=' read -r key value || [[ -n $key ]]; do
     case $key in
       format) format=$value ;;
+      root_fstype) root_fstype=$value ;;
       image_esp_serial) image_esp=${value^^} ;;
       esp_serial) esp=${value^^} ;;
       image_boot_uuid) image_boot=$value ;;
@@ -611,21 +641,39 @@ aurora_read_install_ids() {
       root_partuuid) root_part=$value ;;
       boot_uuid) boot=$value ;;
       root_uuid) root=$value ;;
+      root_apfs_volume_uuid) apfs_vol_uuid=$value ;;
+      root_apfs_encrypted) apfs_encrypted=$value ;;
       *) continue ;;
     esac
     # A second assignment must never redirect a partition selected by the first.
     [[ ! ${seen[$key]+set} ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has repeated $key"
     seen[$key]=1
   done < "$file"
-  [[ $format == 1 ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has format ${format:-none}, not 1"
+  [[ $format == 1 || $format == 2 ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has format ${format:-none}, not 1 or 2"
   local value_name
-  for value_name in image_boot image_root boot_part root_part boot root; do
-    [[ ${!value_name} =~ $AURORA_UUID_RE ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has no valid ${value_name}"
-  done
-  [[ $image_esp =~ ^[A-F0-9]{4}-[A-F0-9]{4}$ ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has no valid image_esp_serial"
-  [[ $esp =~ ^[A-F0-9]{4}-[A-F0-9]{4}$ ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has no valid esp_serial"
-  [[ $esp != "$image_esp" && $boot != "$image_boot" && $root != "$image_root" && $boot != "$root" && $boot_part != "$root_part" ]] ||
-    aurora_ids_fail "$AURORA_INSTALL_IDS does not give this installation new IDs"
+  if [[ $format == 2 ]]; then
+    [[ $root_fstype == apfs ]] || aurora_ids_fail "$AURORA_INSTALL_IDS format 2 requires root_fstype=apfs"
+    for value_name in image_boot image_root boot_part root_part boot apfs_vol_uuid; do
+      [[ ${!value_name} =~ $AURORA_UUID_RE ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has no valid ${value_name}"
+    done
+    [[ $apfs_encrypted == 0 || $apfs_encrypted == 1 ]] ||
+      aurora_ids_fail "$AURORA_INSTALL_IDS has no valid root_apfs_encrypted"
+    [[ $image_esp =~ ^[A-F0-9]{4}-[A-F0-9]{4}$ ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has no valid image_esp_serial"
+    [[ $esp =~ ^[A-F0-9]{4}-[A-F0-9]{4}$ ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has no valid esp_serial"
+    [[ $esp != "$image_esp" && $boot != "$image_boot" && $boot_part != "$root_part" ]] ||
+      aurora_ids_fail "$AURORA_INSTALL_IDS does not give this installation new IDs"
+  else
+    [[ $root_fstype == btrfs ]] || aurora_ids_fail "$AURORA_INSTALL_IDS format 1 requires root_fstype=btrfs"
+    for value_name in image_boot image_root boot_part root_part boot root; do
+      [[ ${!value_name} =~ $AURORA_UUID_RE ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has no valid ${value_name}"
+    done
+    [[ $image_esp =~ ^[A-F0-9]{4}-[A-F0-9]{4}$ ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has no valid image_esp_serial"
+    [[ $esp =~ ^[A-F0-9]{4}-[A-F0-9]{4}$ ]] || aurora_ids_fail "$AURORA_INSTALL_IDS has no valid esp_serial"
+    [[ $esp != "$image_esp" && $boot != "$image_boot" && $root != "$image_root" && $boot != "$root" && $boot_part != "$root_part" ]] ||
+      aurora_ids_fail "$AURORA_INSTALL_IDS does not give this installation new IDs"
+  fi
+  AURORA_IDS_FORMAT=$format
+  AURORA_IDS_ROOT_FSTYPE=$root_fstype
   AURORA_IMAGE_ESP_SERIAL=$image_esp
   AURORA_IDS_ESP_SERIAL=$esp
   AURORA_IMAGE_BOOT_UUID=$image_boot
@@ -634,6 +682,8 @@ aurora_read_install_ids() {
   AURORA_IDS_ROOT_PARTUUID=$root_part
   AURORA_IDS_BOOT_UUID=$boot
   AURORA_IDS_ROOT_UUID=$root
+  AURORA_IDS_ROOT_VOLUME_UUID=$apfs_vol_uuid
+  AURORA_IDS_ROOT_ENCRYPTED=${apfs_encrypted:-0}
 }
 
 # The partition with this UUID, on the disk this Mac started from.
@@ -668,7 +718,7 @@ aurora_ids_new_boot_uuid() {
   # A mounted, seeded ext4 lets tune2fs use EXT4_IOC_SETFSUUID.
   # Offline, the UUID and superblock checksum can be separate writes.
   # The configuration rewrite has already created and released this mount.
-  local mnt=/run/aurora-root/ids/boot
+  local mnt=${2:-/run/aurora-root/ids/boot}
   e2fsck -fp "$device" || status=$?
   (( status < 2 )) || aurora_ids_fail "e2fsck found errors on Boot ($device, status $status)"
   mount -t ext4 -o rw,nosuid,nodev,noexec "$device" "$mnt" || aurora_ids_fail 'could not mount Boot for its UUID change'
@@ -972,6 +1022,21 @@ aurora_install_ids() {
     return 0
   fi
   AURORA_ROOT_PARTUUID=$AURORA_IDS_ROOT_PARTUUID
+  if [[ $AURORA_IDS_FORMAT == 2 && $AURORA_IDS_ROOT_FSTYPE == apfs ]]; then
+    if [[ $BOOT_UUID != "$AURORA_IMAGE_BOOT_UUID" && $BOOT_UUID != "$AURORA_IDS_BOOT_UUID" ]]; then
+      omarchy_mac_encrypt_say "$AURORA_INSTALL_IDS names another image's IDs; leaving this image's IDs as they are"
+      AURORA_ROOT_PARTUUID=""
+      return 0
+    fi
+    boot_device=$(aurora_ids_partition "$AURORA_IDS_BOOT_PARTUUID" Boot)
+    root_device=$(aurora_ids_partition "$AURORA_IDS_ROOT_PARTUUID" Root)
+    aurora_ids_check_boot_uuid "$boot_device" >/dev/null
+    aurora_apfs_boot_prepare "$boot_device" "$root_device" \
+      "$AURORA_IDS_ROOT_PARTUUID" "$AURORA_IDS_ROOT_VOLUME_UUID" "$AURORA_IDS_ROOT_ENCRYPTED"
+    BOOT_UUID=$AURORA_IDS_BOOT_UUID
+    AURORA_APFS_HANDLED=1
+    return 0
+  fi
   if [[ $BOOT_UUID == "$AURORA_IDS_BOOT_UUID" && $AURORA_ROOT_UUID == "$AURORA_IDS_ROOT_UUID" ]]; then
     # An initramfs rebuilt after the first boot already knows them.
     return 0
@@ -1013,9 +1078,457 @@ omarchy_mac_encrypt_resolve_root() {
 }
 # END Aurora per-install IDs
 
+# BEGIN Aurora experimental APFS root
+# An opt-in APFS root installation places an APFS container in the root
+# partition with one case-sensitive volume (optionally protected by native
+# APFS FileVault). The installer stages the distro's root.img sparsely into
+# .aurora-stage/root.img on that volume. On first boot this initrd mounts the
+# volume once at /run/aurora-root/apfs-stage (asking for the FileVault
+# passphrase via mount.apfs when encrypted), unpacks the Btrfs root (+ /home
+# when present) preserving ownership, hardlinks, ACLs and xattrs/SELinux
+# labels, rewrites fstab and boot configs to mount the APFS root directly,
+# deletes .aurora-stage only after sync, and points sysroot.mount at the same
+# volume so get_tree_bdev() reuses the already-unlocked superblock with zero
+# second passphrase prompt. aurora-apfs-stage-cleanup.service unmounts
+# /run/aurora-root/apfs-stage after sysroot.mount succeeds.
+aurora_apfs_fail() {
+  omarchy_mac_encrypt_fail "Aurora could not prepare the APFS root: $1."
+}
+
+aurora_apfs_mount_opts() {
+  local vol_uuid=$1 encrypted=$2
+  if [[ $encrypted == 1 ]]; then
+    printf 'rw,volume_uuid=%s,experiment\n' "$vol_uuid"
+  else
+    printf 'rw,volume_uuid=%s\n' "$vol_uuid"
+  fi
+}
+
+aurora_apfs_rootflags() {
+  local vol_uuid=$1 encrypted=$2
+  if [[ $encrypted == 1 ]]; then
+    printf 'volume_uuid=%s,experiment\n' "$vol_uuid"
+  else
+    printf 'volume_uuid=%s\n' "$vol_uuid"
+  fi
+}
+
+aurora_apfs_find_mount_helper() {
+  local candidate
+  for candidate in "${AURORA_MOUNT_APFS:-}" "$(command -v mount.apfs 2>/dev/null || true)" \
+    /sbin/mount.apfs /usr/sbin/mount.apfs /usr/bin/mount.apfs /run/current-system/sw/bin/mount.apfs; do
+    [[ -n $candidate && -x $candidate ]] && { printf '%s\n' "$candidate"; return 0; }
+  done
+  return 1
+}
+
+aurora_apfs_load_modules() {
+  local encrypted=$1
+  if [[ $encrypted == 1 && ! -d /sys/module/apple_sep ]]; then
+    # Load apple_sep in keystore-only mode in the initrd so the Secure Enclave
+    # unlocks FileVault keys without writing xART records before switch-root;
+    # aurora-sep.service completes full attach on the real root.
+    modprobe apple_sep keystore_only=1 2>/dev/null || modprobe apple_sep 2>/dev/null || true
+  fi
+  modprobe apfs 2>/dev/null || true
+}
+
+aurora_apfs_mount_stage() {
+  local root_device=$1 vol_uuid=$2 encrypted=$3
+  local stage=${AURORA_APFS_STAGE_MNT:-/run/aurora-root/apfs-stage}
+  local opts helper=''
+  mkdir -p "$stage"
+  if findmnt -M "$stage" >/dev/null 2>&1; then
+    return 0
+  fi
+  opts=$(aurora_apfs_mount_opts "$vol_uuid" "$encrypted")
+  if helper=$(aurora_apfs_find_mount_helper); then
+    "$helper" "$root_device" "$stage" -o "$opts" ||
+      aurora_apfs_fail "mount.apfs could not mount $root_device (volume $vol_uuid)"
+  else
+    mount -t apfs -o "$opts" "$root_device" "$stage" ||
+      aurora_apfs_fail "could not mount APFS root $root_device (volume $vol_uuid)"
+  fi
+}
+
+# Rewrite a GRUB, BLS, Limine, or /etc/default/grub configuration file from
+# the image's Btrfs root/boot IDs to this installation's APFS root and Boot IDs.
+# APFS read-only mounts cannot be remounted read-write, so standalone `ro` on
+# kernel command lines is switched to `rw`.
+aurora_apfs_rewrite_boot_file() {
+  local file=$1 partuuid=$2 rootflags=$3 tmp
+  [[ -f $file && ! -L $file ]] || return 0
+  grep -qiE -e "$AURORA_IMAGE_BOOT_UUID" -e "$AURORA_IMAGE_ROOT_UUID" -e "$AURORA_IMAGE_ESP_SERIAL" \
+    -e 'root=LABEL=AURORA_ROOT' -e 'rootflags=[^[:space:]"]*subvol=' -- "$file" || {
+    [[ $? == 1 ]] && return 0
+    aurora_apfs_fail "could not read $file"
+  }
+  tmp=$file.aurora-ids
+  cp -a -- "$file" "$tmp" || aurora_apfs_fail "could not copy $file"
+  awk -v img_boot="$AURORA_IMAGE_BOOT_UUID" \
+      -v new_boot="$AURORA_IDS_BOOT_UUID" \
+      -v img_root="$AURORA_IMAGE_ROOT_UUID" \
+      -v img_esp="$AURORA_IMAGE_ESP_SERIAL" \
+      -v new_esp="${ESP_UUID^^}" \
+      -v partuuid="$partuuid" \
+      -v rootflags="$rootflags" '
+    function replace_ci(str, pat, rep,    low_str, low_pat, pos, out, plen) {
+      if (pat == "") return str
+      low_str = tolower(str)
+      low_pat = tolower(pat)
+      plen = length(pat)
+      out = ""
+      while ((pos = index(low_str, low_pat)) > 0) {
+        out = out substr(str, 1, pos - 1) rep
+        str = substr(str, pos + plen)
+        low_str = substr(low_str, pos + plen)
+      }
+      return out str
+    }
+    {
+      line = $0
+      line = replace_ci(line, img_boot, new_boot)
+      line = replace_ci(line, img_esp, new_esp)
+      had_root = (index(tolower(line), "root=uuid=" tolower(img_root)) > 0 ||
+                  index(line, "root=LABEL=AURORA_ROOT") > 0 ||
+                  index(tolower(line), "root=partuuid=" tolower(partuuid)) > 0)
+      if (had_root) {
+        line = replace_ci(line, "root=UUID=" img_root, "root=PARTUUID=" partuuid)
+        gsub(/root=LABEL=AURORA_ROOT/, "root=PARTUUID=" partuuid, line)
+        gsub(/rootfstype=btrfs/, "rootfstype=apfs", line)
+        if (index(line, "rootfstype=apfs") == 0) {
+          sub("root=PARTUUID=" partuuid, "root=PARTUUID=" partuuid " rootfstype=apfs", line)
+        }
+        if (match(line, /rootflags=[^[:space:]"\047]+/)) {
+          line = substr(line, 1, RSTART - 1) "rootflags=" rootflags substr(line, RSTART + RLENGTH)
+        } else {
+          sub(/rootfstype=apfs/, "rootfstype=apfs rootflags=" rootflags, line)
+        }
+        # APFS cannot remount ro -> rw; ensure the root cmdline token is rw.
+        while (match(line, /(^|[[:space:]"\047])ro([[:space:]"\047]|$)/)) {
+          tok = substr(line, RSTART, RLENGTH)
+          sub(/ro/, "rw", tok)
+          line = substr(line, 1, RSTART - 1) tok substr(line, RSTART + RLENGTH)
+        }
+      } else if (line ~ /rootflags=[^[:space:]"\047]*subvol=/) {
+        sub(/rootflags=[^[:space:]"\047]+/, "rootflags=" rootflags, line)
+      }
+      print line
+    }
+  ' "$file" > "$tmp" || aurora_apfs_fail "could not rewrite $file"
+  sync -- "$tmp" 2>/dev/null || sync
+  mv -f -- "$tmp" "$file" || aurora_apfs_fail "could not replace $file"
+  sync -f -- "${file%/*}" 2>/dev/null || sync
+  omarchy_mac_encrypt_say "configured APFS root in ${file#/run/aurora-root/}"
+}
+
+aurora_apfs_rewrite_fstab() {
+  local file=$1 partuuid=$2 mount_opts=$3 tmp
+  [[ -f $file && ! -L $file ]] || return 0
+  tmp=$file.aurora-ids
+  cp -a -- "$file" "$tmp" || aurora_apfs_fail "could not copy $file"
+  awk -v img_boot="$AURORA_IMAGE_BOOT_UUID" \
+      -v new_boot="$AURORA_IDS_BOOT_UUID" \
+      -v img_root="$AURORA_IMAGE_ROOT_UUID" \
+      -v img_esp="$AURORA_IMAGE_ESP_SERIAL" \
+      -v new_esp="${ESP_UUID^^}" \
+      -v partuuid="$partuuid" \
+      -v mount_opts="$mount_opts" '
+    function replace_ci(str, pat, rep,    low_str, low_pat, pos, out, plen) {
+      if (pat == "") return str
+      low_str = tolower(str)
+      low_pat = tolower(pat)
+      plen = length(pat)
+      out = ""
+      while ((pos = index(low_str, low_pat)) > 0) {
+        out = out substr(str, 1, pos - 1) rep
+        str = substr(str, pos + plen)
+        low_str = substr(low_str, pos + plen)
+      }
+      return out str
+    }
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { print; next }
+    {
+      if ($2 == "/") {
+        printf "PARTUUID=%s / apfs %s 0 0\n", partuuid, mount_opts
+        next
+      }
+      if ($2 == "/home" && ($4 ~ /subvol=\/?home/ ||
+          index(tolower($1), tolower(img_root)) > 0 ||
+          $1 == "LABEL=AURORA_ROOT")) {
+        next
+      }
+      line = replace_ci($0, img_boot, new_boot)
+      line = replace_ci(line, img_esp, new_esp)
+      print line
+    }
+  ' "$file" > "$tmp" || aurora_apfs_fail "could not rewrite $file"
+  sync -- "$tmp" 2>/dev/null || sync
+  mv -f -- "$tmp" "$file" || aurora_apfs_fail "could not replace $file"
+  sync -f -- "${file%/*}" 2>/dev/null || sync
+}
+
+aurora_apfs_write_nixos_override() {
+  local stage=$1 partuuid=$2 vol_uuid=$3 encrypted=$4
+  [[ -d $stage/etc/nixos ]] || return 0
+  local exp_opt=''
+  [[ $encrypted != 1 ]] || exp_opt=' "experiment"'
+  cat > "$stage/etc/nixos/apfs-root.nix.tmp" <<EOF
+# Generated on first boot for an experimental APFS root installation.
+{
+  rootPartUuid = "$partuuid";
+  rootVolumeUuid = "$vol_uuid";
+  rootEncrypted = $([[ $encrypted == 1 ]] && echo true || echo false);
+  bootUuid = "$AURORA_IDS_BOOT_UUID";
+  espUuid = "${ESP_UUID^^}";
+  rootOptions = [ "rw" "volume_uuid=$vol_uuid"$exp_opt ];
+}
+EOF
+  chmod 0644 "$stage/etc/nixos/apfs-root.nix.tmp"
+  sync -- "$stage/etc/nixos/apfs-root.nix.tmp" 2>/dev/null || sync
+  mv -f -- "$stage/etc/nixos/apfs-root.nix.tmp" "$stage/etc/nixos/apfs-root.nix"
+}
+
+aurora_apfs_point_sysroot() {
+  local root_device=$1 partuuid=$2 vol_uuid=$3 encrypted=$4
+  local systemd_run=${OMARCHY_MAC_ENCRYPT_SYSTEMD_RUN:-/run/systemd/system}
+  local rules=${AURORA_UDEV_RULES:-/run/udev/rules.d}
+  local opts part_unit
+  opts=$(aurora_apfs_mount_opts "$vol_uuid" "$encrypted")
+  part_unit=$(systemd-escape --path --suffix=device "/dev/disk/by-partuuid/$partuuid")
+  if [[ -d $systemd_run ]]; then
+    mkdir -p "$systemd_run/sysroot.mount.d"
+    cat > "$systemd_run/sysroot.mount.d/99-aurora-apfs.conf" <<EOF
+[Unit]
+Requires=$part_unit
+After=$part_unit
+
+[Mount]
+What=/dev/disk/by-partuuid/$partuuid
+Type=apfs
+Options=$opts
+EOF
+    if [[ -e /etc/initrd-release ]] && command -v systemctl >/dev/null; then
+      systemctl daemon-reload || aurora_apfs_fail 'systemctl daemon-reload failed'
+    fi
+    omarchy_mac_encrypt_say "sysroot.mount drop-in What=/dev/disk/by-partuuid/$partuuid Type=apfs Options=$opts"
+  fi
+  # On the first boot (before boot entries are rewritten) the kernel command
+  # line still names the image's Btrfs UUID or label; alias it to the APFS
+  # partition so initrd-root-device.target / dracut-initqueue do not wait on a
+  # nonexistent Btrfs device.
+  local cmdline_file=${OMARCHY_MAC_ENCRYPT_CMDLINE:-/proc/cmdline}
+  local alias_lines=''
+  if [[ -n ${AURORA_IMAGE_ROOT_UUID:-} ]] &&
+     grep -qw "root=UUID=$AURORA_IMAGE_ROOT_UUID" "$cmdline_file" 2>/dev/null; then
+    alias_lines+="ENV{ID_PART_ENTRY_UUID}==\"$partuuid\", OPTIONS+=\"link_priority=100\", SYMLINK+=\"disk/by-uuid/$AURORA_IMAGE_ROOT_UUID\""$'\n'
+  fi
+  if grep -qw 'root=LABEL=AURORA_ROOT' "$cmdline_file" 2>/dev/null; then
+    alias_lines+="ENV{ID_PART_ENTRY_UUID}==\"$partuuid\", OPTIONS+=\"link_priority=100\", SYMLINK+=\"disk/by-label/AURORA_ROOT\""$'\n'
+  fi
+  if [[ -n $alias_lines ]]; then
+    mkdir -p "$rules"
+    printf '%s' "$alias_lines" > "$rules/61-aurora-apfs-image-root.rules"
+    udevadm control --reload 2>/dev/null || true
+    udevadm trigger --action=change "$root_device" 2>/dev/null || true
+    udevadm settle --timeout=60 2>/dev/null || true
+  fi
+}
+
+aurora_apfs_unpack_staged() (
+  local boot_device=$1 root_device=$2 partuuid=$3 vol_uuid=$4 encrypted=$5
+  local stage=${AURORA_APFS_STAGE_MNT:-/run/aurora-root/apfs-stage}
+  local staged_img=$stage/.aurora-stage/root.img
+  local base=/run/aurora-root/apfs-unpack
+  local src_root=$base/src-root src_home=$base/src-home esp_mnt=$base/esp boot_mnt=$base/boot
+  local loop_dev='' mount_opts rootflags entry file dir
+
+  cleanup_unpack() {
+    umount "$src_home" 2>/dev/null || true
+    umount "$src_root" 2>/dev/null || true
+    umount "$boot_mnt" 2>/dev/null || true
+    umount "$esp_mnt" 2>/dev/null || true
+    [[ -z $loop_dev ]] || losetup -d "$loop_dev" 2>/dev/null || true
+  }
+  trap cleanup_unpack EXIT
+
+  aurora_splash_message "Unpacking Aurora onto APFS... $AURORA_ONCE $AURORA_KEEP_ON"
+  omarchy_mac_encrypt_say "unpacking staged root image onto APFS volume $vol_uuid"
+
+  # Remove any partial files from an interrupted earlier unpack, keeping only
+  # the staging directory and the installer marker.
+  while IFS= read -r -d '' entry; do
+    find -P "$entry" -depth -delete || aurora_apfs_fail "could not clean partial unpack entry $entry"
+  done < <(find "$stage" -mindepth 1 -maxdepth 1 ! -name .aurora-stage ! -name .aurora-apfs-root -print0)
+
+  modprobe loop 2>/dev/null || true
+  modprobe btrfs 2>/dev/null || true
+  mkdir -p "$src_root" "$src_home" "$esp_mnt" "$boot_mnt"
+
+  loop_dev=$(losetup -f --show -r "$staged_img") ||
+    aurora_apfs_fail 'losetup could not attach staged root.img'
+  mount -t btrfs -o ro,rescue=nologreplay,subvol=root "$loop_dev" "$src_root" 2>/dev/null ||
+    mount -t btrfs -o ro,subvol=root "$loop_dev" "$src_root" ||
+    aurora_apfs_fail 'could not mount staged Btrfs root subvolume'
+
+  cp -a --preserve=all "$src_root/." "$stage/" ||
+    aurora_apfs_fail 'could not copy root filesystem onto APFS volume'
+
+  if mount -t btrfs -o ro,rescue=nologreplay,subvol=home "$loop_dev" "$src_home" 2>/dev/null ||
+     mount -t btrfs -o ro,subvol=home "$loop_dev" "$src_home" 2>/dev/null; then
+    mkdir -p "$stage/home"
+    cp -a --preserve=all "$src_home/." "$stage/home/" ||
+      aurora_apfs_fail 'could not copy home subvolume onto APFS volume'
+    umount "$src_home" || aurora_apfs_fail 'could not unmount staged home subvolume'
+  fi
+
+  umount "$src_root" || aurora_apfs_fail 'could not unmount staged root subvolume'
+  losetup -d "$loop_dev" || aurora_apfs_fail 'could not detach staged root.img loop device'
+  loop_dev=''
+
+  mount_opts=$(aurora_apfs_mount_opts "$vol_uuid" "$encrypted")
+  rootflags=$(aurora_apfs_rootflags "$vol_uuid" "$encrypted")
+
+  install -d -m 0755 "$stage/etc/aurora"
+  cat > "$stage/etc/aurora/image-layout.tmp" <<EOF
+format=2
+root_fstype=apfs
+boot_uuid=$AURORA_IDS_BOOT_UUID
+root_partuuid=$partuuid
+root_volume_uuid=$vol_uuid
+root_encrypted=$encrypted
+EOF
+  chmod 0644 "$stage/etc/aurora/image-layout.tmp"
+  sync -- "$stage/etc/aurora/image-layout.tmp" 2>/dev/null || sync
+  mv -f -- "$stage/etc/aurora/image-layout.tmp" "$stage/etc/aurora/image-layout"
+
+  printf 'aurora-apfs-v1\n' > "$stage/etc/aurora/root-format.tmp"
+  chmod 0644 "$stage/etc/aurora/root-format.tmp"
+  sync -- "$stage/etc/aurora/root-format.tmp" 2>/dev/null || sync
+  mv -f -- "$stage/etc/aurora/root-format.tmp" "$stage/etc/aurora/root-format"
+
+  aurora_apfs_rewrite_fstab "$stage/etc/fstab" "$partuuid" "$mount_opts"
+  aurora_apfs_write_nixos_override "$stage" "$partuuid" "$vol_uuid" "$encrypted"
+
+  mount -t vfat "$ESP_DEVICE" "$esp_mnt" || aurora_apfs_fail 'could not mount the EFI partition'
+  mount -t ext4 "$boot_device" "$boot_mnt" || aurora_apfs_fail 'could not mount Boot'
+
+  local grub_env=$esp_mnt/aurora/grub-$AURORA_IMAGE_BOOT_UUID.env
+  local stubs=$base/esp-files list=$base/config-files
+  find "$esp_mnt" -maxdepth 4 -type f \( -iname '*.conf' -o -iname '*.cfg' \) -print0 > "$stubs" ||
+    aurora_apfs_fail 'could not scan the EFI partition'
+  local old new has_grub=0
+  for dir in grub grub2; do
+    old=$boot_mnt/$dir/aurora-boot-$AURORA_IMAGE_BOOT_UUID
+    new=$boot_mnt/$dir/aurora-boot-$AURORA_IDS_BOOT_UUID
+    if [[ -f $old && ! -e $new ]]; then
+      cp -a -- "$old" "$new" || aurora_apfs_fail 'could not stage the GRUB Boot marker'
+    fi
+    [[ ! -f $new ]] || has_grub=1
+  done
+  sync -f "$boot_mnt" 2>/dev/null || sync
+  if (( has_grub )); then
+    install -d -m 0755 "$esp_mnt/aurora" || aurora_apfs_fail 'could not create aurora directory on EFI partition'
+    aurora_ids_publish_grub_env "$grub_env"
+  fi
+
+  find "$esp_mnt" "$boot_mnt" "$stage/etc" -maxdepth 4 -type f -name '*.aurora-ids' -delete 2>/dev/null || true
+  find "$boot_mnt" -maxdepth 4 -type f \( -name '*.conf' -o -name '*.cfg' \) -print0 > "$list" ||
+    aurora_apfs_fail 'could not scan Boot'
+  for dir in aurora kernel default nixos; do
+    [[ -d $stage/etc/$dir ]] || continue
+    find "$stage/etc/$dir" -maxdepth 2 -type f -print0 >> "$list" ||
+      aurora_apfs_fail "could not scan /etc/$dir"
+  done
+
+  while IFS= read -r -d '' file; do
+    aurora_apfs_rewrite_boot_file "$file" "$partuuid" "$rootflags"
+  done < "$stubs"
+  sync -f "$esp_mnt" 2>/dev/null || sync
+  if (( has_grub )); then
+    rm -f -- "$grub_env"
+    sync -f "$esp_mnt" 2>/dev/null || sync
+  fi
+  for dir in grub grub2; do
+    old=$boot_mnt/$dir/aurora-boot-$AURORA_IMAGE_BOOT_UUID
+    [[ -f $old ]] && rm -f -- "$old"
+  done
+  sync -f "$boot_mnt" 2>/dev/null || sync
+
+  while IFS= read -r -d '' file; do
+    aurora_apfs_rewrite_boot_file "$file" "$partuuid" "$rootflags"
+  done < "$list"
+
+  # Record the encryption state for aurora-firstboot and aurora-install-report.
+  install -d -m 0755 "$boot_mnt/omarchy"
+  if [[ $encrypted == 1 ]]; then
+    printf 'format=2\nphase=apfs-filevault\npartition=%s\nvolume_uuid=%s\n' \
+      "$partuuid" "$vol_uuid" > "$boot_mnt/omarchy/encrypt.state.tmp"
+  else
+    printf 'format=1\nphase=declined\npartition=%s\nluks_uuid=\n' \
+      "$partuuid" > "$boot_mnt/omarchy/encrypt.state.tmp"
+  fi
+  chmod 0644 "$boot_mnt/omarchy/encrypt.state.tmp"
+  sync -- "$boot_mnt/omarchy/encrypt.state.tmp" 2>/dev/null || sync
+  mv -f -- "$boot_mnt/omarchy/encrypt.state.tmp" "$boot_mnt/omarchy/encrypt.state"
+
+  # First-boot rebuilds the initramfs and UKIs with format=2 APFS layout.
+  install -d -m 0755 "$stage/var/lib/aurora/firstboot"
+  : > "$stage/var/lib/aurora/firstboot/ids-changed"
+  sync -f "$stage/var/lib/aurora/firstboot" 2>/dev/null || sync
+
+  install -d -m 0755 "$boot_mnt/aurora"
+  printf 'boot_uuid=%s\nroot_partuuid=%s\nroot_volume_uuid=%s\n' \
+    "$AURORA_IDS_BOOT_UUID" "$partuuid" "$vol_uuid" > "$boot_mnt/$AURORA_IDS_APPLIED.tmp"
+  sync -- "$boot_mnt/$AURORA_IDS_APPLIED.tmp" 2>/dev/null || sync
+  mv -f -- "$boot_mnt/$AURORA_IDS_APPLIED.tmp" "$boot_mnt/$AURORA_IDS_APPLIED"
+  sync -f "$boot_mnt" 2>/dev/null || sync
+
+  umount "$boot_mnt" || aurora_apfs_fail 'could not unmount Boot'
+  umount "$esp_mnt" || aurora_apfs_fail 'could not unmount the EFI partition'
+  aurora_ids_new_boot_uuid "$boot_device" "$boot_mnt"
+  trap - EXIT
+  cleanup_unpack
+  sync
+  find -P "$stage/.aurora-stage" -depth -delete ||
+    aurora_apfs_fail 'could not remove staged root image after unpacking'
+  sync -f "$stage" 2>/dev/null || sync
+  aurora_splash_clear
+)
+
+aurora_apfs_boot_prepare() {
+  local boot_device=$1 root_device=$2 partuuid=$3 vol_uuid=$4 encrypted=$5
+  local stage=${AURORA_APFS_STAGE_MNT:-/run/aurora-root/apfs-stage}
+  aurora_apfs_load_modules "$encrypted"
+  aurora_apfs_mount_stage "$root_device" "$vol_uuid" "$encrypted"
+  if [[ -f $stage/.aurora-stage/root.img ]]; then
+    aurora_apfs_unpack_staged "$boot_device" "$root_device" "$partuuid" "$vol_uuid" "$encrypted"
+  elif [[ -n $boot_device ]]; then
+    mkdir -p /run/aurora-root/ids/boot 2>/dev/null || true
+    aurora_ids_new_boot_uuid "$boot_device"
+  fi
+  aurora_apfs_point_sysroot "$root_device" "$partuuid" "$vol_uuid" "$encrypted"
+}
+
+aurora_apfs_layout_boot() {
+  local root_device
+  root_device=$(omarchy_mac_encrypt_find_by_partuuid "$AURORA_LAYOUT_ROOT_PARTUUID") ||
+    aurora_apfs_fail "APFS root partition $AURORA_LAYOUT_ROOT_PARTUUID is missing"
+  aurora_apfs_load_modules "$AURORA_ROOT_ENCRYPTED"
+  aurora_apfs_mount_stage "$root_device" "$AURORA_ROOT_VOLUME_UUID" "$AURORA_ROOT_ENCRYPTED"
+  aurora_apfs_point_sysroot "$root_device" "$AURORA_LAYOUT_ROOT_PARTUUID" \
+    "$AURORA_ROOT_VOLUME_UUID" "$AURORA_ROOT_ENCRYPTED"
+}
+# END Aurora experimental APFS root
+
 aurora_root_main() {
+  if [[ ${AURORA_ROOT_FSTYPE:-btrfs} == apfs ]]; then
+    aurora_apfs_layout_boot
+    return 0
+  fi
   if aurora_esp_handoff; then
     aurora_install_ids
+    [[ ${AURORA_APFS_HANDLED:-0} == 1 ]] && return 0
     aurora_refuse_shared_ids "$(lsblk -ndo PKNAME "$ESP_DEVICE")" "$ESP_UUID"
     omarchy_mac_encrypt_main "$@"
   else

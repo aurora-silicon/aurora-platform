@@ -10,11 +10,18 @@ build() {
   done
   # Per-install IDs on the first boot (aurora-initrd-root). Without them the
   # image is not offered fresh IDs (finalize-image checks the inventory).
-  for binary in tune2fs e2fsck btrfstune find rm; do
+  for binary in tune2fs e2fsck btrfstune find rm losetup; do
     if command -v "$binary" >/dev/null; then
       add_binary "$(command -v "$binary")"
     else
       warning "aurora-root: $binary unavailable; this image cannot give an installation its own IDs"
+    fi
+  done
+  local mount_apfs=''
+  for mount_apfs in "$(command -v mount.apfs 2>/dev/null || true)" /sbin/mount.apfs /usr/sbin/mount.apfs /usr/bin/mount.apfs; do
+    if [[ -n $mount_apfs && -x $mount_apfs ]]; then
+      add_binary "$mount_apfs"
+      break
     fi
   done
   if ! keyctl=$(command -v keyctl) || ! add_binary "$keyctl"; then
@@ -28,18 +35,25 @@ build() {
   add_module btrfs
   add_module vfat
   add_module ext4
+  add_module 'apfs?'
+  add_module 'loop?'
+  add_module 'apple_sep?'
+  add_module 'xts?'
+  add_module 'aes?'
   add_file "$layout" /etc/aurora/image-layout
   add_file /usr/lib/aurora/vendor/omarchy-mac-encrypt
   add_file /usr/lib/aurora/aurora-initrd-root
   add_file /usr/lib/aurora/initrd/aurora-initrd-root.service /usr/lib/systemd/system/aurora-initrd-root.service
+  add_file /usr/lib/aurora/initrd/aurora-apfs-stage-cleanup.service /usr/lib/systemd/system/aurora-apfs-stage-cleanup.service
   add_file /usr/lib/aurora/initrd/aurora-root-sysroot.conf /usr/lib/systemd/system/sysroot.mount.d/aurora-root.conf
   add_file /usr/lib/aurora/initrd/aurora-root-mapper.conf /usr/lib/systemd/system/dev-mapper-root.device.d/aurora-root.conf
-  # root= names the Btrfs filesystem. Once the root is encrypted that device
-  # appears only after aurora-initrd-root has unlocked it, so waiting for it
-  # must outlast the passphrase prompt instead of failing after 90 seconds.
+  # root= names the Btrfs filesystem or APFS partition. Waiting for it must
+  # outlast the first-boot preparation or passphrase prompt instead of failing
+  # after 90 seconds.
   while IFS= read -r unit; do
     add_file /usr/lib/aurora/initrd/aurora-root-mapper.conf "/usr/lib/systemd/system/$unit.d/aurora-root.conf"
   done < <("${AURORA_INITRD_ROOT:-/usr/lib/aurora/aurora-initrd-root}" --root-device-units "$layout")
   add_symlink /usr/lib/systemd/system/initrd.target.wants/aurora-initrd-root.service ../aurora-initrd-root.service
+  add_symlink /usr/lib/systemd/system/initrd.target.wants/aurora-apfs-stage-cleanup.service ../aurora-apfs-stage-cleanup.service
 }
-help() { echo 'Prepare and unlock a fresh Aurora Btrfs root using the systemd initrd.'; }
+help() { echo 'Prepare and unlock a fresh Aurora root using the systemd initrd.'; }

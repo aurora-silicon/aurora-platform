@@ -6,7 +6,10 @@
 # that cannot be measured, are left to systemd-growfs.
 set -uo pipefail
 mountpoint=${1:?mount point required}
-[[ $(findmnt -no FSTYPE --mountpoint "$mountpoint" 2>/dev/null) == btrfs ]] || exit 0
+fstype=$(findmnt -no FSTYPE --mountpoint "$mountpoint" 2>/dev/null || true)
+# APFS volumes share container space dynamically; skip systemd-growfs.
+[[ $fstype != apfs ]] || exit 1
+[[ $fstype == btrfs ]] || exit 0
 slack=$(btrfs device usage -b "$mountpoint" 2>/dev/null |
   awk '$1 == "Device" && $2 == "slack:" { total += $3; seen = 1 } END { if (seen) print total }')
 [[ $slack =~ ^[0-9]+$ ]] || exit 0

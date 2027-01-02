@@ -50,6 +50,7 @@ enum pager_fs_kind {
 	FS_KIND_XFS = 3,
 	FS_KIND_TMPFS = 4,
 	FS_KIND_OTHER = 5,
+	FS_KIND_APFS = 6,
 };
 
 enum pager_enc_kind {
@@ -58,6 +59,7 @@ enum pager_enc_kind {
 	ENC_LUKS2 = 2,
 	ENC_DM_CRYPT = 3,
 	ENC_DM_INLINECRYPT = 4,
+	ENC_APFS_FILEVAULT = 5,
 };
 
 enum pager_action_kind {
