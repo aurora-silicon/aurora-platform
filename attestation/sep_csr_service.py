@@ -14,8 +14,11 @@ over a minimal single-use challenge/response WSGI API:
 import argparse
 import base64
 import hashlib
+import heapq
 import hmac
+import ipaddress
 import json
+import os
 import secrets
 import threading
 import time
@@ -28,8 +31,11 @@ from sep_stage1 import verifier as sep_verifier
 
 MAX_BODY = 2 << 20
 CHALLENGE_TTL = 120
-MAX_PENDING_CHALLENGES = 1024
+MAX_USED_NONCES = 4096
+MAX_USED_NONCES_PER_PEER = 64
+_CHALLENGE_MAC_DOMAIN = b"aurora-sep-csr-challenge-v1\0"
 MAX_SECBOOT_POLICY = 512
+FORKED_REASON = "service was created in another process; run one worker process"
 SECBOOT_VERIFIED = 0
 SECBOOT_MEASURED = 6
 _UNSIGNED_ESP_COMPONENTS = frozenset({"esp-dtb", "esp-kernel", "esp-initramfs"})
@@ -134,6 +140,19 @@ def _evaluate_boot_policy(
     return True, policy_fields, "enforcing"
 
 
+def _is_loopback_peer(peer: str) -> bool:
+    """Return True for IPv4/IPv6 loopback peers (including IPv4-mapped loopback)."""
+    if not peer:
+        return False
+    try:
+        addr = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
 def _json_object(raw: bytes) -> dict:
     def unique(pairs):
         result = dict(pairs)
@@ -161,6 +180,8 @@ class SepCsrVerifierService:
         allow_measured_only: bool = False,
         now=None,
         challenge_ttl: int = CHALLENGE_TTL,
+        max_used_nonces: int = MAX_USED_NONCES,
+        max_used_nonces_per_peer: int = MAX_USED_NONCES_PER_PEER,
     ):
         self.release_dir = Path(release_dir)
         manifest = _json_object((self.release_dir / "manifest.json").read_bytes())
@@ -184,6 +205,13 @@ class SepCsrVerifierService:
         self.now = now
         require(type(challenge_ttl) is int and challenge_ttl > 0, "invalid challenge TTL")
         self.challenge_ttl = challenge_ttl
+        require(type(max_used_nonces) is int and max_used_nonces > 0, "invalid max_used_nonces")
+        require(
+            type(max_used_nonces_per_peer) is int and 0 < max_used_nonces_per_peer <= max_used_nonces,
+            "invalid max_used_nonces_per_peer",
+        )
+        self.max_used_nonces = max_used_nonces
+        self.max_used_nonces_per_peer = max_used_nonces_per_peer
 
         # Optional per-release operator pins (approved Stage 1 Mach-O / COIH / device identity /
         # complete event-log digest / extra Stage 2 AURMBL01 components such as prev-stage-0 or initramfs).
@@ -276,25 +304,57 @@ class SepCsrVerifierService:
         stage1_path = self.release_dir / "stage1.macho"
         self.approved_stage1_macho = stage1_path.read_bytes() if stage1_path.exists() else None
 
+        # The challenge key and the used-challenge cache belong to this process.
+        # A forked copy would accept a challenge another copy already used.
+        self._owner_pid = os.getpid()
+        self._challenge_key = secrets.token_bytes(32)
+        self._release_binding = hashlib.sha256(self.release.encode("utf-8")).digest()
         self._lock = threading.Lock()
-        self._pending: dict[bytes, tuple[float, float]] = {}
+        self._used: dict[bytes, tuple[int, str | None]] = {}
+        self._used_heap: list[tuple[int, bytes]] = []
+        self._used_by_peer: dict[str, int] = {}
 
-    def _prune_locked(self, now: float, elapsed: float) -> None:
-        expired = [k for k, (wall, deadline) in self._pending.items()
-                   if wall <= now or deadline <= elapsed]
-        for k in expired:
-            del self._pending[k]
+    def _forked(self) -> bool:
+        return os.getpid() != self._owner_pid
+
+    def _challenge_tag(self, body: bytes) -> bytes:
+        return hmac.new(
+            self._challenge_key,
+            _CHALLENGE_MAC_DOMAIN + self._release_binding + body,
+            hashlib.sha256,
+        ).digest()[:12]
+
+    def _prune_used_locked(self, mono_ms: int) -> None:
+        # Prune strictly by monotonic expiry so backward wall-clock steps cannot reopen replay.
+        while self._used_heap and self._used_heap[0][0] <= mono_ms:
+            _, old_nonce = heapq.heappop(self._used_heap)
+            entry = self._used.pop(old_nonce, None)
+            if entry is not None:
+                _, old_peer = entry
+                if old_peer is not None:
+                    rem = self._used_by_peer.get(old_peer, 0) - 1
+                    if rem > 0:
+                        self._used_by_peer[old_peer] = rem
+                    else:
+                        self._used_by_peer.pop(old_peer, None)
 
     def issue_challenge(self) -> dict:
-        nonce = secrets.token_bytes(32)
-        with self._lock:
-            elapsed, now = time.monotonic(), time.time()
-            require(now < self.expires, "release CoRIM expired")
-            exp = min(now + self.challenge_ttl, float(self.expires))
-            self._prune_locked(now, elapsed)
-            require(len(self._pending) < MAX_PENDING_CHALLENGES, "challenge queue full")
-            require(nonce not in self._pending, "challenge collision")
-            self._pending[nonce] = (exp, elapsed + (exp - now))
+        require(not self._forked(), FORKED_REASON)
+        elapsed, now = time.monotonic(), time.time()
+        require(now < self.expires, "release CoRIM expired")
+        exp = min(now + self.challenge_ttl, float(self.expires))
+        ttl = exp - now
+        require(ttl > 0, "release CoRIM expired")
+        wall_exp_ms = int(exp * 1000)
+        mono_exp_ms = int((elapsed + ttl) * 1000)
+        require(
+            0 < wall_exp_ms < (1 << 48) and 0 < mono_exp_ms < (1 << 48),
+            "challenge clock out of range",
+        )
+        # Stateless 32-byte authenticated challenge: wall_exp_ms (6B) || mono_exp_ms (6B)
+        # || random (8B) || truncated HMAC-SHA256 (12B).
+        body = wall_exp_ms.to_bytes(6, "big") + mono_exp_ms.to_bytes(6, "big") + secrets.token_bytes(8)
+        nonce = body + self._challenge_tag(body)
         return {
             "challenge": nonce.hex(),
             "expires": int(exp),
@@ -302,12 +362,48 @@ class SepCsrVerifierService:
             "profile": ref.SEP_CSR_PROFILE,
         }
 
-    def _consume_nonce(self, nonce: bytes) -> bool:
-        with self._lock:
-            self._prune_locked(time.time(), time.monotonic())
-            return self._pending.pop(nonce, None) is not None
+    def _verify_challenge(self, nonce: bytes) -> tuple[int, int] | None:
+        if len(nonce) != 32:
+            return None
+        body, tag = nonce[:20], nonce[20:]
+        if not hmac.compare_digest(tag, self._challenge_tag(body)):
+            return None
+        return int.from_bytes(body[:6], "big"), int.from_bytes(body[6:12], "big")
 
-    def appraise(self, body: dict) -> tuple[int, dict]:
+    def _consume_nonce(self, nonce: bytes, *, peer: str = "") -> tuple[int, str]:
+        # Before the lock: another thread may have held it at the fork.
+        if self._forked():
+            return 503, FORKED_REASON
+        parsed = self._verify_challenge(nonce)
+        if parsed is None:
+            return 403, "unknown or replayed challenge"
+        wall_exp_ms, mono_exp_ms = parsed
+        with self._lock:
+            now_ms = int(time.time() * 1000)
+            mono_ms = int(time.monotonic() * 1000)
+            self._prune_used_locked(mono_ms)
+            if wall_exp_ms <= now_ms or mono_exp_ms <= mono_ms:
+                return 403, "unknown or replayed challenge"
+            if nonce in self._used:
+                return 403, "unknown or replayed challenge"
+            # Skip the per-peer cap for loopback peers (127.0.0.0/8, ::1, ::ffff:127.0.0.0/104)
+            # so a reverse proxy forwarding many clients over 127.0.0.1 is bounded by the global
+            # replay cache rather than max_used_nonces_per_peer for everyone; X-Forwarded-For is
+            # never trusted.
+            peer_key = None if _is_loopback_peer(peer) else peer
+            if peer_key is not None:
+                peer_count = self._used_by_peer.get(peer_key, 0)
+                if peer_count >= self.max_used_nonces_per_peer:
+                    return 429, "peer challenge limit reached"
+            if len(self._used) >= self.max_used_nonces:
+                return 429, "challenge replay cache full"
+            self._used[nonce] = (mono_exp_ms, peer_key)
+            heapq.heappush(self._used_heap, (mono_exp_ms, nonce))
+            if peer_key is not None:
+                self._used_by_peer[peer_key] = peer_count + 1
+            return 0, ""
+
+    def appraise(self, body: dict, *, peer: str = "") -> tuple[int, dict]:
         try:
             require(isinstance(body, dict), "JSON object required")
             nonce_hex = body.get("challenge")
@@ -317,8 +413,9 @@ class SepCsrVerifierService:
             return 400, {"decision": "REJECT", "reason": str(exc)}
 
         # Always consume the nonce first so replays fail closed even after malformed submissions.
-        if not self._consume_nonce(nonce):
-            return 403, {"decision": "REJECT", "reason": "unknown or replayed challenge"}
+        err_status, err_reason = self._consume_nonce(nonce, peer=peer)
+        if err_status:
+            return err_status, {"decision": "REJECT", "reason": err_reason}
 
         if time.time() >= self.expires:
             return 403, {"decision": "REJECT", "reason": "release CoRIM expired"}
@@ -473,7 +570,9 @@ class SepCsrVerifierService:
     def app(self, environ, start_response):
         method = environ.get("REQUEST_METHOD", "")
         path = environ.get("PATH_INFO", "")
-        if method == "GET" and path == "/health":
+        if self._forked():
+            status, payload = 503, {"status": "unavailable", "decision": "REJECT", "reason": FORKED_REASON}
+        elif method == "GET" and path == "/health":
             live = time.time() < self.expires
             status = 200 if live else 503
             payload = {
@@ -499,7 +598,8 @@ class SepCsrVerifierService:
             except Exception as exc:
                 status, payload = 400, {"decision": "REJECT", "reason": f"bad request: {exc}"}
             else:
-                status, payload = self.appraise(body)
+                peer = environ.get("REMOTE_ADDR") or ""
+                status, payload = self.appraise(body, peer=peer)
         else:
             status, payload = 404, {"decision": "REJECT", "reason": "not found"}
 
@@ -509,6 +609,7 @@ class SepCsrVerifierService:
             400: "400 Bad Request",
             403: "403 Forbidden",
             404: "404 Not Found",
+            429: "429 Too Many Requests",
             503: "503 Service Unavailable",
         }
         start_response(reasons[status], [("Content-Type", "application/json"), ("Content-Length", str(len(data))), ("Cache-Control", "no-store")])
