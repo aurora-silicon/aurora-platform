@@ -102,7 +102,8 @@ REFUSED_WORD = ('single', 'emergency', 'rescue', 's', 'S', '1', '-s', '-b',
 SHELL_KEY = ('systemd.break', 'rd.systemd.break', 'break', 'rd.cmdline',
              'systemd.crash_shell', 'rd.systemd.crash_shell',
              'systemd.set_credential', 'rd.systemd.set_credential',
-             'systemd.set_credential_binary', 'rd.systemd.set_credential_binary')
+             'systemd.set_credential_binary', 'rd.systemd.set_credential_binary',
+             'systemd.pull', 'rd.systemd.pull')  # downloads an image at boot
 LAB_KEYS = ('panic', 'systemd.watchdog_sec')
 # dm-verity: a hash on the signed command line (usrhash=, roothash=) only protects when
 # verification stays on and refuses corrupted blocks. Drop the switches that turn it off and
@@ -552,7 +553,7 @@ def refused(token, lab):
         if key == p or key.startswith(p):
             return 'opens a shell'
     if key in SHELL_KEY:
-        return 'can open a shell or add units'
+        return 'can open a shell, add units or download an image'
     if key in REFUSED_KEY:
         if key in ('iommu', 'resume', 'resume_offset', 'nokaslr'):
             return 'can weaken the verified boot policy'

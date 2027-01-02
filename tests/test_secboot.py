@@ -210,7 +210,9 @@ class CmdlineTests(TempCase):
                    'break', 'break=', 'break=y', 'break=premount', 'break=postmount', 'rd.cmdline=ask',
                    'systemd.crash_shell', 'systemd.crash-shell=1', 'rd.systemd.crash_shell=1',
                    'systemd.set_credential=a:b', 'systemd.set-credential=a:b',
-                   'rd.systemd.set_credential=a:b', 'systemd.set_credential_binary=a:Yg==']
+                   'rd.systemd.set_credential=a:b', 'systemd.set_credential_binary=a:Yg==',
+                   'systemd.pull=raw,verify=no:image:https://example.org/i',
+                   'rd.systemd.pull=tar,verify=no:image:https://example.org/i']
         kept = ['root=UUID=x', 'sysctl.kernel.panic_on_oops=1', 'ro', 'rhgb', 'quiet', 'rootflags=subvol=root', 'rd.luks.uuid=y',
                 'systemd.show_status=auto', 'initrd_extra=1', 'singleuser=0', 'apple_dcp.show_notch=1',
                 'foo="a b"', 'breakfast=1', 'usb.break=1', 'rd.emergency_note=1', 'rd.luks=1', 'panicky=1', 'selinux=1', 'enforcing=1', 'apparmor=1',
@@ -275,6 +277,52 @@ class CmdlineTests(TempCase):
         for token in ('usrhash=' + 'a' * 64, 'roothash=' + 'b' * 64, 'systemd.verity=1', 'systemd.verity',
                       'systemd.verity_usr_options=restart-on-corruption',
                       'systemd.verity_usr_data=PARTUUID=x'):
+            self.assertIsNone(sb.refused(token, False), token)
+
+    def test_an_image_download_never_reaches_a_signed_line(self):
+        # systemd-import-generator acts on these in the initrd and on the host.
+        fx = self.fixture()
+        etc = fx.root / 'etc/kernel/cmdline'
+        given = fx.root / 'given-cmdline'
+        proc = fx.root / 'proc/cmdline'
+        want = 'root=UUID=x ro quiet'
+        secure = ' aurora.vendorfw=none lockdown=integrity' + SECURE
+        pull = 'systemd.pull=raw,machine:image:https://example.org/image'
+        for text in (f'{pull} root=UUID=x ro quiet', f'root=UUID=x ro quiet rd.{pull}',
+                     f'root=UUID=x "{pull}" ro {pull} quiet', f'root=UUID=x ro systemd.pull="raw:a:b" quiet',
+                     'root=UUID=x ro systemd.pull quiet rd.systemd.pull='):
+            etc.write_text(text + '\n')
+            for args in ((), ('--lab',)):
+                with self.subTest(text=text, source='/etc/kernel/cmdline', args=args):
+                    r = fx.run('cmdline', *args)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(r.stdout, want + secure + '\n')
+                    self.assertIn('download an image', r.stderr)
+            given.write_text(text + '\n')
+            with self.subTest(text=text, source='--cmdline-file'):
+                line, warnings = sb.secure_cmdline(sb.System(str(fx.root)), {'LOCKDOWN': 'integrity'},
+                                                   source=str(given), vendorfw='none')
+                self.assertEqual(line, want + secure)
+                self.assertTrue(any('download an image' in w for w in warnings), warnings)
+            with self.subTest(text=text, source='/proc/cmdline'):
+                etc.unlink()
+                proc.parent.mkdir(exist_ok=True)
+                proc.write_text(text + '\n')
+                r = fx.run('cmdline')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout, want + secure + '\n')
+                proc.unlink()
+        (fx.root / 'etc/fstab').write_text('UUID=11112222-3333-4444-5555-666677778888 / ext4 defaults 0 1\n')
+        (fx.root / 'etc/default').mkdir(parents=True, exist_ok=True)
+        (fx.root / 'etc/default/grub').write_text(f'GRUB_CMDLINE_LINUX="rd.{pull}"\n'
+                                                  f'GRUB_CMDLINE_LINUX_DEFAULT="quiet {pull}"\n')
+        with self.subTest(source='/etc/default/grub'):
+            r = fx.run('cmdline')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('root=UUID=11112222-', r.stdout)
+            self.assertNotIn('systemd.pull', r.stdout)
+            self.assertEqual(r.stderr.count('download an image'), 2, r.stderr)
+        for token in ('systemd.pulls=1', 'foo.systemd.pull=1', 'rd.systemd.pulled'):
             self.assertIsNone(sb.refused(token, False), token)
 
     def test_secure_tokens_follow_lockdown_and_replace_user_values(self):
