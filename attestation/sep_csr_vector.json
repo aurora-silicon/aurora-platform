@@ -16,7 +16,7 @@
     "enforcing": {
       "entries": [
         {"kind": 1, "verdict": 0, "name": "stage1-info", "payload_ascii": "aurora-stage1-coih-vector-v1"},
-        {"kind": 2, "verdict": 0, "name": "secboot-policy", "payload_ascii": "stage=stage2;policy=enforce;state=enforcing;flavour=secure"},
+        {"kind": 2, "verdict": 0, "name": "secboot-policy", "payload_ascii": "stage=stage2;policy=enforce;state=verified;flavour=secure"},
         {"kind": 4, "verdict": 0, "name": "dtb", "payload_ascii": "apple-silicon-dtb-vector-v1"},
         {"kind": 5, "verdict": 0, "name": "kernel", "payload_ascii": "vmlinuz-7.3.0-aurora-vector-v1"},
         {"kind": 7, "verdict": 6, "name": "cmdline", "payload_ascii": "lockdown=integrity module.sig_enforce=1"}
@@ -25,7 +25,7 @@
     "measured_default": {
       "entries": [
         {"kind": 1, "verdict": 6, "name": "stage1-info", "payload_ascii": "aurora-stage1-coih-vector-v1"},
-        {"kind": 2, "verdict": 6, "name": "secboot-policy", "payload_ascii": "stage=stage2;policy=audit;state=measured;flavour=standard"},
+        {"kind": 2, "verdict": 6, "name": "secboot-policy", "payload_ascii": "stage=stage2;policy=audit;state=unverified;flavour=dev"},
         {"kind": 4, "verdict": 6, "name": "dtb", "payload_ascii": "apple-silicon-dtb-vector-v1"},
         {"kind": 5, "verdict": 6, "name": "kernel", "payload_ascii": "vmlinuz-7.3.0-aurora-vector-v1"},
         {"kind": 7, "verdict": 6, "name": "cmdline", "payload_ascii": "lockdown=integrity module.sig_enforce=1"}

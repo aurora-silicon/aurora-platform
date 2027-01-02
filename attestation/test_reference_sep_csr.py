@@ -33,9 +33,9 @@ def _sign_es256(key, data: bytes) -> bytes:
 
 def _sample_sep_csr_manifest(enforcing: bool = True) -> dict:
     policy_str = (
-        b"stage=stage2;policy=enforce;state=enforcing;flavour=secure"
+        b"stage=stage2;policy=enforce;state=verified;flavour=secure"
         if enforcing
-        else b"stage=stage2;policy=audit;state=measured;flavour=standard"
+        else b"stage=stage2;policy=audit;state=unverified;flavour=dev"
     )
     verdict_verified = 0 if enforcing else 6
     return {
@@ -202,7 +202,7 @@ class SepCsrCorimTests(unittest.TestCase):
         # Direct-ESP 7-event set matching live ESP_STAGE2=1 Stage 2 boots (e.g. J714s).
         esp7_values = {
             "stage1-info": _sha384_hex(b"tbpm-stage1"),
-            "secboot-policy": _sha384_hex(b"stage=stage2;policy=audit;state=measured"),
+            "secboot-policy": _sha384_hex(b"stage=stage2;policy=audit;state=unverified;flavour=dev"),
             "prev-stage-0": _sha384_hex(b"prev-stage-record"),
             "esp-dtb": _sha384_hex(b"esp-dtb-bytes"),
             "esp-kernel": _sha384_hex(b"esp-kernel-bytes"),
