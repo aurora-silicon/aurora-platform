@@ -21,7 +21,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / 'secboot/aurora-secboot'
-SECURE = ' module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0'
+SECURE = ' module.sig_enforce=1 sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0 iommu.strict=1'
 loader = importlib.machinery.SourceFileLoader('aurora_secboot', str(CLI))
 spec = importlib.util.spec_from_loader('aurora_secboot', loader)
 sb = importlib.util.module_from_spec(spec)
@@ -196,12 +196,30 @@ class CmdlineTests(TempCase):
                    'module.sig_enforce=0', 'module.sig-enforce=0', 'efi=novamap', 'panic=10',
                    'systemd.watchdog_sec=60', 'systemd.watchdog-sec=60',
                    'sysctl.kernel.kexec_load_disabled=0', 'sysctl.kernel/kexec_load_disabled=0',
-                   'sysctl.kernel.kexec-load-disabled=0', 'iommu.passthrough=1']
-        kept = ['root=UUID=x', 'sysctl.kernel.panic_on_oops=1', 'iommu.strict=1', 'ro', 'rhgb', 'quiet', 'rootflags=subvol=root', 'rd.luks.uuid=y',
+                   'sysctl.kernel.kexec-load-disabled=0', 'iommu.passthrough=1',
+                   'iommu=off', 'iommu=pt', 'iommu.strict=0', 'iommu.strict=1', 'selinux=0', 'enforcing=0',
+                   'apparmor=0', 'lsm=unknown', 'security=none', 'resume=UUID=x',
+                   'resume_offset=42', 'mitigations=off', 'nokaslr',
+                   'systemd.run=/bad', 'rd.systemd.run_success_action=exit',
+                   'systemd.setenv=X=Y', 'rd.systemd.mask=x.service', 'systemd.wants=x.service',
+                   '"iommu.strict=0"', 'iommu.strict="off"', '"init=/bad"',
+                   'systemd."run"=/bad', 'systemd.verity="off"',
+                   'rd.emergency', 'rd.rescue', '"rd.emergency"',
+                   'systemd.break', 'systemd.break=', 'systemd.break=pre-udev', 'systemd.break="pre-udev"',
+                   '"systemd.break=pre-udev"', 'rd.systemd.break', 'rd.systemd.break=pre-mount',
+                   'break', 'break=', 'break=y', 'break=premount', 'break=postmount', 'rd.cmdline=ask',
+                   'systemd.crash_shell', 'systemd.crash-shell=1', 'rd.systemd.crash_shell=1',
+                   'systemd.set_credential=a:b', 'systemd.set-credential=a:b',
+                   'rd.systemd.set_credential=a:b', 'systemd.set_credential_binary=a:Yg==']
+        kept = ['root=UUID=x', 'sysctl.kernel.panic_on_oops=1', 'ro', 'rhgb', 'quiet', 'rootflags=subvol=root', 'rd.luks.uuid=y',
                 'systemd.show_status=auto', 'initrd_extra=1', 'singleuser=0', 'apple_dcp.show_notch=1',
-                'foo="a b"', 'panicky=1']
+                'foo="a b"', 'breakfast=1', 'usb.break=1', 'rd.emergency_note=1', 'rd.luks=1', 'panicky=1', 'selinux=1', 'enforcing=1', 'apparmor=1',
+                'security=selinux', 'security=apparmor', 'mitigations=auto,nosmt',
+                'lsm=landlock,yama,bpf', 'lsm=landlock,yama,apparmor,bpf']
         for token in refused:
             self.assertIsNotNone(sb.refused(token, False), token)
+            if token not in ('panic=10', 'systemd.watchdog_sec=60', 'systemd.watchdog-sec=60'):
+                self.assertIsNotNone(sb.refused(token, True), token)
         for token in kept:
             self.assertIsNone(sb.refused(token, False), token)
         for token in ('panic=10', 'systemd.watchdog_sec=60'):
@@ -209,6 +227,43 @@ class CmdlineTests(TempCase):
         for token in ('systemd.debug_shell=1', 'init=/bin/sh', 'lockdown=none', 'efi=novamap',
                       'sysctl.kernel.kexec_load_disabled=0', 'iommu.passthrough=1'):
             self.assertIsNotNone(sb.refused(token, True), token)
+
+    def test_signed_cmdline_removes_policy_downgrades_even_in_lab(self):
+        fx = self.fixture()
+        (fx.root / 'etc/kernel/cmdline').write_text(
+            'root=UUID=x ro quiet security=apparmor iommu.strict=1 '
+            '"iommu.strict=0" selinux=0 '
+            'systemd.mask=x.service rd.systemd.setenv=X=Y '
+            'resume=UUID=x mitigations=off nokaslr foo="a b"\n')
+        for args in ((), ('--lab',)):
+            r = fx.run('cmdline', *args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout, 'root=UUID=x ro quiet security=apparmor '
+                                      'foo="a b" aurora.vendorfw=none lockdown=integrity' + SECURE + '\n')
+            self.assertGreaterEqual(r.stderr.count('removed'), 8)
+
+    def test_early_shell_options_never_reach_a_signed_line(self):
+        fx = self.fixture()
+        cmdline = fx.root / 'etc/kernel/cmdline'
+        want = 'root=UUID=x ro quiet aurora.vendorfw=none lockdown=integrity' + SECURE + '\n'
+        for text in ('systemd.break=pre-udev root=UUID=x ro quiet',
+                     'root=UUID=x ro quiet systemd.break=pre-mount',
+                     'root=UUID=x systemd.break systemd.break=pre-udev ro rd.systemd.break= quiet',
+                     'root=UUID=x ro "systemd.break=pre-udev" quiet "rd.emergency"',
+                     'break root=UUID=x ro break=premount quiet break=y rd.rescue',
+                     'root=UUID=x ro rd.cmdline=ask quiet systemd.set_credential=a:b'):
+            cmdline.write_text(text + '\n')
+            for args in ((), ('--lab',)):
+                with self.subTest(text=text, args=args):
+                    r = fx.run('cmdline', *args)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(r.stdout, want)
+                    self.assertIn('removed', r.stderr)
+            # uki build --cmdline-file, which the distributions' generators use.
+            with self.subTest(text=text, source='file'):
+                line, _ = sb.secure_cmdline(sb.System(str(fx.root)), {'LOCKDOWN': 'integrity'},
+                                            source=str(cmdline), vendorfw='none')
+                self.assertEqual(line + '\n', want)
 
     def test_verity_cannot_be_switched_off_or_weakened(self):
         for token in ('systemd.verity=0', 'systemd.verity=no', 'rd.systemd.verity=false', 'systemd.verity=off', 'systemd.verity=f', 'systemd.verity=F',
@@ -245,6 +300,28 @@ class CmdlineTests(TempCase):
                 self.assertEqual(result.stdout, '')
                 self.assertIn('secure-path command line', result.stderr)
 
+    def test_single_quote_parser_disagreement_refuses_before_signing(self):
+        fx = self.fixture()
+        cmdline = fx.root / 'etc/kernel/cmdline'
+        for token in ("'systemd.debug_shell=1'", "systemd.'debug_shell'=1",
+                      "systemd.debug_shell='1'", "systemd.'unit'=rescue.target",
+                      "'rd.break'", "lsm='landlock,yama,bpf'",
+                      "'--'", "ordinary='a b'"):
+            with self.subTest(token=token):
+                cmdline.write_text(f'root=UUID=x ro {token}\n')
+                for args in ((), ('--lab',)):
+                    result = fx.run('cmdline', *args)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(result.stdout, '')
+                    self.assertIn('ambiguous parameter quoting', result.stderr)
+        # The literal apostrophe is protected by normal double quotes and is
+        # retained by both parsers; unrelated ordinary double quotes still work.
+        cmdline.write_text('root=UUID=x ro name="O\'Brien" foo="a b" lsm=landlock,yama,bpf\n')
+        result = fx.run('cmdline')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('name="O\'Brien" foo="a b" lsm=landlock,yama,bpf', result.stdout)
+        self.assertTrue(result.stdout.rstrip().endswith('lockdown=integrity' + SECURE))
+
     def test_quoted_values_stay_one_token(self):
         self.assertEqual(sb.split_cmdline('a foo="x y" b\n'), ['a', 'foo="x y"', 'b'])
 
@@ -268,10 +345,37 @@ class CmdlineTests(TempCase):
         self.assertEqual(security(), [], 'Fedora keeps the kernel default')
         (fx.root / 'etc/selinux/config').unlink()
         self.assertEqual(security(), ['security=apparmor'])
-        for own in ('security=selinux', 'security=apparmor', 'lsm=landlock,yama,bpf'):
+        for own in ('security=selinux', 'security=apparmor'):
             with self.subTest(own=own):
                 cmdline.write_text(f'root=UUID=x ro {own}\n')
                 self.assertEqual(security(), [own])
+        for explicit in ('lsm=landlock,yama,bpf', 'lsm=landlock,yama,apparmor,bpf',
+                         'lsm=landlock,lockdown,yama,selinux,apparmor,ipe,bpf'):
+            with self.subTest(explicit=explicit):
+                cmdline.write_text(f'root=UUID=x ro {explicit} lockdown=none iommu.strict=0\n')
+                self.assertEqual(security(), [explicit])
+                for args in ((), ('--lab',)):
+                    result = fx.run('cmdline', *args)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(result.stdout.rstrip().endswith('lockdown=integrity' + SECURE))
+        for explicit in ('lsm=lockdown,yama,integrity,apparmor,bpf',
+                         'lsm=', 'lsm', 'lsm=landlock,,bpf', 'lsm=landlock,landlock',
+                         'lsm=landlock,yama,bpf,', 'lsm=landlock,YAMA,bpf',
+                         'lsm=landlock,yama,bpf lsm=landlock,yama,apparmor,bpf',
+                         'lsm=landlock,yama,bpf security=apparmor',
+                         'security=apparmor lsm=landlock,yama,bpf',
+                         'security=apparmor security=selinux',
+                         'lsm="landlock,yama,bpf"', '"lsm=landlock,yama,bpf"',
+                         '"lsm=lockdown,yama,integrity,apparmor,bpf"',
+                         'lsm="lockdown,yama,integrity,apparmor,bpf"', 'l"sm"=apparmor',
+                         'security=none', 'security=smack'):
+            with self.subTest(explicit=explicit):
+                cmdline.write_text(f'root=UUID=x ro {explicit}\n')
+                for args in ((), ('--lab',)):
+                    result = fx.run('cmdline', *args)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(result.stdout, '')
+                    self.assertIn('secure-path command line', result.stderr)
         cmdline.unlink()
         proc.write_text('BOOT_IMAGE=/vmlinuz-7.3.0 root=UUID=x ro quiet\n')
         self.assertEqual(security(), ['security=apparmor'], 'an update from a kernel that needed no option')
@@ -635,6 +739,30 @@ class UkiTests(TempCase):
         self.assertEqual(sb.verdict(str(fx.uki()), None), 'other-key')
         self.assertEqual([p.name for p in fx.uki().parent.iterdir()], [fx.uki().name])
         self.assertIn('sha256', r.stdout)
+
+    def test_nixos_explicit_lsm_cmdline_is_signed_without_policy_rewrite(self):
+        for names in ('landlock,yama,bpf', 'landlock,yama,apparmor,bpf'):
+            with self.subTest(names=names):
+                fx = Fixture(Path(self.tmp) / names)
+                fx.run('keys', 'create')
+                given = fx.base / 'nixos-cmdline'
+                given.write_text(f'loglevel=4 lsm={names} root=fstab iommu.strict=0 lockdown=none\n')
+                # --cmdline-file paths are resolved inside the synthetic root.
+                (fx.root / 'tmp').mkdir(exist_ok=True)
+                shutil.copyfile(given, fx.root / 'tmp/nixos-cmdline')
+                result = fx.run('uki', 'build', KVER, '--cmdline-file', '/tmp/nixos-cmdline')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = fx.calls('ukify')[-1]
+                self.assertEqual(args[args.index('--cmdline') + 1],
+                                 f'loglevel=4 lsm={names} root=fstab aurora.vendorfw=none lockdown=integrity' + SECURE)
+                self.assertTrue(fx.calls('sbsign'))
+                previous = fx.uki().read_bytes()
+                (fx.root / 'tmp/nixos-cmdline').write_text('root=fstab lsm=invalid\n')
+                nsign = len(fx.calls('sbsign'))
+                result = fx.run('uki', 'build', KVER, '--cmdline-file', '/tmp/nixos-cmdline')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(len(fx.calls('sbsign')), nsign)
+                self.assertEqual(fx.uki().read_bytes(), previous)
 
     def test_build_without_keys_is_unsigned_with_a_warning(self):
         fx = self.fixture(owner='aurora')

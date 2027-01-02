@@ -76,20 +76,33 @@ UEFI_KEYS = ('PK', 'KEK', 'db')
 # Command line tokens that open a shell, change what init runs, or weaken the
 # lockdown and signature checks. The secure path drops them. Kernel and systemd
 # treat '-' and '_' in parameter names alike, so names are compared with '_'.
-REFUSED_PREFIX = ('systemd.debug_shell', 'rd.systemd.debug_shell', 'rd.break', 'rd.shell')
+REFUSED_PREFIX = ('systemd.debug_shell', 'rd.systemd.debug_shell', 'rd.break', 'rd.shell',
+                  'systemd.run', 'rd.systemd.run', 'systemd.setenv', 'rd.systemd.setenv',
+                  'systemd.mask', 'rd.systemd.mask', 'systemd.wants', 'rd.systemd.wants')
 REFUSED_KEY = ('init', 'rdinit', 'systemd.unit', 'rd.systemd.unit', 'lockdown',
                'module.sig_enforce', 'efi', 'panic', 'systemd.watchdog_sec',
-               'sysctl.kernel.kexec_load_disabled', 'iommu.passthrough')
+               'sysctl.kernel.kexec_load_disabled', 'iommu.passthrough', 'iommu.strict',
+                'iommu', 'resume', 'resume_offset', 'nokaslr')
 # Set on every secure-path command line after lockdown=: only signed modules load
 # (also implied by lockdown), kexec is off for the whole boot (a kexec'd kernel would
-# not match the verified chain), and the IOMMU translates every DMA. Integrity checks
-# such as EAC Linux v2 ask for each of these explicitly.
+# not match the verified chain), the IOMMU translates every DMA and invalidates
+# mappings synchronously. Do not inherit a lazy-invalidation kernel default.
 SECURE_TOKENS = ('module.sig_enforce=1', 'sysctl.kernel.kexec_load_disabled=1',
-                 'iommu.passthrough=0')
+                 'iommu.passthrough=0', 'iommu.strict=1')
 SET_BY_SECURE_PATH = ('lockdown', 'module.sig_enforce', 'efi',
-                      'sysctl.kernel.kexec_load_disabled', 'iommu.passthrough')
-# Bare words that systemd reads as rescue.target or emergency.target.
-REFUSED_WORD = ('single', 'emergency', 'rescue', 's', 'S', '1', '-s', '-b')
+                      'sysctl.kernel.kexec_load_disabled', 'iommu.passthrough', 'iommu.strict')
+# Bare words that systemd reads as rescue.target or emergency.target. The rd. forms
+# apply in the initramfs.
+REFUSED_WORD = ('single', 'emergency', 'rescue', 's', 'S', '1', '-s', '-b',
+                'rd.emergency', 'rd.rescue')
+# These stop at a shell in the initramfs: systemd.break= (systemd 258 and later),
+# break= (mkinitcpio without systemd) and rd.cmdline=ask (dracut, which also takes more
+# options there). systemd.crash_shell starts one when PID 1 crashes. Credentials can
+# carry whole units. systemd reads these names with or without rd. in front.
+SHELL_KEY = ('systemd.break', 'rd.systemd.break', 'break', 'rd.cmdline',
+             'systemd.crash_shell', 'rd.systemd.crash_shell',
+             'systemd.set_credential', 'rd.systemd.set_credential',
+             'systemd.set_credential_binary', 'rd.systemd.set_credential_binary')
 LAB_KEYS = ('panic', 'systemd.watchdog_sec')
 # dm-verity: a hash on the signed command line (usrhash=, roothash=) only protects when
 # verification stays on and refuses corrupted blocks. Drop the switches that turn it off and
@@ -98,6 +111,14 @@ VERITY_SWITCH = ('systemd.verity', 'rd.systemd.verity')
 VERITY_OPTIONS = ('systemd.verity_', 'rd.systemd.verity_')
 VERITY_WEAK = ('ignore-corruption', 'ignore_corruption', 'ignore-zero-blocks', 'ignore_zero_blocks')
 OFF_WORDS = ('0', 'no', 'n', 'false', 'f', 'off')  # systemd parse_boolean()'s false words
+ON_WORDS = ('1', 'yes', 'y', 'true', 't', 'on')
+SECURITY_ENABLE_KEYS = ('selinux', 'enforcing', 'apparmor')
+# Shared Aurora distro kernel CONFIG_LSM; lockdown is independently installed
+# by CONFIG_SECURITY_LOCKDOWN_LSM_EARLY. Preserve a deliberate plain order but
+# never accept unknown names, duplicates or kernel/parser-dependent quoting.
+SAFE_LSM_NAMES = frozenset(('landlock', 'lockdown', 'yama', 'selinux', 'apparmor', 'ipe', 'bpf'))
+LSM_REFUSAL = 'specifies an invalid or unapproved explicit LSM list'
+SECURITY_SELECTION_REFUSAL = 'selects an unapproved security module'
 DROPPED_FROM_PROC = ('BOOT_IMAGE', 'initrd')
 
 
@@ -474,10 +495,50 @@ def split_cmdline(text):
 
 def refused(token, lab):
     """Why a token is dropped from the secure-path command line, or None."""
+    # A whole-token quote is removed by the kernel command-line parser.
+    # Refuse ambiguous key quoting rather than guessing how kernel and
+    # systemd will reconcile it; retain normal double-quoted values.
+    # Linux only recognizes double quotes here; systemd additionally removes
+    # single quotes (even in the middle of words). Refuse ambiguous spelling
+    # rather than authenticate one parser's interpretation and run another's.
+    # A literal apostrophe inside a double-quoted value is not a quote in either.
+    quoted = False
+    for ch in token:
+        if ch == '"':
+            quoted = not quoted
+        elif ch == "'" and not quoted:
+            return 'has ambiguous parameter quoting'
+    original = token
+    if token.startswith('"'):
+        if not token.endswith('"') or token.count('"') != 2:
+            return 'has ambiguous parameter quoting'
+        token = token[1:-1]
     if token in REFUSED_WORD:
         return 'starts a rescue or emergency shell'
-    key = token.split('=', 1)[0].replace('-', '_')
-    value = token.split('=', 1)[1] if '=' in token else ''
+    raw_key, _, value = token.partition('=')
+    if not raw_key or '"' in raw_key or any(c.isspace() for c in raw_key):
+        return 'has ambiguous parameter quoting'
+    key = raw_key.replace('-', '_')
+    # Systemd strips surrounding quotes, so compare the policy value without
+    # quotes. For security-sensitive values refuse irregular interior quotes.
+    if value.startswith('"') and value.endswith('"') and value.count('"') == 2:
+        value = value[1:-1]
+    if '"' in value and (key in SECURITY_ENABLE_KEYS or
+                         key in ('security', 'mitigations') or key in VERITY_SWITCH or
+                         key.startswith(VERITY_OPTIONS)):
+        return 'has ambiguous security parameter quoting'
+    if key == 'lsm':
+        names = value.split(',')
+        if original != 'lsm=' + value or not set(names) <= SAFE_LSM_NAMES or \
+                len(names) != len(set(names)):
+            return LSM_REFUSAL
+        return None
+    if key in SECURITY_ENABLE_KEYS and value.lower() not in ON_WORDS:
+        return 'can disable a secure-path protection'
+    if key == 'security' and value not in ('selinux', 'apparmor'):
+        return SECURITY_SELECTION_REFUSAL
+    if key == 'mitigations' and value not in ('auto', 'auto,nosmt'):
+        return 'can disable CPU mitigations'
     if key in VERITY_SWITCH and value.lower() in OFF_WORDS:
         return 'turns dm-verity off'
     if key.startswith(VERITY_OPTIONS) and key.endswith('_options') and \
@@ -490,7 +551,11 @@ def refused(token, lab):
     for p in REFUSED_PREFIX:
         if key == p or key.startswith(p):
             return 'opens a shell'
+    if key in SHELL_KEY:
+        return 'can open a shell or add units'
     if key in REFUSED_KEY:
+        if key in ('iommu', 'resume', 'resume_offset', 'nokaslr'):
+            return 'can weaken the verified boot policy'
         if key in SET_BY_SECURE_PATH:
             return 'is set by the secure path'
         if key in LAB_KEYS:
@@ -848,6 +913,7 @@ def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None, vendorfw=None
     if '\0' in text or text.count('"') % 2:
         raise Refusal('secure-path command line contains a NUL or an unclosed quote.')
     tokens, warnings = [], []
+    explicit_security = None
     for t in split_cmdline(text.replace('\n', ' ')):
         if t in ('--', '"--"'):
             raise Refusal('secure-path command line cannot include an init argument separator.')
@@ -862,8 +928,25 @@ def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None, vendorfw=None
             continue
         why = refused(t, lab)
         if why:
+            if why == LSM_REFUSAL:
+                raise Refusal('secure-path command line specifies an invalid or unapproved lsm= list. '
+                              'Review the complete LSM policy and ordering before signing; '
+                              'no automatic replacement will be made.')
+            if why == SECURITY_SELECTION_REFUSAL:
+                raise Refusal('secure-path command line specifies an unapproved security= module. '
+                              'Review the explicit security policy before signing; '
+                              'no automatic replacement will be made.')
+            if why.startswith('has ambiguous'):
+                raise Refusal('secure-path command line contains ambiguous parameter quoting; '
+                              'use an unquoted parameter name and a normally quoted value.')
             warnings.append(f"removed '{t}' from the secure-path command line: it {why}")
             continue
+        selection = t.strip('"').split('=', 1)[0]
+        if selection in ('lsm', 'security'):
+            if explicit_security is not None:
+                raise Refusal('secure-path command line contains multiple explicit LSM selections; '
+                              'use one lsm= or security= selection before signing.')
+            explicit_security = selection
         tokens.append(t)
     if source is None:
         check_installed_root(sysobj, cfg, tokens, origin, warnings)
