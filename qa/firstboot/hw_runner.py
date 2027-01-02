@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import os
 from pathlib import Path
@@ -412,11 +413,14 @@ printf 'dir=/var/lib/aurora-qa/%s\nuuid=%s\nopts=%s\nrelpath=var/lib/aurora-qa/%
     return out
 
 
-def _wait_return_to_production(host: str, prev_boot_id: str, expect_uname: str, *, timeout_sec: int = 420) -> dict:
+def _wait_return_to_production(host: str, prev_boot_id: str, expect_uname: str, *, timeout_sec: int = 420,
+                               before_poll: Callable[[], None] | None = None) -> dict:
     """Wait for the Mac to reboot into the one-shot QA guest and return to production OS."""
     deadline = time.monotonic() + timeout_sec
     saw_down = False
     while time.monotonic() < deadline:
+        if before_poll is not None:
+            before_poll()
         try:
             proc = _ssh(
                 host,
