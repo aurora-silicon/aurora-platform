@@ -82,6 +82,12 @@ class InitrdHookTests(unittest.TestCase):
         unit = (ROOT / 'systemd/aurora-initrd-root.service').read_text()
         self.assertIn('Before=dracut-initqueue.service', unit)
 
+    def test_apfs_stage_cleanup_unit_installed(self):
+        unit = (ROOT / 'systemd/aurora-apfs-stage-cleanup.service').read_text()
+        self.assertIn('After=sysroot.mount', unit)
+        self.assertIn('Before=initrd-switch-root.target', unit)
+        self.assertIn('ConditionPathIsMountPoint=/run/aurora-root/apfs-stage', unit)
+
 
 if __name__ == '__main__':
     unittest.main()

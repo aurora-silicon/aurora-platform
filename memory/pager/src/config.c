@@ -36,6 +36,8 @@ const char *pager_fs_kind_str(enum pager_fs_kind k)
 		return "xfs";
 	case FS_KIND_TMPFS:
 		return "tmpfs";
+	case FS_KIND_APFS:
+		return "apfs";
 	case FS_KIND_OTHER:
 		return "other";
 	default:
@@ -54,6 +56,8 @@ const char *pager_enc_kind_str(enum pager_enc_kind k)
 		return "dm-crypt";
 	case ENC_DM_INLINECRYPT:
 		return "dm-inlinecrypt";
+	case ENC_APFS_FILEVAULT:
+		return "apfs-filevault";
 	default:
 		return "unknown";
 	}

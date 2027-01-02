@@ -1,0 +1,10 @@
+[Unit]
+Description=Unmount the staged APFS root mount after sysroot is mounted
+DefaultDependencies=no
+After=sysroot.mount
+Before=initrd-switch-root.target
+ConditionPathIsMountPoint=/run/aurora-root/apfs-stage
+
+[Service]
+Type=oneshot
+ExecStart=umount /run/aurora-root/apfs-stage

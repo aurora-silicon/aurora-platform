@@ -575,6 +575,29 @@ static void test_encryption_detection(void)
 	assert(enc.encrypted == false);
 	assert(enc.kind == ENC_NONE);
 
+	/* Case 6: Native APFS FileVault encrypted volume */
+	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
+	snprintf(mi, sizeof(mi),
+		 "29 1 259:2 / %s rw,relatime - apfs /dev/aurora-test-nvme0n1p2 rw,volume_uuid=66666666-6666-4666-8666-666666666666,experiment\n",
+		 tmp);
+	write_file_str(p, mi);
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == true);
+	assert(enc.kind == ENC_APFS_FILEVAULT);
+	assert(pager_classify_fs_magic(0x41504653U) == FS_KIND_APFS);
+	assert(strcmp(pager_fs_kind_str(FS_KIND_APFS), "apfs") == 0);
+	assert(strcmp(pager_enc_kind_str(ENC_APFS_FILEVAULT), "apfs-filevault") == 0);
+
+	/* Case 7: Unencrypted APFS volume */
+	snprintf(p, sizeof(p), "%s/self/mountinfo", paths.proc_root);
+	snprintf(mi, sizeof(mi),
+		 "29 1 259:2 / %s rw,relatime - apfs /dev/aurora-test-nvme0n1p2 rw,volume_uuid=66666666-6666-4666-8666-666666666666\n",
+		 tmp);
+	write_file_str(p, mi);
+	assert(pager_detect_encryption(&paths, paths.swap_dir, &enc) == 0);
+	assert(enc.encrypted == false);
+	assert(enc.kind == ENC_NONE);
+
 	rm_rf_temp(tmp);
 }
 

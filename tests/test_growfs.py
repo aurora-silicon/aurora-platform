@@ -39,6 +39,9 @@ class GrowfsGateTests(unittest.TestCase):
         self.assertEqual(self.run_gate('btrfs', usage(0)), 1)
         self.assertEqual(self.run_gate('btrfs', usage(4096)), 1)
 
+    def test_skips_apfs_root(self):
+        self.assertEqual(self.run_gate('apfs', ''), 1)
+
     def test_leaves_what_it_cannot_measure_to_systemd_growfs(self):
         self.assertEqual(self.run_gate('ext4', ''), 0)
         self.assertEqual(self.run_gate('btrfs', 'ERROR: not a btrfs filesystem\n', btrfs_status=1), 0)

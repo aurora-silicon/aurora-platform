@@ -215,7 +215,7 @@ def failures():
 
 
 def encrypted():
-    return bool(re.search(r'(?m)^phase=(configured|rekeyed|finished)$',
+    return bool(re.search(r'(?m)^phase=(configured|rekeyed|finished|apfs-filevault)$',
                           read(SYSROOT / 'boot/omarchy/encrypt.state')))
 
 

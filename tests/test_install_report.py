@@ -89,6 +89,13 @@ class ReportTests(unittest.TestCase):
         self.assertNotRegex(json.dumps(report), 'SERIAL|secret|b8c198bd|e0389')
         self.assertEqual([path.name for path in self.r.STATE.iterdir()], ['install-report-done'])
 
+    def test_apfs_filevault_counts_as_encrypted(self):
+        (self.r.SYSROOT / 'boot/omarchy/encrypt.state').write_text(
+            'format=2\nphase=apfs-filevault\npartition=55555555-5555-4555-8555-555555555555\n'
+            'volume_uuid=66666666-6666-4666-8666-666666666666\n'
+        )
+        self.assertTrue(self.r.encrypted())
+
     def test_no_sends_and_asks_nothing(self):
         self.arm('no')
         self.assertTrue(self.step())

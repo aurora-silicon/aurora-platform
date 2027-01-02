@@ -641,7 +641,7 @@ def vendorfw_commit_and_publish(sysobj, cfg, binding, needs_pin, publish):
 
 
 def fstab_root(sysobj):
-    """Return (uuid, subvol, ro_rw) for the '/' row of /etc/fstab, or None if absent/unmatched."""
+    """Return root mount metadata for the '/' row of /etc/fstab, or None if absent/unmatched."""
     text = sysobj.read('/etc/fstab')
     if not text:
         return None
@@ -652,21 +652,40 @@ def fstab_root(sysobj):
         fields = line.split()
         if len(fields) < 4 or fields[1] != '/':
             continue
-        spec, opts = fields[0], fields[3]
-        if not spec.upper().startswith('UUID='):
+        spec, fstype, opts = fields[0], fields[2], fields[3]
+        upper = spec.upper()
+        if upper.startswith('UUID='):
+            spec_key = 'UUID'
+        elif upper.startswith('PARTUUID='):
+            spec_key = 'PARTUUID'
+        else:
             return None
-        root_uuid = spec.split('=', 1)[1].strip()
-        if not re.fullmatch(r'[0-9a-fA-F-]{8,36}', root_uuid):
+        root_id = spec.split('=', 1)[1].strip()
+        if not re.fullmatch(r'[0-9a-fA-F-]{8,36}', root_id):
             return None
         opt_list = [o for o in opts.split(',') if o]
         subvol = None
+        rootflags = []
         for o in opt_list:
             if o.startswith('subvol='):
                 v = o.split('=', 1)[1].lstrip('/')
                 if v:
                     subvol = v
+            elif fstype == 'apfs' and (
+                o.startswith(('volume_uuid=', 'volume=', 'vol='))
+                or o in ('experiment', 'own_keys')
+            ):
+                rootflags.append(o)
         ro_rw = 'ro' if 'ro' in opt_list else 'rw'
-        return root_uuid, subvol, ro_rw
+        return {
+            'spec': f'{spec_key}={root_id}',
+            'key': spec_key,
+            'id': root_id,
+            'fstype': fstype,
+            'subvol': subvol,
+            'rootflags': rootflags,
+            'ro_rw': ro_rw,
+        }
     return None
 
 
@@ -722,25 +741,36 @@ def grub_default_cmdline(sysobj, fstab_info):
     if r.returncode != 0:
         err = (r.stderr or '').strip() or f'exit {r.returncode}'
         raise Refusal(f'cannot read GRUB command-line defaults from {grub_default}: {err}.')
-    root_uuid, subvol, ro_rw = fstab_info
-    rootflags = [f'subvol={subvol}'] if subvol else []
+    spec = fstab_info['spec']
+    fstype = fstab_info['fstype']
+    subvol = fstab_info['subvol']
+    ro_rw = fstab_info['ro_rw']
+    rootflags = [f'subvol={subvol}'] if subvol else list(fstab_info['rootflags'])
     words = []
     for word in split_cmdline(r.stdout.replace('\n', ' ')):
         bare = word.strip('"')
         if bare.startswith('root=') or bare in ('ro', 'rw'):
             continue
+        if fstype == 'apfs' and bare.startswith('rootfstype='):
+            continue
         if bare.startswith('rootflags='):
             for flag in bare.split('=', 1)[1].split(','):
                 if not flag:
                     continue
-                if flag.startswith(('subvol=', 'subvolid=')) and subvol:
+                if flag.startswith(('subvol=', 'subvolid=')) and (subvol or fstype == 'apfs'):
+                    continue
+                if fstype == 'apfs' and flag.startswith(('volume_uuid=', 'volume=', 'vol=')) and any(
+                    rf.startswith(('volume_uuid=', 'volume=', 'vol=')) for rf in rootflags
+                ):
                     continue
                 if flag not in rootflags:
                     rootflags.append(flag)
             continue
         if word not in words:
             words.append(word)
-    parts = [f'root=UUID={root_uuid}', ro_rw]
+    parts = [f'root={spec}', ro_rw]
+    if fstype == 'apfs':
+        parts.append('rootfstype=apfs')
     if rootflags:
         parts.append('rootflags=' + ','.join(rootflags))
     parts.extend(words)
@@ -798,32 +828,38 @@ def check_installed_root(sysobj, cfg, tokens, origin, warnings):
     last_root = root_vals[-1] if root_vals else None
     fstab_info = fstab_root(sysobj)
     if fstab_info is not None:
-        inst_uuid = fstab_info[0]
+        inst_spec = fstab_info['spec']
+        inst_key = fstab_info['key']
+        inst_id = fstab_info['id']
         if last_root is None:
             raise Refusal(f'secure-path command line from {origin} has no root= argument '
-                          f'(installed /etc/fstab root is UUID={inst_uuid}; pass --cmdline-file to override).')
-        if last_root.upper().startswith('UUID='):
-            if last_root.split('=', 1)[1].lower() != inst_uuid.lower():
+                          f'(installed /etc/fstab root is {inst_spec}; pass --cmdline-file to override).')
+        if last_root.upper().startswith(inst_key + '='):
+            if last_root.split('=', 1)[1].lower() != inst_id.lower():
                 raise Refusal(f'secure-path command line from {origin} names root={last_root}, not the installed '
-                              f'/etc/fstab root UUID={inst_uuid} (pass --cmdline-file to override).')
+                              f'/etc/fstab root {inst_spec} (pass --cmdline-file to override).')
         else:
             got_dev = _dev_identity(sysobj, last_root)
-            want_dev = _dev_identity(sysobj, f'UUID={inst_uuid}')
+            want_dev = _dev_identity(sysobj, inst_spec)
             if got_dev is not None and want_dev is not None:
                 if got_dev != want_dev:
                     raise Refusal(f'secure-path command line from {origin} names root={last_root}, which resolves to '
-                                  f'a different device than the installed /etc/fstab root UUID={inst_uuid} '
+                                  f'a different device than the installed /etc/fstab root {inst_spec} '
                                   '(pass --cmdline-file to override).')
             else:
                 warnings.append(f'could not verify whether root={last_root} from {origin} matches '
-                                f'installed /etc/fstab root UUID={inst_uuid}')
+                                f'installed /etc/fstab root {inst_spec}')
     ids = read_install_ids(sysobj, cfg)
     img_uuid = ids.get('image_root_uuid')
     inst_id_uuid = ids.get('root_uuid')
-    if img_uuid and inst_id_uuid and img_uuid.lower() != inst_id_uuid.lower() and last_root is not None:
-        if last_root.upper().startswith('UUID=') and last_root.split('=', 1)[1].lower() == img_uuid.lower():
-            raise Refusal(f'secure-path command line from {origin} names image_root_uuid ({img_uuid}) from '
-                          f'install-ids instead of installed root_uuid ({inst_id_uuid}).')
+    if img_uuid and last_root is not None and last_root.upper().startswith('UUID='):
+        if last_root.split('=', 1)[1].lower() == img_uuid.lower():
+            if ids.get('root_fstype') == 'apfs' and ids.get('root_partuuid'):
+                raise Refusal(f'secure-path command line from {origin} names image_root_uuid ({img_uuid}) from '
+                              f'install-ids instead of installed APFS root PARTUUID={ids["root_partuuid"]}.')
+            if inst_id_uuid and img_uuid.lower() != inst_id_uuid.lower():
+                raise Refusal(f'secure-path command line from {origin} names image_root_uuid ({img_uuid}) from '
+                              f'install-ids instead of installed root_uuid ({inst_id_uuid}).')
 
 
 def secure_cmdline(sysobj, cfg, lab=False, source=None, init=None, vendorfw=None):

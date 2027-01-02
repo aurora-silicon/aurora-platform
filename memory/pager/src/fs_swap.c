@@ -42,6 +42,9 @@
 #ifndef TMPFS_MAGIC
 #define TMPFS_MAGIC 0x01021994U
 #endif
+#ifndef APFS_SUPER_MAGIC
+#define APFS_SUPER_MAGIC 0x41504653U
+#endif
 
 #ifndef FS_COMPR_FL
 #define FS_COMPR_FL 0x00000004U
@@ -93,6 +96,8 @@ enum pager_fs_kind pager_classify_fs_magic(unsigned long magic)
 		return FS_KIND_XFS;
 	case TMPFS_MAGIC:
 		return FS_KIND_TMPFS;
+	case APFS_SUPER_MAGIC:
+		return FS_KIND_APFS;
 	default:
 		return FS_KIND_OTHER;
 	}
@@ -952,10 +957,27 @@ static bool dev_majmin_is_encrypted(const struct pager_paths *paths,
 	return false;
 }
 
+static bool mount_opt_has(const char *opts, const char *needle)
+{
+	size_t nlen = strlen(needle);
+	const char *p = opts;
+	while (*p) {
+		const char *comma = strchr(p, ',');
+		size_t tok_len = comma ? (size_t)(comma - p) : strlen(p);
+		if (tok_len == nlen && strncmp(p, needle, nlen) == 0)
+			return true;
+		if (!comma)
+			break;
+		p = comma + 1;
+	}
+	return false;
+}
+
 static bool lookup_mount_source(const struct pager_paths *paths,
 				const char *target_path,
 				char *source_out, size_t source_sz,
 				char *fstype_out, size_t fstype_sz,
+				char *super_opts_out, size_t super_opts_sz,
 				unsigned int *maj_out, unsigned int *min_out)
 {
 	char mi_path[PAGER_PATH_MAX + 32];
@@ -1008,14 +1030,18 @@ static bool lookup_mount_source(const struct pager_paths *paths,
 		char *sep = strstr(line, " - ");
 		if (!sep)
 			continue;
-		char fstype[64], src[PAGER_PATH_MAX];
-		if (sscanf(sep + 3, "%63s %511s", fstype, src) != 2)
+		char fstype[64], src[PAGER_PATH_MAX], sopts[PAGER_PATH_MAX];
+		sopts[0] = '\0';
+		int n = sscanf(sep + 3, "%63s %511s %511s", fstype, src, sopts);
+		if (n < 2)
 			continue;
 
 		best_len = mlen;
 		found = true;
 		snprintf(source_out, source_sz, "%s", src);
 		snprintf(fstype_out, fstype_sz, "%s", fstype);
+		if (super_opts_out && super_opts_sz > 0)
+			snprintf(super_opts_out, super_opts_sz, "%s", sopts);
 		*maj_out = maj;
 		*min_out = min;
 	}
@@ -1101,16 +1127,34 @@ int pager_detect_encryption(const struct pager_paths *paths,
 
 	char src[PAGER_PATH_MAX];
 	char fstype[64];
+	char super_opts[PAGER_PATH_MAX];
 	unsigned int mount_maj = 0, mount_min = 0;
 
 	if (!lookup_mount_source(paths, swap_dir, src, sizeof(src),
 				 fstype, sizeof(fstype),
+				 super_opts, sizeof(super_opts),
 				 &mount_maj, &mount_min)) {
 		snprintf(out->detail, sizeof(out->detail), "mountinfo lookup failed");
 		return -ENOENT;
 	}
 
 	snprintf(out->mount_source, sizeof(out->mount_source), "%s", src);
+
+	/*
+	 * Native APFS FileVault encryption is per-volume at the filesystem
+	 * layer rather than block-layer dm-crypt. apfs_show_options() emits
+	 * "experiment" (and/or "own_keys") on writable encrypted volumes.
+	 */
+	if (strcmp(fstype, "apfs") == 0 &&
+	    (mount_opt_has(super_opts, "experiment") ||
+	     mount_opt_has(super_opts, "own_keys"))) {
+		out->kind = ENC_APFS_FILEVAULT;
+		out->encrypted = true;
+		snprintf(out->detail, sizeof(out->detail),
+			 "%.64s (%u:%u) backed by apfs-filevault",
+			 src, mount_maj, mount_min);
+		return 0;
+	}
 
 	unsigned int blk_maj = mount_maj;
 	unsigned int blk_min = mount_min;

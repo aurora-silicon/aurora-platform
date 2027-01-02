@@ -359,18 +359,34 @@ prepare() {
   set -E
   trap 'printf "Aurora setup: a setup step failed (status %s): %s\n" "$?" "$BASH_COMMAND" | tee "$error_file" >&2; note_failure' ERR
   trap 'cleanup_seal_secret; unset password confirmation; stty echo 2>/dev/null || true' EXIT
-  [[ -f /usr/lib/aurora/image-format && $(</usr/lib/aurora/image-format) == aurora-btrfs-v1 ]] ||
+  local root_format=''
+  local root_format_file=${AURORA_ROOT_FORMAT:-/etc/aurora/root-format}
+  local image_format_file=${AURORA_IMAGE_FORMAT:-/usr/lib/aurora/image-format}
+  if [[ -f $root_format_file && ! -L $root_format_file ]]; then
+    root_format=$(<"$root_format_file")
+  elif [[ -f $image_format_file && ! -L $image_format_file ]]; then
+    root_format=$(<"$image_format_file")
+  fi
+  [[ $root_format == aurora-btrfs-v1 || $root_format == aurora-apfs-v1 ]] ||
     fail 'This installation is not an Aurora image'
   local tool
-  for tool in "$@" getent findmnt btrfs visudo cryptsetup python3 cut sync; do
+  local -a required_tools=("$@" getent findmnt visudo python3 cut sync)
+  if [[ $root_format == aurora-btrfs-v1 ]]; then
+    required_tools+=(btrfs cryptsetup)
+  fi
+  for tool in "${required_tools[@]}"; do
     command -v "$tool" >/dev/null || fail "Required setup command is missing: $tool"
   done
   [[ ! -e /run/omarchy-mac-encrypt.failed ]] || fail "Root preparation failed: $(</run/omarchy-mac-encrypt.failed)"
   install -d -m 0700 "$state"
   label "$state"
   arm_install_report
-  [[ $(findmnt -nro FSTYPE /) == btrfs ]] || fail 'This image requires a Btrfs root'
-  btrfs filesystem resize max / >/dev/null
+  if [[ $root_format == aurora-apfs-v1 ]]; then
+    [[ $(findmnt -nro FSTYPE /) == apfs ]] || fail 'This image requires an APFS root'
+  else
+    [[ $(findmnt -nro FSTYPE /) == btrfs ]] || fail 'This image requires a Btrfs root'
+    btrfs filesystem resize max / >/dev/null
+  fi
 }
 
 # Read data, never source instructions, from the durable encryption journal.
@@ -382,13 +398,14 @@ boot_key=$boot_dir/omarchy/luks-key
 # temporary key's keyslot, so with any surviving copy of that key it opens
 # the disk even after the keyslot itself is gone.
 header_backup=$boot_dir/omarchy/luks-header-before-recovery.bin
-phase='' partition='' uuid='' device=''
+phase='' partition='' uuid='' volume_uuid='' device=''
 # The recovery key, as FileVault makes one: shown once (aurora-recovery-key),
 # kept here root-only inside the encrypted root until the owner has seen it.
 recovery_key=$state/recovery-key
 recovery_shown=$state/recovery-key-shown
 read_journal() {
   local key value format=''
+  phase='' partition='' uuid='' volume_uuid='' device=''
   [[ -f $journal && ! -L $journal ]] || fail 'Root preparation journal is missing'
   while IFS='=' read -r key value; do
     case $key in
@@ -396,8 +413,16 @@ read_journal() {
       phase) phase=$value ;;
       partition) partition=$value ;;
       luks_uuid) uuid=$value ;;
+      volume_uuid) volume_uuid=$value ;;
     esac
   done < "$journal"
+  if [[ $format == 2 && $phase == apfs-filevault ]]; then
+    [[ $partition =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ &&
+       $volume_uuid =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] ||
+      fail 'Encrypted APFS root identity is invalid'
+    device=/dev/disk/by-partuuid/$partition
+    return 0
+  fi
   [[ $format == 1 ]] || fail 'Root preparation journal has an unsupported format'
   case $phase in
     declined) ;;
@@ -412,9 +437,10 @@ read_journal() {
 }
 
 # The disk still opens with the temporary key until the owner's password has
-# replaced it.
+# replaced it. Native APFS FileVault volumes already use the passphrase chosen
+# during installation.
 disk_needs_password() {
-  [[ $phase != declined ]] || return 1
+  [[ $phase != declined && $phase != apfs-filevault ]] || return 1
   [[ $phase != finished || -e $state/luks-key || -e $boot_key ]]
 }
 
@@ -1336,7 +1362,7 @@ rekey_from_owner_password() {
   fi
   enable_recovery_key_handoff "$user"
   unset password
-  if [[ $phase != declined ]] && ! disk_needs_password && ! disk_rekeyed; then
+  if [[ $phase != declined && $phase != apfs-filevault ]] && ! disk_needs_password && ! disk_rekeyed; then
     printf 'rekeyed\n' > "$state/disk-rekeyed.new" || fail 'Writing rekeyed marker failed'
     sync "$state/disk-rekeyed.new" || fail 'Syncing rekeyed marker failed'
     mv -f "$state/disk-rekeyed.new" "$state/disk-rekeyed" || fail 'Installing rekeyed marker failed'
@@ -1464,7 +1490,7 @@ setup_text() {
   # After a desktop setup protected the disk, the account password is free.
   read_journal
   local seal=0
-  if [[ ! -e $state/desktop && $phase != declined ]]; then
+  if [[ ! -e $state/desktop && $phase != declined && $phase != apfs-filevault ]]; then
     if disk_sealed && ! disk_needs_password && disk_rekeyed; then
       verify_sealed_password "$password"
     elif disk_sealed; then
@@ -1766,7 +1792,7 @@ if [[ $mode == preprovisioned ]]; then
   # retry loop; when a password is needed, prefer PAM hooks on a graphical
   # desktop.
   pre_phase=$(setting "$journal" phase 2>/dev/null || true)
-  if [[ -n $pre_phase && $pre_phase != declined ]] &&
+  if [[ -n $pre_phase && $pre_phase != declined && $pre_phase != apfs-filevault ]] &&
      [[ $pre_phase != finished || -e $state/luks-key || -e $boot_key ]]; then
     pre_target=$(systemctl show --property=Id --value default.target 2>/dev/null || true)
     if ! text_requested && [[ $pre_target == graphical.target ]] &&
