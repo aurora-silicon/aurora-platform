@@ -245,6 +245,8 @@ signed `https://aurorasilicon.org/attestation/sep-csr/1` SHA-384 CoRIM
   are never evicted before their monotonic deadline) and accepts either the
   flat wire schema or a direct `aurora-attest-collect --sep-csr --include-blobs`
   `sep_csr` envelope.
+  Behind a Unix socket `REMOTE_ADDR` is usually empty, so all clients then
+  share one per-peer limit.
 
 A release directory holds `manifest.json`, `publisher.pem`, `release.cbor`,
 optional `stage1.macho`, and optional `stage1_pins.json` (`expected_coih`,
