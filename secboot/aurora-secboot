@@ -9,6 +9,7 @@ See secboot/README.md.
 """
 import argparse
 import base64
+import ctypes
 import errno
 import fcntl
 import glob
@@ -17,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import resource
 import shutil
 import stat
 import struct
@@ -107,6 +109,69 @@ class Refusal(Exception):
 
 def warn(msg):
     print(f'aurora-secboot: {msg}', file=sys.stderr)
+
+
+_PR_GET_DUMPABLE = 3
+_PR_SET_DUMPABLE = 4
+_COREDUMP_FILTER_PATH = '/proc/self/coredump_filter'
+
+
+def _harden_process_no_coredump():
+    """Disable core dumps and process dumpability before handling any private key.
+
+    Sets three layers in order:
+      1. /proc/self/coredump_filter = 0x0 (written before PR_SET_DUMPABLE=0, which
+         makes /proc/self/* root-owned): inherited across fork() and execve(), so
+         vma_dump_size() omits all anonymous, stack, heap, and file-backed VMAs
+         even for exec'd child tools (openssl, sbsign) under custom pipe handlers.
+         If /proc/self/coredump_filter is absent (no /proc) it is skipped; if it
+         is unwritable (read-only /proc or an unprivileged process that already has
+         PR_SET_DUMPABLE=0) we warn instead of blocking updates, because layers 2
+         and 3 below still disable core dumps.
+      2. RLIMIT_CORE = (0, 0): inherited across execve(), stopping file core dumps
+         in kernel and instructing systemd-coredump (%c=0) not to store a core.
+      3. prctl(PR_SET_DUMPABLE, 0): aborts all core dumps in kernel (coredump_skip())
+         and blocks non-root ptrace /proc/<pid>/mem access for aurora-secboot itself
+         (including all in-process stage2.key operations).
+    """
+    try:
+        with open(_COREDUMP_FILTER_PATH, 'r', encoding='ascii') as f:
+            cur_filter = int(f.read().strip(), 16)
+    except FileNotFoundError:
+        cur_filter = 0
+    except (OSError, ValueError) as e:
+        warn(f'could not read {_COREDUMP_FILTER_PATH} ({e}); relying on RLIMIT_CORE=0 and PR_SET_DUMPABLE=0')
+        cur_filter = 0
+    if cur_filter != 0:
+        try:
+            with open(_COREDUMP_FILTER_PATH, 'w', encoding='ascii') as f:
+                f.write('0x0\n')
+        except OSError as e:
+            warn(f'could not clear {_COREDUMP_FILTER_PATH} ({e}); relying on RLIMIT_CORE=0 and '
+                 'PR_SET_DUMPABLE=0 (run "echo 0x0 > /proc/self/coredump_filter" in a writable /proc '
+                 'environment if using a custom core_pattern pipe handler)')
+
+    try:
+        if resource.getrlimit(resource.RLIMIT_CORE) != (0, 0):
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (OSError, ValueError) as e:
+        raise Refusal(f'cannot set RLIMIT_CORE=0 before handling private keys: {e}.') from e
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        libc.prctl.restype = ctypes.c_int
+        cur_dump = libc.prctl(_PR_GET_DUMPABLE, 0, 0, 0, 0)
+        if cur_dump != 0:
+            if libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err))
+            if libc.prctl(_PR_GET_DUMPABLE, 0, 0, 0, 0) != 0:
+                raise Refusal('PR_SET_DUMPABLE=0 did not take effect.')
+    except Refusal:
+        raise
+    except (OSError, AttributeError) as e:
+        raise Refusal(f'cannot set PR_SET_DUMPABLE=0 before handling private keys: {e}.') from e
 
 
 # --- paths and configuration ----------------------------------------------------------------------
@@ -1015,6 +1080,7 @@ def cmd_keys_create(sysobj, cfg, args):
     if cfg['KEY_OWNER'] == 'aurora':
         raise Refusal('KEY_OWNER=aurora keeps no private key on this machine; '
                       'set KEY_OWNER=owner or both in /etc/aurora/secboot.conf to make owner keys.')
+    _harden_process_no_coredump()
     _check_firstboot_disk_key_retired(sysobj)
     kd = sysobj.key_dir(cfg)
     present = [f for k in UEFI_KEYS for f in (k + '.key', k + '.crt') if os.path.exists(os.path.join(kd, f))]
@@ -1143,6 +1209,7 @@ def cmd_keys_adopt(sysobj, cfg, args):
         else:
             print(f'nothing to adopt: no {key}')
         return 0
+    _harden_process_no_coredump()
     with open(key, 'rb') as f:
         seed = f.read()
     try:
@@ -1295,6 +1362,8 @@ def cmd_uki_build(sysobj, cfg, args):
     if not sign and not args.no_sign:
         warn(f'no db.key in {kd}: the UKI is left unsigned' +
              (' (KEY_OWNER=aurora: Aurora signs what it ships)' if cfg['KEY_OWNER'] == 'aurora' else ''))
+    if sign:
+        _harden_process_no_coredump()
     ukify = tool('ukify', 'systemd-ukify')
     sbsign = tool('sbsign', 'sbsigntools') if sign else None
     base = '.' + os.path.basename(out)
@@ -1738,6 +1807,8 @@ def trailer_key_id(data):
 def stage2_key(sysobj, cfg):
     kd = sysobj.key_dir(cfg)
     key, pub = os.path.join(kd, 'stage2.key'), os.path.join(kd, 'stage2.pub')
+    if os.path.lexists(key):
+        _harden_process_no_coredump()
     seed = open(key, 'rb').read() if os.path.exists(key) else None
     pubb = open(pub, 'rb').read() if os.path.exists(pub) else None
     if pubb is not None and len(pubb) != 32:
@@ -2002,6 +2073,7 @@ def aura_signer(sysobj, args):
 
 def sign_stage2_bytes(sysobj, cfg, args, data, key, secver):
     """data with its aura image trailer replaced by one from key (aura's sign-image format)."""
+    _harden_process_no_coredump()
     strict = getattr(args, 'require_payloads', False)
     t = read_trailer(data)
     if strict:

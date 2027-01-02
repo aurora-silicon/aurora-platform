@@ -668,6 +668,117 @@ class CustodyHardeningTests(TempCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertTrue((fx.keys / 'db.key').exists())
 
+    def test_coredump_hardening_in_parent_before_key_read_and_in_key_children(self):
+        fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        seed = os.urandom(32)
+        self.handoff(fx, seed)
+
+        # 1) Prove aurora-secboot sets RLIMIT_CORE=(0,0), PR_SET_DUMPABLE=0, and
+        #    /proc/self/coredump_filter=0 BEFORE opening/reading stage2.key.
+        probe_out = fx.base / 'parent_probe.json'
+        probe_code = f'''
+import builtins, ctypes, importlib.machinery, importlib.util, json, os, resource, sys
+loader = importlib.machinery.SourceFileLoader('aurora_secboot', {str(CLI)!r})
+spec = importlib.util.spec_from_loader('aurora_secboot', loader)
+sb = importlib.util.module_from_spec(spec)
+loader.exec_module(sb)
+orig_open = builtins.open
+orig_os_open = os.open
+seen = []
+def record(path):
+    if isinstance(path, (str, bytes)) and str(path).endswith('.key'):
+        libc = ctypes.CDLL(None, use_errno=True)
+        with orig_open('/proc/self/coredump_filter') as cf:
+            filt = int(cf.read().strip(), 16)
+        seen.append({{
+            'path': str(path),
+            'rlimit_core': list(resource.getrlimit(resource.RLIMIT_CORE)),
+            'dumpable': libc.prctl(3, 0, 0, 0, 0),
+            'coredump_filter': filt,
+        }})
+def wrapped_open(path, *a, **kw):
+    record(path)
+    return orig_open(path, *a, **kw)
+def wrapped_os_open(path, *a, **kw):
+    record(path)
+    return orig_os_open(path, *a, **kw)
+builtins.open = wrapped_open
+os.open = wrapped_os_open
+rc = sb.main(['--root', {str(fx.root)!r}, 'keys', 'adopt'])
+with orig_open({str(probe_out)!r}, 'w') as out:
+    out.write(json.dumps({{'rc': rc, 'seen': seen}}))
+sys.exit(rc)
+'''
+        r_probe = subprocess.run([sys.executable, '-c', probe_code], env=fx.env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(r_probe.returncode, 0, r_probe.stderr)
+        data = json.loads(probe_out.read_text())
+        self.assertTrue(data['seen'], 'expected stage2.key open to be intercepted')
+        for entry in data['seen']:
+            self.assertEqual(entry['rlimit_core'], [0, 0])
+            self.assertEqual(entry['dumpable'], 0)
+            self.assertEqual(entry['coredump_filter'], 0)
+
+        # 2) Prove child processes that handle private keys (openssl, sbsign) inherit
+        #    RLIMIT_CORE=(0, 0) and /proc/self/coredump_filter=0 across execve().
+        child_log = fx.base / 'child_hardening.jsonl'
+        for tool_name in ('openssl', 'sbsign'):
+            tool_path = fx.bin / tool_name
+            orig_body = tool_path.read_text()
+            inject = (
+                "import json as _j, resource as _r\n"
+                f"open({str(child_log)!r}, 'a').write(_j.dumps({{"
+                f"'tool': {tool_name!r}, "
+                "'rlimit_core': list(_r.getrlimit(_r.RLIMIT_CORE)), "
+                "'coredump_filter': int(open('/proc/self/coredump_filter').read().strip(), 16)"
+                "}) + '\\n')\n"
+            )
+            first_nl = orig_body.index('\n') + 1
+            tool_path.write_text(orig_body[:first_nl] + inject + orig_body[first_nl:])
+            tool_path.chmod(0o755)
+
+        self.assertEqual(fx.run('keys', 'create').returncode, 0)
+        self.assertEqual(fx.run('uki', 'build', KVER).returncode, 0)
+        records = [json.loads(line) for line in child_log.read_text().splitlines() if line.strip()]
+        tools_seen = {rec['tool'] for rec in records}
+        self.assertEqual(tools_seen, {'openssl', 'sbsign'})
+        for rec in records:
+            self.assertEqual(rec['rlimit_core'], [0, 0], rec)
+            self.assertEqual(rec['coredump_filter'], 0, rec)
+
+    def test_coredump_filter_unwritable_warns_and_still_hardens_rlimit_and_dumpable(self):
+        # In containers or read-only /proc (or when PR_SET_DUMPABLE=0 was already set
+        # by a non-root caller), failing to write /proc/self/coredump_filter must warn
+        # rather than fail an update, while still enforcing RLIMIT_CORE=0 and PR_SET_DUMPABLE=0.
+        probe_code = f'''
+import builtins, ctypes, errno, importlib.machinery, importlib.util, io, json, resource, sys
+loader = importlib.machinery.SourceFileLoader('aurora_secboot', {str(CLI)!r})
+spec = importlib.util.spec_from_loader('aurora_secboot', loader)
+sb = importlib.util.module_from_spec(spec)
+loader.exec_module(sb)
+orig_open = builtins.open
+def fake_open(path, mode='r', *a, **kw):
+    if path == sb._COREDUMP_FILTER_PATH:
+        if 'w' in mode:
+            raise PermissionError(errno.EACCES, 'Permission denied', path)
+        return io.StringIO('00000033\\n')
+    return orig_open(path, mode, *a, **kw)
+builtins.open = fake_open
+sb._harden_process_no_coredump()
+libc = ctypes.CDLL(None, use_errno=True)
+print(json.dumps({{
+    'rlimit_core': list(resource.getrlimit(resource.RLIMIT_CORE)),
+    'dumpable': libc.prctl(3, 0, 0, 0, 0),
+}}))
+'''
+        r = subprocess.run([sys.executable, '-c', probe_code],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('could not clear /proc/self/coredump_filter', r.stderr)
+        res = json.loads(r.stdout)
+        self.assertEqual(res['rlimit_core'], [0, 0])
+        self.assertEqual(res['dumpable'], 0)
+
 
 class UkiTests(TempCase):
     def test_build_signs_with_the_db_key(self):
@@ -2937,6 +3048,7 @@ class InstallTests(unittest.TestCase):
     def test_adopt_unit(self):
         unit = (ROOT / 'secboot/aurora-secboot-adopt.service').read_text()
         self.assertIn('ConditionPathExists=|/boot/efi/aurora/secboot/stage2.key', unit)
+        self.assertIn('LimitCORE=0', unit)
         self.assertIn('ExecStart=/usr/bin/aurora-secboot keys adopt', unit)
         self.assertIn('Type=oneshot', unit)
 
