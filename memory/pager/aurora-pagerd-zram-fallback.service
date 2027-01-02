@@ -1,0 +1,23 @@
+[Unit]
+Description=Fallback zram swap when aurora-pagerd is disabled or failed
+Documentation=https://github.com/aurora-silicon/aurora-platform/blob/main/memory/pager/README.md
+After=local-fs.target swap.target aurora-pagerd.service
+Wants=modprobe@zram.service
+After=modprobe@zram.service
+DefaultDependencies=yes
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/aurora-pagerd ensure-fallback
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_SYS_RESOURCE CAP_MKNOD

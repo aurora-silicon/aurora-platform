@@ -8,11 +8,14 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 static int read_small_file(const char *path, char *buf, size_t bufsz)
@@ -219,76 +222,204 @@ int pager_read_zswap(const struct pager_paths *paths,
 	return (out->sysfs_present || out->debugfs_present) ? 0 : -ENOENT;
 }
 
-static bool parse_managed_index(const char *path, const char *swap_dir, int *idx_out)
+static bool parse_managed_index_in_dir(const char *path, const char *dir, int *idx_out)
 {
-	if (swap_dir && swap_dir[0] != '\0') {
-		size_t dlen = strlen(swap_dir);
-		while (dlen > 1 && swap_dir[dlen - 1] == '/')
-			dlen--;
-		if (strncmp(path, swap_dir, dlen) == 0 && path[dlen] == '/') {
-			const char *base = path + dlen + 1;
-			if (strncmp(base, "swapfile", 8) == 0 &&
-			    isdigit((unsigned char)base[8])) {
-				char *end = NULL;
-				long v = strtol(base + 8, &end, 10);
-				if (end && *end == '\0' && v >= 0 && v < PAGER_MAX_SWAPFILES) {
-					*idx_out = (int)v;
-					return true;
-				}
+	if (!dir || dir[0] == '\0')
+		return false;
+	size_t dlen = strlen(dir);
+	while (dlen > 1 && dir[dlen - 1] == '/')
+		dlen--;
+	if (strncmp(path, dir, dlen) == 0 && path[dlen] == '/') {
+		const char *base = path + dlen + 1;
+		if (strncmp(base, "swapfile", 8) == 0 &&
+		    isdigit((unsigned char)base[8]) &&
+		    !(base[8] == '0' && base[9] != '\0')) {
+			char *end = NULL;
+			long v = strtol(base + 8, &end, 10);
+			if (end && *end == '\0' && v >= 0 && v < PAGER_MAX_SWAPFILES) {
+				*idx_out = (int)v;
+				return true;
 			}
-		}
-	}
-
-	/* Ephemeral dm-crypt managed swap device: /dev/mapper/aurora-swap<N> */
-	const char *dm_prefix = "/dev/mapper/aurora-swap";
-	size_t plen = strlen(dm_prefix);
-	if (strncmp(path, dm_prefix, plen) == 0 && isdigit((unsigned char)path[plen])) {
-		char *end = NULL;
-		long v = strtol(path + plen, &end, 10);
-		if (end && *end == '\0' && v >= 0 && v < PAGER_MAX_SWAPFILES) {
-			*idx_out = (int)v;
-			return true;
 		}
 	}
 	return false;
 }
 
-/*
- * /dev/mapper/<name> is a symlink to /dev/dm-<K>, and /proc/swaps shows the
- * target.  When aurora-pagerd runs inside a systemd mount namespace
- * (PrivateTmp/ProtectHome/etc.), stopping the old PID detaches its /dev
- * vfsmount so the kernel formats the active swap path as /dm-<K> instead of
- * /dev/dm-<K>.  Put the mapper name back for the pager's own mappings.  The
- * daemon deactivates and unlinks what matches, so only its exact names do.
- */
-static void resolve_managed_dm_path(const struct pager_paths *paths,
-				    char *path, size_t path_sz)
+static bool parse_managed_index(const char *path, const char *swap_dir, int *idx_out)
 {
-	char p[2 * PAGER_PATH_MAX + 32], name[PAGER_NAME_MAX], own[PAGER_NAME_MAX];
-	const char *dev = NULL;
-
-	if (strncmp(path, "/dev/dm-", 8) == 0)
-		dev = path + strlen("/dev/");
-	else if (strncmp(path, "/dm-", 4) == 0)
-		dev = path + 1;
-	if (!dev || !isdigit((unsigned char)dev[3]) || strchr(dev, '/'))
-		return;
-	snprintf(p, sizeof(p), "%s/class/block/%s/dm/name", paths->sys_root, dev);
-	/* Not read_small_file(): it trims spaces, which a mapping name may have. */
-	FILE *fp = fopen(p, "re");
-	if (!fp)
-		return;
-	size_t len = fread(name, 1, sizeof(name) - 1, fp);
-	fclose(fp);
-	name[len] = '\0';
-
-	for (int i = 0; i < PAGER_MAX_SWAPFILES; i++) {
-		snprintf(own, sizeof(own), "aurora-swap%d\n", i);
-		if (strcmp(name, own) == 0) {
-			snprintf(path, path_sz, "/dev/mapper/aurora-swap%d", i);
-			return;
-		}
+	if (swap_dir && swap_dir[0] != '\0') {
+		if (parse_managed_index_in_dir(path, swap_dir, idx_out))
+			return true;
+		char resolved[PAGER_PATH_MAX];
+		if (pager_resolve_swap_dir(swap_dir, resolved, sizeof(resolved)) &&
+		    strcmp(resolved, swap_dir) != 0 &&
+		    parse_managed_index_in_dir(path, resolved, idx_out))
+			return true;
 	}
+	return false;
+}
+
+static bool find_swap_dir_mountpoint(const struct pager_paths *paths,
+				     const char *swap_dir,
+				     char *mp_out,
+				     size_t mp_sz)
+{
+	if (!paths || !swap_dir || swap_dir[0] != '/')
+		return false;
+
+	char mi_path[PAGER_PATH_MAX + 32];
+	snprintf(mi_path, sizeof(mi_path), "%s/self/mountinfo", paths->proc_root);
+	FILE *fp = fopen(mi_path, "re");
+	if (fp) {
+		char resolved[PATH_MAX];
+		bool have_resolved = (realpath(swap_dir, resolved) != NULL);
+		size_t best_len = 0;
+		bool found = false;
+		char line[2048];
+
+		while (fgets(line, sizeof(line), fp)) {
+			unsigned int mid = 0, pid = 0, maj = 0, min = 0;
+			char root[PAGER_PATH_MAX], mp[PAGER_PATH_MAX];
+			if (sscanf(line, "%u %u %u:%u %511s %511s",
+				   &mid, &pid, &maj, &min, root, mp) != 6)
+				continue;
+			pager_unescape_proc_path(mp);
+			size_t mlen = strlen(mp);
+			bool match = false;
+			if (strcmp(mp, "/") == 0) {
+				match = true;
+			} else {
+				if (strncmp(swap_dir, mp, mlen) == 0 &&
+				    (swap_dir[mlen] == '\0' || swap_dir[mlen] == '/'))
+					match = true;
+				else if (have_resolved &&
+					 strncmp(resolved, mp, mlen) == 0 &&
+					 (resolved[mlen] == '\0' || resolved[mlen] == '/'))
+					match = true;
+			}
+			if (!match || mlen < best_len)
+				continue;
+			best_len = mlen;
+			found = true;
+			snprintf(mp_out, mp_sz, "%s", mp);
+		}
+		fclose(fp);
+		if (found)
+			return strcmp(mp_out, "/") != 0;
+	}
+
+	/* Fallback: walk up parents until st_dev changes. */
+	char cur[PAGER_PATH_MAX];
+	snprintf(cur, sizeof(cur), "%s", swap_dir);
+	struct stat cur_st;
+	while (stat(cur, &cur_st) != 0) {
+		char *slash = strrchr(cur, '/');
+		if (!slash || slash == cur)
+			return false;
+		*slash = '\0';
+	}
+	while (strcmp(cur, "/") != 0) {
+		char parent[PAGER_PATH_MAX];
+		snprintf(parent, sizeof(parent), "%s", cur);
+		char *slash = strrchr(parent, '/');
+		if (!slash)
+			break;
+		if (slash == parent)
+			parent[1] = '\0';
+		else
+			*slash = '\0';
+		struct stat par_st;
+		if (stat(parent, &par_st) != 0)
+			break;
+		if (par_st.st_dev != cur_st.st_dev) {
+			snprintf(mp_out, mp_sz, "%s", cur);
+			return true;
+		}
+		snprintf(cur, sizeof(cur), "%s", parent);
+		cur_st = par_st;
+	}
+	return false;
+}
+
+/*
+ * When swap_dir sits on a separate mount (e.g. a dedicated /var mount) and
+ * aurora-pagerd restarts inside a systemd mount namespace, the previous PID's
+ * vfsmount is detached so /proc/swaps strips the mountpoint prefix (showing
+ * /swap/aurora-pager/swapfile0 instead of /var/swap/aurora-pager/swapfile0).
+ * Reattach the swap_dir mountpoint prefix when the reconstructed path matches
+ * a managed swapfile name and exists on disk, either because the un-prefixed
+ * path does not exist, points to the same inode, or is a non-swap decoy while
+ * the reconstructed path holds a valid aurora-swap<N> SWAPSPACE2 header.
+ */
+static void resolve_detached_swapfile_path(const struct pager_paths *paths,
+					   const char *swap_dir,
+					   const char *type,
+					   char *fname,
+					   size_t fname_sz)
+{
+	int cand_idx = -1;
+	if (!type || strcmp(type, "file") != 0 || !fname || fname[0] != '/')
+		return;
+	if (parse_managed_index(fname, swap_dir, &cand_idx))
+		return;
+
+	char mp[PAGER_PATH_MAX];
+	if (!find_swap_dir_mountpoint(paths, swap_dir, mp, sizeof(mp)))
+		return;
+	size_t mlen = strlen(mp);
+	while (mlen > 1 && mp[mlen - 1] == '/')
+		mp[--mlen] = '\0';
+
+	char candidate[PAGER_PATH_MAX * 2 + 2];
+	int n = snprintf(candidate, sizeof(candidate), "%s%s", mp, fname);
+	if (n < 0 || (size_t)n >= sizeof(candidate) || (size_t)n >= fname_sz)
+		return;
+
+	if (!parse_managed_index(candidate, swap_dir, &cand_idx))
+		return;
+
+	struct stat cand_st;
+	if (lstat(candidate, &cand_st) != 0 || !S_ISREG(cand_st.st_mode))
+		return;
+
+	struct stat raw_st;
+	if (lstat(fname, &raw_st) == 0) {
+		bool same_inode = (raw_st.st_dev == cand_st.st_dev &&
+				   raw_st.st_ino == cand_st.st_ino);
+		if (!same_inode &&
+		    !(pager_file_has_swap_header_path(candidate, cand_idx) &&
+		      !pager_file_has_swap_header_path(fname, cand_idx)))
+			return;
+	}
+
+	memcpy(fname, candidate, (size_t)n + 1);
+}
+
+/*
+ * When aurora-pagerd activates a fallback /dev/zram<N> inside its systemd
+ * mount namespace (PrivateTmp/ProtectHome/etc.) and later restarts, the old
+ * PID's /dev vfsmount is detached so /proc/swaps lists the active partition
+ * as /zram<N> without the /dev prefix.  Normalize detached /zram<N> partition
+ * entries back to /dev/zram<N> so zram detection and zswap mutual exclusion
+ * remain intact across service restarts.
+ */
+static void resolve_detached_zram_path(const char *type,
+				       char *fname,
+				       size_t fname_sz)
+{
+	if (!type || strcmp(type, "partition") != 0 || !fname)
+		return;
+	if (strncmp(fname, "/zram", 5) != 0 || !isdigit((unsigned char)fname[5]))
+		return;
+	for (const char *p = fname + 5; *p != '\0'; p++) {
+		if (!isdigit((unsigned char)*p))
+			return;
+	}
+	char normalized[PAGER_PATH_MAX];
+	int n = snprintf(normalized, sizeof(normalized), "/dev%s", fname);
+	if (n < 0 || (size_t)n >= sizeof(normalized) || (size_t)n >= fname_sz)
+		return;
+	memcpy(fname, normalized, (size_t)n + 1);
 }
 
 int pager_read_swaps(const struct pager_paths *paths,
@@ -300,8 +431,10 @@ int pager_read_swaps(const struct pager_paths *paths,
 
 	memset(out, 0, sizeof(*out));
 	FILE *fp = fopen(path, "re");
-	if (!fp)
+	if (!fp) {
+		out->read_failed = true;
 		return -errno;
+	}
 
 	char line[1024];
 	/* Skip header line */
@@ -319,7 +452,10 @@ int pager_read_swaps(const struct pager_paths *paths,
 		if (sscanf(line, "%511s %31s %llu %llu %d",
 			   fname, type, &size_kib, &used_kib, &prio) != 5)
 			continue;
-		resolve_managed_dm_path(paths, fname, sizeof(fname));
+		pager_unescape_proc_path(fname);
+		resolve_detached_zram_path(type, fname, sizeof(fname));
+		resolve_detached_swapfile_path(paths, swap_dir, type,
+					       fname, sizeof(fname));
 
 		struct pager_swap_entry *e = &out->entries[out->count++];
 		snprintf(e->path, sizeof(e->path), "%s", fname);
@@ -328,12 +464,53 @@ int pager_read_swaps(const struct pager_paths *paths,
 		e->used_bytes = (uint64_t)used_kib * PAGER_KIB;
 		e->priority = prio;
 		e->managed_index = -1;
+		if (strcmp(type, "file") == 0 && fname[0] == '/') {
+			struct stat est;
+			if (lstat(fname, &est) == 0 && S_ISREG(est.st_mode)) {
+				e->dev = (uint64_t)est.st_dev;
+				e->ino = (uint64_t)est.st_ino;
+			}
+		}
 
-		if (strncmp(fname, "/dev/zram", 9) == 0) {
+		bool is_zram_dev = false;
+		if (strncmp(fname, "/dev/zram", 9) == 0 &&
+		    isdigit((unsigned char)fname[9])) {
+			is_zram_dev = true;
+			for (const char *zp = fname + 9; *zp != '\0'; zp++) {
+				if (!isdigit((unsigned char)*zp)) {
+					is_zram_dev = false;
+					break;
+				}
+			}
+		}
+		if (is_zram_dev) {
 			e->is_zram = true;
 			out->has_zram = true;
 			out->zram_total_bytes += e->size_bytes;
 			out->zram_used_bytes += e->used_bytes;
+
+			/*
+			 * Inspect /sys/block/<zramN>/backing_dev to detect
+			 * disk-writeback zram devices. Only RAM-only zram
+			 * devices (backing_dev absent with ENOENT, empty, or
+			 * "none") qualify as safe fallback swap on unencrypted
+			 * hosts; non-ENOENT read errors fail closed.
+			 */
+			const char *zname = fname + 5; /* "zram<N>" */
+			char bd_path[PAGER_PATH_MAX + 96];
+			char bd_val[128];
+			snprintf(bd_path, sizeof(bd_path), "%s/block/%.32s/backing_dev",
+				 paths->sys_root, zname);
+			int bd_rc = read_small_file(bd_path, bd_val, sizeof(bd_val));
+			if (bd_rc == -ENOENT ||
+			    (bd_rc == 0 &&
+			     (bd_val[0] == '\0' || strcmp(bd_val, "none") == 0))) {
+				out->has_ram_only_zram = true;
+				out->ram_only_zram_total_bytes += e->size_bytes;
+			} else {
+				e->zram_has_backing_dev = true;
+				out->has_zram_writeback = true;
+			}
 		}
 		if (parse_managed_index(fname, swap_dir, &e->managed_index)) {
 			e->is_managed = true;
@@ -377,6 +554,7 @@ int pager_read_disk(const char *path, struct pager_disk_metrics *out)
 	out->total_bytes = (uint64_t)vfs.f_blocks * bsize;
 	out->free_bytes = (uint64_t)vfs.f_bfree * bsize;
 	out->avail_bytes = (uint64_t)vfs.f_bavail * bsize;
+	out->read_only = ((vfs.f_flag & ST_RDONLY) != 0);
 	out->available = true;
 	return 0;
 }
@@ -398,6 +576,10 @@ int pager_collect_metrics(const struct pager_paths *paths,
 	int rc = pager_read_meminfo(paths, &out->mem);
 	if (rc < 0)
 		return rc;
+
+	(void)pager_read_kernel_release(paths, out->kernel_release,
+					sizeof(out->kernel_release));
+	out->kernel_zswap_safe = pager_kernel_supports_zswap(out->kernel_release);
 
 	(void)pager_read_psi(paths, &out->psi);
 	(void)pager_read_zswap(paths, &out->zswap);
@@ -444,6 +626,97 @@ int pager_read_self_mem(const struct pager_paths *paths,
 	}
 	fclose(fp);
 	return 0;
+}
+
+int pager_read_kernel_release(const struct pager_paths *paths,
+			      char *out, size_t out_sz)
+{
+	if (!out || out_sz == 0)
+		return -EINVAL;
+	out[0] = '\0';
+	if (!paths)
+		return -EINVAL;
+
+	char path[PAGER_PATH_MAX + 64];
+	snprintf(path, sizeof(path), "%s/sys/kernel/osrelease", paths->proc_root);
+	int rc = read_small_file(path, out, out_sz);
+	if (rc == 0 && out[0] != '\0')
+		return 0;
+
+	if (strcmp(paths->proc_root, "/proc") == 0) {
+		struct utsname u;
+		if (uname(&u) == 0 && u.release[0] != '\0') {
+			snprintf(out, out_sz, "%s", u.release);
+			return 0;
+		}
+		return -errno;
+	}
+
+	out[0] = '\0';
+	return (rc < 0) ? rc : -ENODATA;
+}
+
+bool pager_kernel_supports_zswap(const char *release)
+{
+	if (!release || !isdigit((unsigned char)release[0]))
+		return false;
+
+	const char *p = release;
+	char *end = NULL;
+	errno = 0;
+	unsigned long major = strtoul(p, &end, 10);
+	if (errno != 0 || end == p || *end != '.')
+		return false;
+
+	p = end + 1;
+	if (!isdigit((unsigned char)*p))
+		return false;
+	errno = 0;
+	unsigned long minor = strtoul(p, &end, 10);
+	if (errno != 0 || end == p)
+		return false;
+
+	unsigned long patch = 0;
+	p = end;
+	if (*p == '.') {
+		p++;
+		if (!isdigit((unsigned char)*p))
+			return false;
+		errno = 0;
+		patch = strtoul(p, &end, 10);
+		if (errno != 0 || end == p)
+			return false;
+		p = end;
+	}
+
+	if (major > PAGER_ZSWAP_MIN_KERNEL_MAJOR)
+		return true;
+	if (major < PAGER_ZSWAP_MIN_KERNEL_MAJOR)
+		return false;
+	if (minor > PAGER_ZSWAP_MIN_KERNEL_MINOR)
+		return true;
+	if (minor < PAGER_ZSWAP_MIN_KERNEL_MINOR)
+		return false;
+
+	/*
+	 * Kernel 7.4.x: require an Aurora build carrying bf48a9b4fc64
+	 * (7.4.0-aurora30+ or a later 7.4.<patch>-aurora<N> series).
+	 */
+	if (strncmp(p, "-aurora", 7) != 0)
+		return false;
+	p += 7;
+	if (!isdigit((unsigned char)*p))
+		return false;
+	errno = 0;
+	unsigned long rel = strtoul(p, &end, 10);
+	if (errno != 0 || end == p)
+		return false;
+	if (*end != '\0' && *end != '.' && *end != '-' && *end != '+')
+		return false;
+
+	if (patch == 0)
+		return rel >= PAGER_ZSWAP_MIN_AURORA_7_4_REL;
+	return rel >= 1;
 }
 
 bool pager_crypto_has_alg(const struct pager_paths *paths, const char *alg)

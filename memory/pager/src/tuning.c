@@ -93,45 +93,73 @@ int pager_apply_tuning(const struct pager_paths *paths,
 	bool zswap_present = path_exists(p);
 
 	bool want_zswap = false;
-	if (zswap_present) {
-		if (cfg->zswap_mode == ZSWAP_MODE_ENABLE) {
-			want_zswap = true;
-		} else if (cfg->zswap_mode == ZSWAP_MODE_AUTO) {
-			if (metrics->swaps.has_zram) {
-				/*
-				 * Never enable zswap while /dev/zram* is active
-				 * (even when backingless zswap is supported):
-				 * Linux routes swap-out to zram0 by priority and
-				 * zswap writeback/eviction into zram0 causes
-				 * double-compression and swap-device write errors.
-				 */
-				report->zswap_skipped_for_zram = true;
-				want_zswap = false;
-			} else {
-				want_zswap = true;
+	if (zswap_present && cfg->zswap_mode != ZSWAP_MODE_DISABLE) {
+		if (!metrics->kernel_zswap_safe) {
+			/*
+			 * Refuse to enable zswap on kernels lacking upstream
+			 * commit bf48a9b4fc64 (zero-folio stale zswap entry
+			 * invalidation). Disable zswap if already active.
+			 */
+			report->zswap_skipped_for_kernel = true;
+			want_zswap = false;
+			if (metrics->zswap.enabled) {
+				int zrc = write_sysfs_str(p, "N");
+				if (zrc < 0) {
+					fprintf(stderr,
+						"aurora-pagerd: warning: failed to disable zswap on unsupported kernel '%s' (%s)\n",
+						metrics->kernel_release[0] ? metrics->kernel_release : "unknown",
+						strerror(-zrc));
+				}
 			}
+		} else if (metrics->swaps.has_zram) {
+			/*
+			 * Never enable zswap while /dev/zram* is active (for
+			 * both auto and enable modes, and even when backingless
+			 * zswap is supported): Linux routes swap-out to zram by
+			 * priority and zswap writeback/eviction into zram causes
+			 * double-compression and swap-device write errors.
+			 * If zswap was already enabled, explicitly disable it.
+			 */
+			report->zswap_skipped_for_zram = true;
+			want_zswap = false;
+			if (metrics->zswap.enabled) {
+				int zrc = write_sysfs_str(p, "N");
+				if (zrc < 0) {
+					fprintf(stderr,
+						"aurora-pagerd: warning: failed to disable zswap while zram is active (%s)\n",
+						strerror(-zrc));
+				}
+			}
+		} else {
+			want_zswap = true;
 		}
 	}
 
 	if (want_zswap) {
+		/*
+		 * apple-wkdm registers as "wkdm". /proc/crypto lists candidates,
+		 * but zswap may reject a registered algorithm. Leave the kernel's
+		 * current compressor alone if none of the writes succeed.
+		 */
+		snprintf(p, sizeof(p), "%s/module/zswap/parameters/compressor",
+			 paths->sys_root);
+		bool using_wkdm = report->wkdm_available && !write_sysfs_str(p, "wkdm");
 		const char *primary = NULL;
-		if (report->wkdm_available)
+		if (using_wkdm)
 			primary = "wkdm";
-		else if (report->zstd_available)
+		else if (report->zstd_available && !write_sysfs_str(p, "zstd"))
 			primary = "zstd";
+		else if (pager_crypto_has_alg(paths, "lz4") && !write_sysfs_str(p, "lz4"))
+			primary = "lz4";
 
-		if (primary) {
-			snprintf(p, sizeof(p), "%s/module/zswap/parameters/compressor",
-				 paths->sys_root);
-			if (write_sysfs_str(p, primary) == 0)
-				snprintf(report->active_compressor,
-					 sizeof(report->active_compressor), "%s", primary);
-		}
+		if (primary)
+			snprintf(report->active_compressor,
+				 sizeof(report->active_compressor), "%s", primary);
 
 		/* Adaptive fallback compressor (wkdm -> zstd) when exposed by zswap. */
 		snprintf(p, sizeof(p), "%s/module/zswap/parameters/fallback_compressor",
 			 paths->sys_root);
-		if (path_exists(p) && report->zstd_available) {
+		if (using_wkdm && report->zstd_available && path_exists(p)) {
 			if (write_sysfs_str(p, "zstd") == 0) {
 				report->zswap_fallback_set = true;
 				snprintf(report->active_fallback,
@@ -145,7 +173,7 @@ int pager_apply_tuning(const struct pager_paths *paths,
 			(void)write_sysfs_str(p, "Y");
 
 		bool high_density = (backingless_param != NULL) ||
-				    (report->wkdm_available && report->zswap_fallback_set);
+				    report->zswap_fallback_set;
 		unsigned int max_pool = choose_max_pool_pct(cfg, metrics->mem.mem_total_bytes,
 							    high_density);
 		snprintf(p, sizeof(p), "%s/module/zswap/parameters/max_pool_percent",

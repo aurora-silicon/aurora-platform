@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include "pager.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,7 @@ static void print_usage(FILE *fp)
 		"  status          Show current memory pressure and managed swapfile status\n"
 		"  check           Inspect host capabilities, disk guardrails, and encryption (read-only)\n"
 		"  apply-tuning    Apply capability-based zswap and VM sysctl tuning once\n"
+		"  ensure-fallback Activate fallback zram if daemon is not running and no swap is active\n"
 		"\n"
 		"Options:\n"
 		"  --config PATH   Configuration file (default: %s)\n"
@@ -34,9 +36,14 @@ static void print_usage(FILE *fp)
 }
 
 static int run_check_cmd(const struct pager_paths *paths,
-			 const struct pager_config *cfg,
+			 const struct pager_config *cfg_in,
 			 bool json_mode)
 {
+	struct pager_config resolved_cfg = *cfg_in;
+	const struct pager_config *cfg = &resolved_cfg;
+	struct pager_enc_info enc;
+	(void)pager_refresh_swap_target(paths, &resolved_cfg, &enc);
+
 	struct pager_metrics m;
 	int rc = pager_collect_metrics(paths, cfg, 0, false, false, &m);
 	if (rc < 0) {
@@ -44,19 +51,19 @@ static int run_check_cmd(const struct pager_paths *paths,
 			strerror(-rc));
 		return 1;
 	}
-
-	struct pager_enc_info enc;
-	(void)pager_detect_encryption(paths, cfg->swap_dir, &enc);
+	m.disk.encryption_blocked = !pager_disk_swap_allowed(cfg, &enc);
 
 	struct pager_tuning_report tuning;
 	memset(&tuning, 0, sizeof(tuning));
 	tuning.wkdm_available = pager_crypto_has_alg(paths, "wkdm");
 	tuning.zstd_available = pager_crypto_has_alg(paths, "zstd");
 	tuning.zswap_backingless = m.zswap.backingless;
+	tuning.zswap_skipped_for_kernel = pager_kernel_blocks_zswap(cfg, &m);
 
 	struct pager_managed_file files[PAGER_MAX_SWAPFILES];
-	size_t file_count = pager_adopt_active_swapfiles(cfg->swap_dir, &m.swaps,
-							 0, files, PAGER_MAX_SWAPFILES);
+	size_t file_count = pager_adopt_active_swapfiles(cfg->swap_dir,
+							 &m.swaps, 0, files,
+							 PAGER_MAX_SWAPFILES);
 
 	struct pager_policy_state pol;
 	pager_policy_init(&pol);
@@ -73,13 +80,30 @@ static int run_check_cmd(const struct pager_paths *paths,
 	st.tuning = tuning;
 	st.metrics = m;
 	st.file_count = file_count;
-	if (m.disk.available)
-		st.disk_floor_bytes = pager_compute_disk_floor_bytes(cfg, m.disk.total_bytes);
 	for (size_t i = 0; i < file_count; i++) {
 		st.files[i] = files[i];
 		st.managed_total_bytes += files[i].size_bytes;
 		st.managed_used_bytes += files[i].used_bytes;
 	}
+	if (m.disk.available) {
+		st.disk_floor_bytes = pager_compute_disk_floor_bytes(cfg, m.disk.total_bytes);
+		st.disk_swap_budget_bytes = pager_compute_disk_swap_budget_bytes(
+			cfg, &m, st.managed_total_bytes);
+	}
+	st.zram_baseline_bytes = pager_compute_zram_baseline_bytes(
+		m.mem.mem_total_bytes, m.page_size);
+	st.zram_fallback_needed = pager_needs_zram_fallback(
+		cfg, &m, st.managed_total_bytes, NULL);
+	st.legacy_unencrypted_swap_active = (file_count > 0 && m.disk.encryption_blocked);
+	st.legacy_loop_swap_active = pager_swaps_have_legacy_loop(paths, &m.swaps);
+	st.degraded_no_swap = (m.mem.swap_total_bytes == 0 &&
+			       !m.swaps.has_ram_only_zram &&
+			       file_count == 0 &&
+			       !(m.zswap.enabled && m.zswap.backingless) &&
+			       (m.disk.encryption_blocked || m.disk.read_only ||
+				pager_fs_is_unsupported(m.disk.fs_kind) ||
+				pager_kernel_blocks_zswap(cfg, &m) ||
+				st.zram_fallback_needed));
 
 	if (json_mode) {
 		char json[8192];
@@ -91,16 +115,37 @@ static int run_check_cmd(const struct pager_paths *paths,
 
 	uint64_t max_swap = pager_compute_max_swap_bytes(cfg, m.mem.mem_total_bytes);
 	printf("aurora-pagerd %s check\n", PAGER_VERSION);
+	printf("  Kernel          : %s (zswap %s; requires >= %s)\n",
+	       m.kernel_release[0] ? m.kernel_release : "unknown",
+	       m.kernel_zswap_safe ? "supported" : "disabled",
+	       PAGER_ZSWAP_MIN_KERNEL_STR);
 	printf("  Page size       : %llu bytes\n", (unsigned long long)m.page_size);
 	printf("  Pressure        : %s (%s)\n", pager_pressure_str(pol.pressure), pol.reason);
 	printf("  RAM             : %llu MiB avail / %llu MiB total (max managed swap: %llu MiB)\n",
 	       (unsigned long long)(m.mem.mem_available_bytes / PAGER_MIB),
 	       (unsigned long long)(m.mem.mem_total_bytes / PAGER_MIB),
 	       (unsigned long long)(max_swap / PAGER_MIB));
-	printf("  Swap dir        : %s (fs=%s, free=%llu MiB, floor=%llu MiB)\n",
+	printf("  Swap dir        : %s (fs=%s, free=%llu MiB, floor=%llu MiB, budget=%llu MiB)\n",
 	       cfg->swap_dir, pager_fs_kind_str(m.disk.fs_kind),
 	       (unsigned long long)(m.disk.avail_bytes / PAGER_MIB),
-	       (unsigned long long)(st.disk_floor_bytes / PAGER_MIB));
+	       (unsigned long long)(st.disk_floor_bytes / PAGER_MIB),
+	       (unsigned long long)(st.disk_swap_budget_bytes / PAGER_MIB));
+	if (st.zram_fallback_needed) {
+		printf("  Fallback zram   : required (%llu MiB; %s)\n",
+		       (unsigned long long)(st.zram_baseline_bytes / PAGER_MIB),
+		       pager_kernel_blocks_zswap(cfg, &m) ? "kernel lacks zswap fix" :
+		       (m.disk.encryption_blocked ? "backing filesystem unencrypted" :
+		       "disk swap budget below baseline"));
+	}
+	if (st.degraded_no_swap) {
+		printf("  Degraded state  : no active swap (disk swap unavailable and fallback zram inactive)\n");
+	}
+	if (st.legacy_unencrypted_swap_active) {
+		printf("  Legacy warning  : active swapfile(s) on unencrypted backing remain until swapoff or reboot\n");
+	}
+	if (st.legacy_loop_swap_active) {
+		printf("  Legacy warning  : active loop-backed swap remains (space/reclaim risk until swapoff or reboot)\n");
+	}
 	printf("  Encryption      : %s (%s)\n",
 	       enc.encrypted ? pager_enc_kind_str(enc.kind) : "unencrypted",
 	       enc.detail);
@@ -126,17 +171,79 @@ static int run_apply_tuning_cmd(const struct pager_paths *paths,
 	}
 	struct pager_tuning_report rep;
 	(void)pager_apply_tuning(paths, cfg, &m, &rep);
-	printf("zswap_configured=%s compressor=%s fallback=%s max_pool_pct=%u backingless=%s skipped_for_zram=%s mglru=%s min_ttl_ms=%u watermark_scale=%u swappiness=%d\n",
+	printf("zswap_configured=%s compressor=%s fallback=%s max_pool_pct=%u backingless=%s skipped_for_zram=%s skipped_for_kernel=%s mglru=%s min_ttl_ms=%u watermark_scale=%u swappiness=%d\n",
 	       rep.zswap_configured ? "yes" : "no",
 	       rep.active_compressor[0] ? rep.active_compressor : "unchanged",
 	       rep.active_fallback[0] ? rep.active_fallback : "none",
 	       rep.active_max_pool_pct,
 	       rep.zswap_backingless ? "yes" : "no",
 	       rep.zswap_skipped_for_zram ? "yes" : "no",
+	       rep.zswap_skipped_for_kernel ? "yes" : "no",
 	       rep.mglru_enabled ? "yes" : "no",
 	       rep.active_min_ttl_ms,
 	       rep.active_watermark_scale,
 	       rep.active_swappiness);
+	return 0;
+}
+
+static int run_ensure_fallback_cmd(const struct pager_paths *paths,
+				   const struct pager_config *cfg,
+				   bool dry_run)
+{
+	int lock_fd = pager_acquire_instance_lock(cfg->run_dir);
+	if (lock_fd == -EAGAIN) {
+		/* Active daemon owns swap management; nothing to do. */
+		return 0;
+	}
+
+	struct pager_metrics m;
+	int rc = pager_collect_metrics(paths, cfg, 0, false, false, &m);
+	if (rc < 0) {
+		fprintf(stderr, "aurora-pagerd: failed to read metrics: %s\n",
+			strerror(-rc));
+		if (lock_fd >= 0)
+			close(lock_fd);
+		return 1;
+	}
+
+	if (m.swaps.has_ram_only_zram ||
+	    (m.mem.swap_total_bytes > 0 && !m.swaps.has_zram_writeback) ||
+	    (m.zswap.enabled && m.zswap.backingless)) {
+		if (lock_fd >= 0)
+			close(lock_fd);
+		return 0;
+	}
+
+	if (dry_run) {
+		uint64_t sz = pager_compute_zram_baseline_bytes(m.mem.mem_total_bytes,
+								m.page_size);
+		printf("fallback_zram_needed=yes size_mib=%llu\n",
+		       (unsigned long long)(sz / PAGER_MIB));
+		if (lock_fd >= 0)
+			close(lock_fd);
+		return 0;
+	}
+
+	struct pager_fs_ops fs_ops;
+	pager_fs_ops_default(&fs_ops);
+
+	char zdev[PAGER_PATH_MAX + 32];
+	int zrc = pager_activate_zram_fallback(paths, &fs_ops, &m, 0,
+					       zdev, sizeof(zdev));
+	if (zrc < 0) {
+		fprintf(stderr,
+			"aurora-pagerd: degraded: fallback zram activation failed (%s); host remains without pager-managed swap\n",
+			strerror(-zrc));
+		if (lock_fd >= 0)
+			close(lock_fd);
+		return 1;
+	}
+
+	fprintf(stderr,
+		"aurora-pagerd: daemon inactive with zero swap; activated fallback %s and disabled zswap\n",
+		zdev[0] ? zdev : "zram");
+	if (lock_fd >= 0)
+		close(lock_fd);
 	return 0;
 }
 
@@ -211,6 +318,8 @@ int main(int argc, char **argv)
 		return run_check_cmd(&paths, &cfg, json_mode);
 	if (strcmp(cmd, "apply-tuning") == 0)
 		return run_apply_tuning_cmd(&paths, &cfg);
+	if (strcmp(cmd, "ensure-fallback") == 0)
+		return run_ensure_fallback_cmd(&paths, &cfg, dry_run);
 	if (strcmp(cmd, "daemon") == 0)
 		return pager_daemon_run(&paths, &cfg, run_once, dry_run);
 

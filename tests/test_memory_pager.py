@@ -81,6 +81,7 @@ class MemoryPagerTests(unittest.TestCase):
             self.assertIn('Type=notify', unit_lines)
             self.assertIn('ExecStart=/usr/bin/aurora-pagerd daemon', unit_lines)
             self.assertIn('Conflicts=dev-zram0.swap systemd-zram-setup@zram0.service', unit_lines)
+            self.assertIn('OnFailure=aurora-pagerd-zram-fallback.service', unit_lines)
             self.assertIn('OOMScoreAdjust=-1000', unit_lines)
             self.assertIn('MemoryMin=8M', unit_lines)
             self.assertIn('LimitMEMLOCK=16M', unit_lines)
@@ -88,6 +89,13 @@ class MemoryPagerTests(unittest.TestCase):
             self.assertIn('ProtectHome=yes', unit_lines)
             # Must NOT enable ProtectKernelTunables: writes /proc/sys/vm and /sys/module/zswap.
             self.assertNotIn('ProtectKernelTunables=yes', unit_lines)
+
+            modules = _unit_settings(unit_path.parent / 'aurora-pagerd.service.d/20-modules.conf')
+            for key in ('Wants', 'After'):
+                units = next(line.split('=', 1)[1] for line in modules if line.startswith(key + '='))
+                for module in ('apple_wkdm', 'zstd', 'lz4', 'zram'):
+                    self.assertIn(f'modprobe@{module}.service', units.split())
+                self.assertNotIn('modprobe@loop.service', units.split())
 
             preset = stage / 'usr/lib/systemd/system-preset/90-aurora-pagerd.preset'
             self.assertEqual(_unit_settings(preset), ['enable aurora-pagerd.service'])
@@ -106,10 +114,21 @@ class MemoryPagerTests(unittest.TestCase):
                         'grow_cooldown_sec', 'lru_gen_min_ttl_ms',
                         'encrypt_unencrypted', 'zswap_mode'):
                 self.assertIn(key, conf_text)
+            self.assertIn('encrypt_unencrypted = require', conf_lines)
             self.assertIn('grow_cooldown_sec = 1', conf_lines)
             self.assertIn('lru_gen_min_ttl_ms = 0', conf_lines)
 
             self.assertTrue((stage / 'usr/share/doc/aurora-memory-pager/README.md').is_file())
+
+            fb_unit = stage / 'usr/lib/systemd/system/aurora-pagerd-zram-fallback.service'
+            fb_lines = _unit_settings(fb_unit)
+            self.assertIn('Type=oneshot', fb_lines)
+            self.assertIn('ExecStart=/usr/bin/aurora-pagerd ensure-fallback', fb_lines)
+            self.assertFalse(any(line.startswith('RuntimeDirectory=') for line in fb_lines))
+            fb_link = (stage / 'usr/lib/systemd/system/multi-user.target.wants/'
+                       'aurora-pagerd-zram-fallback.service')
+            self.assertTrue(fb_link.is_symlink())
+            self.assertEqual(os.readlink(fb_link), '../aurora-pagerd-zram-fallback.service')
 
             if shutil.which('systemd-analyze'):
                 # --root stages only this package; provide a stub /usr/bin/kill so
@@ -118,14 +137,16 @@ class MemoryPagerTests(unittest.TestCase):
                 if not staged_kill.exists():
                     staged_kill.write_text('#!/bin/sh\n')
                     staged_kill.chmod(0o755)
-                res = subprocess.run(
-                    ['systemd-analyze', 'verify', '--man=no',
-                     '--recursive-errors=no', f'--root={stage}',
-                     'aurora-pagerd.service'],
-                    capture_output=True, text=True,
-                    env={**os.environ, 'LC_ALL': 'C'},
-                )
-                self.assertEqual((res.returncode, res.stderr), (0, ''))
+                for uname in ('aurora-pagerd.service',
+                              'aurora-pagerd-zram-fallback.service'):
+                    res = subprocess.run(
+                        ['systemd-analyze', 'verify', '--man=no',
+                         '--recursive-errors=no', f'--root={stage}',
+                         uname],
+                        capture_output=True, text=True,
+                        env={**os.environ, 'LC_ALL': 'C'},
+                    )
+                    self.assertEqual((res.returncode, res.stderr), (0, ''))
 
     @unittest.skipUnless(
         Path('/usr/lib/systemd/system-generators/zram-generator').is_file(),
@@ -251,6 +272,8 @@ class MemoryPagerTests(unittest.TestCase):
             mock = tdir / 'root'
             (mock / 'proc' / 'pressure').mkdir(parents=True)
             (mock / 'proc' / 'self').mkdir(parents=True)
+            (mock / 'proc' / 'sys' / 'kernel').mkdir(parents=True)
+            (mock / 'proc' / 'sys' / 'kernel' / 'osrelease').write_text('7.4.0-aurora30\n')
             (mock / 'sys' / 'module' / 'zswap' / 'parameters').mkdir(parents=True)
             (mock / 'sys' / 'kernel' / 'debug' / 'zswap').mkdir(parents=True)
             (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm').mkdir(parents=True)
@@ -262,6 +285,10 @@ class MemoryPagerTests(unittest.TestCase):
             (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'uuid').write_text(
                 'CRYPT-LUKS2-deadbeef-root\n'
             )
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'table').write_text(
+                '0 2097152 crypt aes-xts-plain64 00000000 0 259:2 32768\n'
+            )
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'size').write_text('2097152\n')
             (mock / 'proc' / 'self' / 'mountinfo').write_text(
                 f'29 1 0:26 / {mock} rw,relatime - btrfs /dev/mapper/aurora-test-root rw,compress=zstd:1\n'
             )
@@ -333,6 +360,8 @@ class MemoryPagerTests(unittest.TestCase):
                 self.assertEqual(data['managed_swap']['count'], 0)
                 self.assertEqual(data['disk']['encryption'], 'luks2')
                 self.assertTrue(data['disk']['encrypted'])
+                self.assertFalse(data['disk']['encryption_blocked'])
+                self.assertFalse(data['memory']['degraded_no_swap'])
                 self.assertTrue(data['zswap']['wkdm_available'])
                 self.assertTrue(data['zswap']['backingless'])
                 self.assertEqual(data['zswap']['compressor'], 'wkdm')
@@ -456,6 +485,450 @@ class MemoryPagerTests(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+
+
+    def test_check_separate_var_mount_adoption_and_disk_budget_json(self):
+        cc = _find_cc()
+        if not cc:
+            self.skipTest('C compiler (cc/gcc) is not installed')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            binary = tdir / 'aurora-pagerd'
+            subprocess.run(
+                ['make', '-s', '-C', str(PAGER_DIR), f'CC={cc}',
+                 f'BUILDDIR={tdir}', 'all'],
+                check=True,
+            )
+
+            mock = tdir / 'root'
+            (mock / 'proc' / 'self').mkdir(parents=True)
+            (mock / 'var' / 'swap' / 'aurora-pager').mkdir(parents=True)
+            swapfile0 = mock / 'var' / 'swap' / 'aurora-pager' / 'swapfile0'
+            swapfile0.write_bytes(b'live')
+
+            (mock / 'proc' / 'meminfo').write_text(
+                'MemTotal:        8388608 kB\n'
+                'MemFree:         2097152 kB\n'
+                'MemAvailable:    5242880 kB\n'
+                'SwapTotal:       1048576 kB\n'
+                'SwapFree:        1015808 kB\n'
+            )
+            (mock / 'proc' / 'self' / 'mountinfo').write_text(
+                '29 1 254:0 / / rw,relatime - ext4 /dev/mapper/root rw\n'
+                f'45 29 254:1 / {mock / "var"} rw,relatime - ext4 /dev/mapper/var rw\n'
+            )
+            (mock / 'proc' / 'swaps').write_text(
+                'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
+                '/swap/aurora-pager/swapfile0            file\t\t1048576\t\t32768\t\t50\n'
+            )
+            (mock / 'proc' / 'crypto').write_text('')
+
+            res = subprocess.run(
+                [str(binary), 'check', '--json', '--root', str(mock)],
+                capture_output=True, text=True, check=True,
+            )
+            data = json.loads(res.stdout)
+            self.assertEqual(data['managed_swap']['count'], 1)
+            self.assertEqual(data['managed_swap']['files'][0]['path'], str(swapfile0))
+            self.assertIn('swap_budget_bytes', data['disk'])
+            self.assertIn('zram_baseline_bytes', data['memory'])
+            self.assertIn('zram_fallback_needed', data['memory'])
+
+    def test_live_daemon_non_backingless_keeps_normal_pressure_on_baseline_check(self):
+        cc = _find_cc()
+        if not cc:
+            self.skipTest('C compiler (cc/gcc) is not installed')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            binary = tdir / 'aurora-pagerd'
+            subprocess.run(
+                ['make', '-s', '-C', str(PAGER_DIR), f'CC={cc}',
+                 f'BUILDDIR={tdir}', 'all'],
+                check=True,
+            )
+
+            mock = tdir / 'root'
+            (mock / 'proc' / 'self').mkdir(parents=True)
+            (mock / 'proc' / 'pressure').mkdir(parents=True)
+            (mock / 'var' / 'swap' / 'aurora-pager').mkdir(parents=True)
+            (mock / 'proc' / 'meminfo').write_text(
+                'MemTotal:        2097152 kB\n'
+                'MemFree:         1048576 kB\n'
+                'MemAvailable:    1572864 kB\n'
+                'SwapTotal:             0 kB\n'
+                'SwapFree:              0 kB\n'
+            )
+            (mock / 'proc' / 'pressure' / 'memory').write_text(
+                'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
+                'full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
+            )
+            (mock / 'proc' / 'swaps').write_text(
+                'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
+            )
+            (mock / 'proc' / 'crypto').write_text('')
+
+            res = subprocess.run(
+                [str(binary), 'daemon', '--root', str(mock), '--once', '--dry-run'],
+                capture_output=True, text=True, check=True,
+            )
+            data = json.loads(res.stdout)
+            self.assertEqual(data['pressure'], 'normal')
+            self.assertEqual(data['managed_swap']['count'], 0)
+
+    def test_live_daemon_sighup_reloads_swap_dir_and_encryption_status(self):
+        cc = _find_cc()
+        if not cc:
+            self.skipTest('C compiler (cc/gcc) is not installed')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            binary = tdir / 'aurora-pagerd'
+            subprocess.run(
+                ['make', '-s', '-C', str(PAGER_DIR), f'CC={cc}',
+                 f'BUILDDIR={tdir}', 'all'],
+                check=True,
+            )
+
+            mock = tdir / 'root'
+            (mock / 'proc' / 'self').mkdir(parents=True)
+            (mock / 'proc' / 'pressure').mkdir(parents=True)
+            (mock / 'proc' / 'sys' / 'kernel').mkdir(parents=True)
+            (mock / 'proc' / 'sys' / 'kernel' / 'osrelease').write_text('7.4.0-aurora30\n')
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm').mkdir(parents=True)
+            (mock / 'sys' / 'dev' / 'block' / '259:1').mkdir(parents=True)
+            (mock / 'run' / 'aurora-pagerd').mkdir(parents=True)
+            enc_dir = mock / 'enc_mnt' / 'pager'
+            plain_dir = mock / 'plain_mnt' / 'pager'
+            enc_dir.mkdir(parents=True)
+            plain_dir.mkdir(parents=True)
+
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'name').write_text('luks-root\n')
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'uuid').write_text(
+                'CRYPT-LUKS2-abcdef1234567890-root\n'
+            )
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'table').write_text(
+                '0 2097152 crypt aes-xts-plain64 00000000 0 259:2 32768\n'
+            )
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'size').write_text('2097152\n')
+            (mock / 'proc' / 'self' / 'mountinfo').write_text(
+                f'10 1 254:0 / {mock / "enc_mnt"} rw,relatime - ext4 /dev/mapper/luks-root rw\n'
+                f'11 1 259:1 / {mock / "plain_mnt"} rw,relatime - ext4 /dev/nvme0n1p9 rw\n'
+            )
+            (mock / 'proc' / 'meminfo').write_text(
+                'MemTotal:        8388608 kB\n'
+                'MemFree:         4194304 kB\n'
+                'MemAvailable:    6291456 kB\n'
+                'SwapTotal:             0 kB\n'
+                'SwapFree:              0 kB\n'
+            )
+            (mock / 'proc' / 'pressure' / 'memory').write_text(
+                'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
+                'full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
+            )
+            (mock / 'proc' / 'swaps').write_text(
+                'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
+            )
+            (mock / 'proc' / 'crypto').write_text('')
+
+            conf = tdir / 'pager.conf'
+            conf.write_text(f'swap_dir = {enc_dir}\nmlock_daemon = false\n')
+
+            status_path = mock / 'run' / 'aurora-pagerd' / 'status.json'
+            proc = subprocess.Popen(
+                [str(binary), 'daemon', '--root', str(mock),
+                 '--config', str(conf), '--dry-run'],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not status_path.exists():
+                    time.sleep(0.05)
+                self.assertTrue(status_path.exists())
+                initial = json.loads(status_path.read_text())
+                self.assertTrue(initial['disk']['encrypted'])
+                self.assertEqual(initial['disk']['encryption'], 'luks2')
+
+                conf.write_text(f'swap_dir = {plain_dir}\nmlock_daemon = false\n')
+                proc.send_signal(signal.SIGHUP)
+
+                deadline = time.monotonic() + 5.0
+                reloaded = initial
+                while time.monotonic() < deadline:
+                    try:
+                        reloaded = json.loads(status_path.read_text())
+                        if not reloaded['disk']['encrypted']:
+                            break
+                    except json.JSONDecodeError:
+                        pass
+                    time.sleep(0.05)
+                self.assertFalse(reloaded['disk']['encrypted'])
+                self.assertEqual(reloaded['disk']['encryption'], 'none')
+                self.assertTrue(reloaded['disk']['encryption_blocked'])
+                self.assertEqual(reloaded['disk']['swap_budget_bytes'], 0)
+                self.assertTrue(reloaded['memory']['zram_fallback_needed'])
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+    def test_live_daemon_single_instance_lock_and_ensure_fallback(self):
+        cc = _find_cc()
+        if not cc:
+            self.skipTest('C compiler (cc/gcc) is not installed')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            binary = tdir / 'aurora-pagerd'
+            subprocess.run(
+                ['make', '-s', '-C', str(PAGER_DIR), f'CC={cc}',
+                 f'BUILDDIR={tdir}', 'all'],
+                check=True,
+            )
+
+            mock = tdir / 'root'
+            (mock / 'proc' / 'pressure').mkdir(parents=True)
+            (mock / 'run' / 'aurora-pagerd').mkdir(parents=True)
+            (mock / 'var' / 'swap' / 'aurora-pager').mkdir(parents=True)
+            (mock / 'proc' / 'meminfo').write_text(
+                'MemTotal:        8388608 kB\n'
+                'MemFree:         4194304 kB\n'
+                'MemAvailable:    6291456 kB\n'
+                'SwapTotal:             0 kB\n'
+                'SwapFree:              0 kB\n'
+            )
+            (mock / 'proc' / 'pressure' / 'memory').write_text(
+                'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
+                'full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
+            )
+            (mock / 'proc' / 'swaps').write_text(
+                'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
+            )
+            (mock / 'proc' / 'crypto').write_text('')
+
+            conf = tdir / 'pager.conf'
+            conf.write_text('mlock_daemon = false\n')
+
+            sock_path = mock / 'run' / 'aurora-pagerd' / 'status.sock'
+            proc = subprocess.Popen(
+                [str(binary), 'daemon', '--root', str(mock),
+                 '--config', str(conf), '--dry-run'],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not sock_path.exists():
+                    time.sleep(0.05)
+                self.assertTrue(sock_path.exists())
+
+                # Second daemon instance MUST exit non-zero without disturbing status.sock.
+                dup = subprocess.run(
+                    [str(binary), 'daemon', '--root', str(mock),
+                     '--config', str(conf), '--dry-run'],
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertNotEqual(dup.returncode, 0)
+                self.assertIn('already running', dup.stderr)
+                self.assertTrue(sock_path.exists())
+
+                # ensure-fallback is a clean no-op while the daemon holds the lock.
+                fb_busy = subprocess.run(
+                    [str(binary), 'ensure-fallback', '--root', str(mock),
+                     '--config', str(conf), '--dry-run'],
+                    capture_output=True, text=True, check=True, timeout=5,
+                )
+                self.assertEqual(fb_busy.stdout, '')
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+            # Once daemon is stopped with SwapTotal=0, ensure-fallback triggers zram.
+            fb_idle = subprocess.run(
+                [str(binary), 'ensure-fallback', '--root', str(mock),
+                 '--config', str(conf), '--dry-run'],
+                capture_output=True, text=True, check=True, timeout=5,
+            )
+            self.assertIn('fallback_zram_needed=yes', fb_idle.stdout)
+
+    def test_unencrypted_root_surfaces_degraded_no_swap_without_creating_swapfile(self):
+        cc = _find_cc()
+        if not cc:
+            self.skipTest('C compiler (cc/gcc) is not installed')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            binary = tdir / 'aurora-pagerd'
+            subprocess.run(
+                ['make', '-s', '-C', str(PAGER_DIR), f'CC={cc}',
+                 f'BUILDDIR={tdir}', 'all'],
+                check=True,
+            )
+
+            mock = tdir / 'root'
+            swap_dir = mock / 'var' / 'swap' / 'aurora-pager'
+            (mock / 'proc' / 'self').mkdir(parents=True)
+            (mock / 'proc' / 'pressure').mkdir(parents=True)
+            (mock / 'proc' / 'sys' / 'kernel').mkdir(parents=True)
+            (mock / 'proc' / 'sys' / 'kernel' / 'osrelease').write_text('7.4.0-aurora30\n')
+            (mock / 'sys' / 'dev' / 'block' / '259:1').mkdir(parents=True)
+            (mock / 'run' / 'aurora-pagerd').mkdir(parents=True)
+            swap_dir.mkdir(parents=True)
+
+            (mock / 'proc' / 'self' / 'mountinfo').write_text(
+                f'11 1 259:1 / {mock} rw,relatime - ext4 /dev/nvme0n1p9 rw\n'
+            )
+            (mock / 'proc' / 'meminfo').write_text(
+                'MemTotal:        8388608 kB\n'
+                'MemFree:         4194304 kB\n'
+                'MemAvailable:    6291456 kB\n'
+                'SwapTotal:             0 kB\n'
+                'SwapFree:              0 kB\n'
+            )
+            (mock / 'proc' / 'pressure' / 'memory').write_text(
+                'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
+                'full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
+            )
+            (mock / 'proc' / 'swaps').write_text(
+                'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
+            )
+            (mock / 'proc' / 'crypto').write_text('')
+
+            conf = tdir / 'pager.conf'
+            conf.write_text(
+                f'swap_dir = {swap_dir}\n'
+                'apply_vm_tuning = false\n'
+                'mlock_daemon = false\n'
+            )
+
+            notify_path = str(tdir / 'notify.sock')
+            notify_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            notify_sock.bind(notify_path)
+            notify_sock.settimeout(5.0)
+            self.addCleanup(notify_sock.close)
+
+            proc = subprocess.Popen(
+                [str(binary), 'daemon', '--root', str(mock), '--config', str(conf)],
+                env={**os.environ, 'NOTIFY_SOCKET': notify_path},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                ready_pkt = notify_sock.recv(1024).decode()
+                self.assertIn('READY=1', ready_pkt)
+                self.assertIn('STATUS=degraded: no active swap', ready_pkt)
+
+                res = subprocess.run(
+                    [str(binary), 'status', '--json', '--root', str(mock)],
+                    capture_output=True, text=True, check=True,
+                )
+                data = json.loads(res.stdout)
+                self.assertFalse(data['disk']['encrypted'])
+                self.assertTrue(data['disk']['encryption_blocked'])
+                self.assertEqual(data['disk']['swap_budget_bytes'], 0)
+                self.assertTrue(data['memory']['zram_fallback_needed'])
+                self.assertTrue(data['memory']['zram_fallback_failed'])
+                self.assertTrue(data['memory']['degraded_no_swap'])
+                self.assertEqual(data['managed_swap']['count'], 0)
+                # Zero plaintext swapfiles created on unencrypted root.
+                self.assertEqual(list(swap_dir.glob('swapfile*')), [])
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+    def test_old_kernel_keeps_zswap_disabled_and_legacy_unencrypted_warning(self):
+        cc = _find_cc()
+        if not cc:
+            self.skipTest('C compiler (cc/gcc) is not installed')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            binary = tdir / 'aurora-pagerd'
+            subprocess.run(
+                ['make', '-s', '-C', str(PAGER_DIR), f'CC={cc}',
+                 f'BUILDDIR={tdir}', 'all'],
+                check=True,
+            )
+
+            mock = tdir / 'root'
+            swap_dir = mock / 'var' / 'swap' / 'aurora-pager'
+            (mock / 'proc' / 'self').mkdir(parents=True)
+            (mock / 'proc' / 'pressure').mkdir(parents=True)
+            (mock / 'proc' / 'sys' / 'kernel').mkdir(parents=True)
+            (mock / 'sys' / 'module' / 'zswap' / 'parameters').mkdir(parents=True)
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm').mkdir(parents=True)
+            (mock / 'run' / 'aurora-pagerd').mkdir(parents=True)
+            swap_dir.mkdir(parents=True)
+
+            # Encrypted LUKS2 root, but kernel 7.4.0-aurora29 lacks the zswap fix.
+            (mock / 'proc' / 'sys' / 'kernel' / 'osrelease').write_text('7.4.0-aurora29\n')
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'name').write_text('luks-root\n')
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'uuid').write_text('CRYPT-LUKS2-1234-root\n')
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'dm' / 'table').write_text(
+                '0 2097152 crypt aes-xts-plain64 00000000 0 259:2 32768\n'
+            )
+            (mock / 'sys' / 'dev' / 'block' / '254:0' / 'size').write_text('2097152\n')
+            (mock / 'proc' / 'self' / 'mountinfo').write_text(
+                f'10 1 254:0 / {mock} rw,relatime - ext4 /dev/mapper/luks-root rw\n'
+            )
+            (mock / 'proc' / 'meminfo').write_text(
+                'MemTotal:        8388608 kB\n'
+                'MemFree:         4194304 kB\n'
+                'MemAvailable:    6291456 kB\n'
+                'SwapTotal:             0 kB\n'
+                'SwapFree:              0 kB\n'
+            )
+            (mock / 'proc' / 'pressure' / 'memory').write_text(
+                'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
+                'full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
+            )
+            (mock / 'proc' / 'swaps').write_text(
+                'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
+            )
+            (mock / 'proc' / 'crypto').write_text('name : wkdm\ntype : acomp\n')
+            zswap_en = mock / 'sys' / 'module' / 'zswap' / 'parameters' / 'enabled'
+            zswap_en.write_text('Y\n')
+
+            conf = tdir / 'pager.conf'
+            conf.write_text(
+                f'swap_dir = {swap_dir}\n'
+                'apply_vm_tuning = false\n'
+                'mlock_daemon = false\n'
+            )
+
+            res = subprocess.run(
+                [str(binary), 'daemon', '--root', str(mock), '--config', str(conf), '--once'],
+                capture_output=True, text=True, check=True,
+            )
+            data = json.loads(res.stdout)
+            self.assertEqual(zswap_en.read_text().strip(), 'N')
+            self.assertEqual(data['zswap']['kernel_release'], '7.4.0-aurora29')
+            self.assertFalse(data['zswap']['kernel_supported'])
+            self.assertTrue(data['zswap']['skipped_for_kernel'])
+            self.assertTrue(data['memory']['zram_fallback_needed'])
+            self.assertEqual(list(swap_dir.glob('swapfile*')), [])
+
+            # Adopted swapfile on an unencrypted root surfaces legacy_unencrypted_swap_active.
+            (mock / 'proc' / 'sys' / 'kernel' / 'osrelease').write_text('7.4.0-aurora30\n')
+            (mock / 'sys' / 'dev' / 'block' / '259:9').mkdir(parents=True)
+            (mock / 'proc' / 'self' / 'mountinfo').write_text(
+                f'11 1 259:9 / {mock} rw,relatime - ext4 /dev/nvme0n1p9 rw\n'
+            )
+            legacy_sf = swap_dir / 'swapfile0'
+            legacy_sf.write_bytes(b'\x00' * 16384)
+            (mock / 'proc' / 'swaps').write_text(
+                'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n'
+                f'{legacy_sf}\tfile\t\t1048576\t\t4096\t\t50\n'
+            )
+            res2 = subprocess.run(
+                [str(binary), 'daemon', '--root', str(mock), '--config', str(conf), '--once', '--dry-run'],
+                capture_output=True, text=True, check=True,
+            )
+            data2 = json.loads(res2.stdout)
+            self.assertTrue(data2['managed_swap']['legacy_unencrypted_swap_active'])
+            self.assertIn('unencrypted', res2.stderr)
 
 if __name__ == '__main__':
     unittest.main()
