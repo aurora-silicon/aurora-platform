@@ -2,6 +2,8 @@
 """Synthetic SEP CSR challenge lifecycle tests."""
 import io
 import json
+import os
+import signal
 import threading
 import time
 import unittest
@@ -67,6 +69,68 @@ class FreshnessTests(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=8) as pool:
             self.assertEqual(sorted(pool.map(send, range(8))), [200] + [403]*7)
+
+    def in_child(self, work):
+        """Run work() in a forked child and return its JSON result."""
+        read_fd, write_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                signal.alarm(20)
+                os.write(write_fd, json.dumps(work()).encode())
+            finally:
+                os._exit(0)
+        os.close(write_fd)
+        with os.fdopen(read_fd, "rb") as pipe:
+            raw = pipe.read()
+        os.waitpid(pid, 0)
+        self.assertTrue(raw, "child gave no result")
+        return json.loads(raw)
+
+    def request(self, method, path, body=None):
+        raw = json.dumps(body or {}).encode()
+        env = {"REQUEST_METHOD": method, "PATH_INFO": path,
+               "CONTENT_LENGTH": str(len(raw)), "wsgi.input": io.BytesIO(raw)}
+        status = []
+        reply = self.svc.app(env, lambda code, _headers: status.append(int(code.split()[0])))
+        return status[0], json.loads(reply[0])
+
+    def test_forked_worker_refuses(self):
+        # Pre-fork WSGI servers copy the service into each worker.
+        body = self.submission()
+        for _ in range(2):
+            status, reply = self.in_child(lambda: self.svc.appraise(body))
+            self.assertEqual((status, reply["decision"]), (503, "REJECT"))
+        for method, path in (("GET", "/health"), ("POST", "/challenge"),
+                             ("POST", "/sep-csr-attest")):
+            with self.subTest(path=path):
+                status, reply = self.in_child(lambda: self.request(method, path, body))
+                self.assertEqual(status, 503)
+                self.assertNotIn("challenge", reply)
+
+        # The process that created the service still works, once per challenge.
+        self.assertEqual(self.svc.appraise(body)[0], 200)
+        self.assertEqual(self.svc.appraise(body)[0], 403)
+        self.assertEqual(self.in_child(lambda: self.svc.appraise(body))[0], 503)
+
+    def test_fork_while_locked_does_not_hang(self):
+        body = self.submission()
+        with self.svc._lock:
+            self.assertEqual(self.in_child(lambda: self.svc.appraise(body))[0], 503)
+
+    def test_service_created_in_worker_accepts(self):
+        def work():
+            self.svc = service.SepCsrVerifierService(
+                self.fixture.rel_dir,
+                trust_anchors=self.fixture.trust_anchors,
+                require_sealed_hashes_bound=True,
+                allow_expired_oic_leaf=True,
+                now=self.fixture.now,
+            )
+            body = self.submission()
+            return [self.svc.appraise(body)[0], self.svc.appraise(body)[0]]
+
+        self.assertEqual(self.in_child(work), [200, 403])
 
     def test_json(self):
         body = self.submission()

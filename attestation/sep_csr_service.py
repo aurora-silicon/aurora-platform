@@ -18,6 +18,7 @@ import heapq
 import hmac
 import ipaddress
 import json
+import os
 import secrets
 import threading
 import time
@@ -34,6 +35,7 @@ MAX_USED_NONCES = 4096
 MAX_USED_NONCES_PER_PEER = 64
 _CHALLENGE_MAC_DOMAIN = b"aurora-sep-csr-challenge-v1\0"
 MAX_SECBOOT_POLICY = 512
+FORKED_REASON = "service was created in another process; run one worker process"
 SECBOOT_VERIFIED = 0
 SECBOOT_MEASURED = 6
 _UNSIGNED_ESP_COMPONENTS = frozenset({"esp-dtb", "esp-kernel", "esp-initramfs"})
@@ -302,12 +304,18 @@ class SepCsrVerifierService:
         stage1_path = self.release_dir / "stage1.macho"
         self.approved_stage1_macho = stage1_path.read_bytes() if stage1_path.exists() else None
 
+        # The challenge key and the used-challenge cache belong to this process.
+        # A forked copy would accept a challenge another copy already used.
+        self._owner_pid = os.getpid()
         self._challenge_key = secrets.token_bytes(32)
         self._release_binding = hashlib.sha256(self.release.encode("utf-8")).digest()
         self._lock = threading.Lock()
         self._used: dict[bytes, tuple[int, str | None]] = {}
         self._used_heap: list[tuple[int, bytes]] = []
         self._used_by_peer: dict[str, int] = {}
+
+    def _forked(self) -> bool:
+        return os.getpid() != self._owner_pid
 
     def _challenge_tag(self, body: bytes) -> bytes:
         return hmac.new(
@@ -331,6 +339,7 @@ class SepCsrVerifierService:
                         self._used_by_peer.pop(old_peer, None)
 
     def issue_challenge(self) -> dict:
+        require(not self._forked(), FORKED_REASON)
         elapsed, now = time.monotonic(), time.time()
         require(now < self.expires, "release CoRIM expired")
         exp = min(now + self.challenge_ttl, float(self.expires))
@@ -362,6 +371,9 @@ class SepCsrVerifierService:
         return int.from_bytes(body[:6], "big"), int.from_bytes(body[6:12], "big")
 
     def _consume_nonce(self, nonce: bytes, *, peer: str = "") -> tuple[int, str]:
+        # Before the lock: another thread may have held it at the fork.
+        if self._forked():
+            return 503, FORKED_REASON
         parsed = self._verify_challenge(nonce)
         if parsed is None:
             return 403, "unknown or replayed challenge"
@@ -558,7 +570,9 @@ class SepCsrVerifierService:
     def app(self, environ, start_response):
         method = environ.get("REQUEST_METHOD", "")
         path = environ.get("PATH_INFO", "")
-        if method == "GET" and path == "/health":
+        if self._forked():
+            status, payload = 503, {"status": "unavailable", "decision": "REJECT", "reason": FORKED_REASON}
+        elif method == "GET" and path == "/health":
             live = time.time() < self.expires
             status = 200 if live else 503
             payload = {

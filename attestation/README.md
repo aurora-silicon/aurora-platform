@@ -280,6 +280,13 @@ by authenticated admission and request rate limiting: the stateless challenge
 and bounded replay cache do not replace admission control or front-end rate
 limiting.
 
+Run `sep_csr_service.py` in one process; threads are fine. The challenge key and
+the replay cache live in that process, so a service that was created before a
+WSGI server forked its workers answers every request with `503`. Workers that
+each create their own service do not accept each other's challenges. Serving from
+several processes needs a shared key and an atomic shared replay store, which
+this reference does not have.
+
 Pass `--allow-expired-oic-leaf` when verifying installed Macs whose
 `LocalPolicy` `OIC` leaf certificate has passed its 72-hour issuance window
 (Sub CA validity is still enforced), and `--allow-expired-leaf` only when
