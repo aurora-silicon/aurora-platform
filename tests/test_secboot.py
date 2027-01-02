@@ -489,8 +489,10 @@ class KeyTests(TempCase):
 
     def test_adopt_refuses_a_different_key_already_adopted(self):
         fx = self.fixture()
-        fx.keys.mkdir(parents=True)
+        fx.keys.mkdir(parents=True, mode=0o700)
+        fx.keys.chmod(0o700)
         (fx.keys / 'stage2.key').write_bytes(os.urandom(32))
+        (fx.keys / 'stage2.key').chmod(0o600)
         self.handoff(fx, os.urandom(32), owner=None)
         r = fx.run('keys', 'adopt')
         self.assertEqual(r.returncode, 1)
@@ -778,6 +780,126 @@ print(json.dumps({{
         res = json.loads(r.stdout)
         self.assertEqual(res['rlimit_core'], [0, 0])
         self.assertEqual(res['dumpable'], 0)
+
+    def test_key_dir_and_file_ownership_group_and_mode_checks(self):
+        # 1) Unsafe KEY_DIR mode (0755, 0750, 0770) is refused with exact chmod fix command.
+        for bad_mode in (0o755, 0o750, 0o770):
+            with self.subTest(kd_mode=oct(bad_mode)):
+                fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+                fx.run('keys', 'create').check_returncode()
+                fx.keys.chmod(bad_mode)
+                r = fx.run('uki', 'build', KVER)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn('unsafe mode', r.stderr)
+                self.assertIn('chmod 0700', r.stderr)
+
+        # 2) Unsafe private key mode (0644, 0640, 0660, 0700) is refused with exact chmod fix command.
+        for bad_mode in (0o644, 0o640, 0o660, 0o700):
+            with self.subTest(key_mode=oct(bad_mode)):
+                fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+                fx.run('keys', 'create').check_returncode()
+                (fx.keys / 'db.key').chmod(bad_mode)
+                r = fx.run('uki', 'build', KVER)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn('unsafe mode', r.stderr)
+                self.assertIn('chmod 0600', r.stderr)
+
+        # 3) Symlinked KEY_DIR or private key is refused before touching keys.
+        fx_sym = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        real_dir = fx_sym.root / 'var/lib/aurora/secboot/real-keys'
+        real_dir.mkdir(parents=True, mode=0o700)
+        os.symlink(str(real_dir), fx_sym.keys)
+        r_sym = fx_sym.run('keys', 'create')
+        self.assertEqual(r_sym.returncode, 1)
+        self.assertIn('symlink', r_sym.stderr)
+
+        fx_ksym = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        fx_ksym.run('keys', 'create').check_returncode()
+        (fx_ksym.keys / 'stage2.key').unlink()
+        (fx_ksym.root / 'other.key').write_bytes(os.urandom(32))
+        (fx_ksym.root / 'other.key').chmod(0o600)
+        os.symlink(str(fx_ksym.root / 'other.key'), fx_ksym.keys / 'stage2.key')
+        r_ksym = fx_ksym.run('uki', 'build', KVER)
+        self.assertEqual(r_ksym.returncode, 1)
+        self.assertIn('symlink', r_ksym.stderr)
+
+        # 4) Harmless existing-distro differences (Debian/Ubuntu dh_fixperms and NixOS
+        #    systemd-tmpfiles 0755 /var/lib/aurora/secboot, NixOS 0600 vendorfw.sha256)
+        #    warn with a fix command and do NOT fail boot updates.
+        fx_compat = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        fx_compat.run('keys', 'create').check_returncode()
+        fx_compat.keys.parent.chmod(0o755)
+        (fx_compat.keys / 'vendorfw.sha256').write_text('none\n')
+        (fx_compat.keys / 'vendorfw.sha256').chmod(0o600)
+        r_ok = fx_compat.run('hook', 'add', KVER)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertIn('chmod 0700', r_ok.stderr)
+        self.assertTrue(fx_compat.uki().exists())
+
+        # Group/world-writable parent state dir (0775) IS refused.
+        fx_compat.keys.parent.chmod(0o775)
+        r_bad_parent = fx_compat.run('uki', 'build', KVER)
+        self.assertEqual(r_bad_parent.returncode, 1)
+        self.assertIn('unsafe mode 0775', r_bad_parent.stderr)
+
+        # 5) Custom non-secboot KEY_DIR parent (such as NixOS aurora.secureBoot.keyDir under
+        #    a 0755 directory or NixOS checks/secure-boot.nix using --config without --root):
+        #    does not falsely suggest "chmod 0700" on the parent and passes unprivileged --config.
+        fx_custom = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        custom_parent = fx_custom.base / 'custom_parent'
+        custom_parent.mkdir(mode=0o755)
+        custom_parent.chmod(0o755)
+        custom_conf = fx_custom.base / 'custom.conf'
+        custom_conf.write_text(
+            f'KEY_OWNER=owner\nKEY_DIR={custom_parent / "keys"}\nESP={fx_custom.esp}\n'
+        )
+        r_custom = subprocess.run(
+            [sys.executable, str(CLI), '--config', str(custom_conf), 'keys', 'create'],
+            env=fx_custom.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(r_custom.returncode, 0, r_custom.stderr)
+        self.assertNotIn('chmod 0700', r_custom.stderr)
+
+        # 6) Wrong st_uid always refuses; harmless wrong st_gid (on 0700/0600) refuses on
+        #    strict key management (keys create) but warns without failing on boot updates.
+        fx_own = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        fx_own.run('keys', 'create').check_returncode()
+        so = sb.System(str(fx_own.root))
+        cfg = so.config()
+        real_lstat = os.lstat
+
+        def fake_lstat_uid(path):
+            st = real_lstat(path)
+            if os.path.abspath(path) == os.path.abspath(str(fx_own.keys / 'db.key')):
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+                                       st.st_uid + 1, st.st_gid, st.st_size,
+                                       st.st_atime, st.st_mtime, st.st_ctime))
+            return st
+
+        with mock.patch('os.lstat', side_effect=fake_lstat_uid):
+            with self.assertRaises(sb.Refusal) as ctx:
+                sb._check_key_dir_and_files(so, cfg, strict_group=False)
+            self.assertIn('owned by uid', str(ctx.exception))
+            self.assertIn('chown', str(ctx.exception))
+
+        def fake_lstat_gid(path):
+            st = real_lstat(path)
+            if os.path.abspath(path) == os.path.abspath(str(fx_own.keys)):
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+                                       st.st_uid, st.st_gid + 1, st.st_size,
+                                       st.st_atime, st.st_mtime, st.st_ctime))
+            return st
+
+        with mock.patch('os.lstat', side_effect=fake_lstat_gid):
+            with self.assertRaises(sb.Refusal) as ctx:
+                sb._check_key_dir_and_files(so, cfg, strict_group=True)
+            self.assertIn('group gid', str(ctx.exception))
+            self.assertIn('chown', str(ctx.exception))
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                sb._check_key_dir_and_files(so, cfg, strict_group=False)
+            self.assertIn('group gid', err_buf.getvalue())
+            self.assertIn('chown', err_buf.getvalue())
 
 
 class UkiTests(TempCase):
@@ -2227,8 +2349,10 @@ class Stage1Tests(TempCase):
         (aura / 'stage1/aura-secure-raw.bin').write_bytes(raw_stage1(flavour))
         (aura / 'stage1/aura-raw.bin').write_bytes(raw_stage1(None, keys=False))
         if owner != 'aurora':
-            fx.keys.mkdir(parents=True)
+            fx.keys.mkdir(parents=True, mode=0o700)
+            fx.keys.chmod(0o700)
             (fx.keys / 'stage2.key').write_bytes(SEED)
+            (fx.keys / 'stage2.key').chmod(0o600)
             (fx.keys / 'stage2.pub').write_bytes(sb.ed25519_public(SEED))
         if stage2:
             name = 'boot-ctxr.bin' if sb.uses_execute_window(int(chip[1:], 16)) else 'boot.bin'

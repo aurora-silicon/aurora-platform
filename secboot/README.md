@@ -38,7 +38,10 @@ Short guide for owners who chose their own keys at install: [own-keys.md](own-ke
 
 ## Keys
 
-`KEY_DIR` is root-only (0700). Private files are 0600, public ones 0644.
+`KEY_DIR` is root-only (`0700 root:root`). Private key files are `0600` (or `0400`), and public or metadata files are `0644`
+(never group- or world-writable). `aurora-secboot` checks file type, ownership and permissions before using keys: symlinks,
+non-root ownership, or overly permissive modes are refused with a `chown`/`chmod` fix command, while benign parent-directory
+or group differences during updates print a warning and fix command.
 
 | file | what |
 |---|---|

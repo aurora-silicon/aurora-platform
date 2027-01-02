@@ -1011,10 +1011,227 @@ def pem_certs(text):
             for b in re.findall(r'-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----', text, re.S)]
 
 
+KEY_FILE_LABELS = {
+    'PK.key': ('UEFI PK private key', True),
+    'KEK.key': ('UEFI KEK private key', True),
+    'db.key': ('UEFI db private key', True),
+    'stage2.key': ('Stage 2 private key', True),
+    'PK.crt': ('UEFI PK certificate', False),
+    'KEK.crt': ('UEFI KEK certificate', False),
+    'db.crt': ('UEFI db certificate', False),
+    'stage2.pub': ('Stage 2 public key', False),
+    'owner.guid': ('owner GUID file', False),
+    VENDORFW_PIN: ('vendor firmware pin', False),
+}
+
+
+def _expected_owner(sysobj):
+    """Expected (uid, gid, label) for KEY_DIR and key files.
+
+    When running as root, or on a live default system (--root unset and default
+    /etc/aurora/secboot.conf), require root:root (0:0). Under --root or a custom
+    --config as an unprivileged user (hermetic tests, NixOS checks, image builds),
+    require the invoking euid:egid.
+    """
+    if os.geteuid() == 0 or (not sysobj.root and sysobj.config_name == CONFIG):
+        return 0, 0, 'root:root'
+    uid, gid = os.geteuid(), os.getegid()
+    return uid, gid, f'{uid}:{gid}'
+
+
+def _warn_once(sysobj, key, msg):
+    seen = getattr(sysobj, '_warned_key_perms', None)
+    if seen is None:
+        seen = set()
+        sysobj._warned_key_perms = seen
+    if key not in seen:
+        seen.add(key)
+        warn(msg)
+
+
+def _is_dedicated_secboot_parent(cfg, parent):
+    """True when KEY_DIR lives under the dedicated /var/lib/aurora/secboot state directory."""
+    norm_kd = os.path.normpath(cfg['KEY_DIR'])
+    return norm_kd == DEFAULTS['KEY_DIR'] or os.path.basename(parent) == 'secboot'
+
+
+def _check_key_dir_and_files(sysobj, cfg, *, strict_group=True, warn_only=False, require_parent=True):
+    """Validate ownership, group, file type, and permissions of KEY_DIR, its parent, and existing key files.
+
+    Hard refusals (unless warn_only=True for read-only status):
+      - symlink or non-directory for parent state dir or KEY_DIR; symlink or non-regular for key/metadata files
+      - wrong owner uid on parent state dir, KEY_DIR, or any existing key/metadata file
+      - group/world write or setuid/setgid on parent dir (plus sticky on dedicated /var/lib/aurora/secboot)
+      - any group/other/special bits on KEY_DIR (mode & 0o7077; expected 0700)
+      - any group/other/exec/special bits on private keys (mode & 0o7177; expected 0600 or 0400)
+      - group/world write, exec, or special bits on public files (mode & 0o7122; allows 0644/0640/0600/0444/0400)
+      - non-expected gid on KEY_DIR or key files when strict_group=True (keys create)
+
+    Harmless differences on existing distro installs (warning + fix command, never fails updates):
+      - /var/lib/aurora/secboot mode 0755/0750 (Debian/Ubuntu dh_fixperms and NixOS systemd-tmpfiles)
+      - vendorfw.sha256 mode 0600 (NixOS aurora-secboot-install) vs 0644 (accepted silently)
+      - non-expected gid when group permission bits grant no private-key or write access and strict_group=False
+    """
+    kd = sysobj.key_dir(cfg)
+    parent = os.path.dirname(os.path.abspath(kd))
+    dedicated_parent = _is_dedicated_secboot_parent(cfg, parent)
+    exp_uid, exp_gid, owner_label = _expected_owner(sysobj)
+
+    def fail_or_warn(tag, msg):
+        if warn_only:
+            _warn_once(sysobj, tag, msg)
+        else:
+            raise Refusal(msg)
+
+    # 1. Parent directory (/var/lib/aurora/secboot, or parent of a custom KEY_DIR)
+    parent_warnings = []
+    try:
+        pst = os.lstat(parent)
+    except FileNotFoundError:
+        pst = None
+    except OSError as e:
+        if warn_only and e.errno in (errno.EACCES, errno.EPERM):
+            return
+        fail_or_warn(('parent-stat', parent), f'cannot inspect {parent}: {e.strerror}.')
+        return
+    if pst is not None:
+        if stat.S_ISLNK(pst.st_mode):
+            fail_or_warn(('parent-lnk', parent), f'{parent} must not be a symlink.')
+        elif not stat.S_ISDIR(pst.st_mode):
+            fail_or_warn(('parent-dir', parent), f'{parent} is not a directory.')
+        else:
+            pmode = stat.S_IMODE(pst.st_mode)
+            bad_parent_mask = 0o7022 if dedicated_parent else 0o6022
+            if pst.st_uid != exp_uid:
+                fail_or_warn(
+                    ('parent-uid', parent),
+                    f'{parent} is owned by uid {pst.st_uid}, expected {owner_label}; '
+                    f'fix with "sudo chown {owner_label} {parent}".',
+                )
+            elif pmode & bad_parent_mask:
+                fix = f'sudo chmod 0700 {parent}' if dedicated_parent else f'sudo chmod go-w,ug-s {parent}'
+                want = 'expected 0700' if dedicated_parent else 'must not be group/world-writable or setuid/setgid'
+                fail_or_warn(
+                    ('parent-wmode', parent),
+                    f'{parent} has unsafe mode {pmode:04o} ({want}); fix with "{fix}".',
+                )
+            elif dedicated_parent:
+                if pmode & 0o0055:
+                    parent_warnings.append((
+                        ('parent-rmode', parent),
+                        f'{parent} has mode {pmode:04o} (expected 0700); fix with "sudo chmod 0700 {parent}"',
+                    ))
+                if pst.st_gid != exp_gid:
+                    parent_warnings.append((
+                        ('parent-gid', parent),
+                        f'{parent} has group gid {pst.st_gid} (expected {owner_label}); '
+                        f'fix with "sudo chown {owner_label} {parent}"',
+                    ))
+
+    # 2. KEY_DIR (/var/lib/aurora/secboot/keys)
+    try:
+        kst = os.lstat(kd)
+    except FileNotFoundError:
+        if require_parent:
+            for tag, msg in parent_warnings:
+                _warn_once(sysobj, tag, msg)
+        return
+    except OSError as e:
+        if warn_only and e.errno in (errno.EACCES, errno.EPERM):
+            return
+        fail_or_warn(('kd-stat', kd), f'cannot inspect {kd}: {e.strerror}.')
+        return
+    for tag, msg in parent_warnings:
+        _warn_once(sysobj, tag, msg)
+    if stat.S_ISLNK(kst.st_mode):
+        fail_or_warn(('kd-lnk', kd), f'{kd} must not be a symlink.')
+        return
+    if not stat.S_ISDIR(kst.st_mode):
+        fail_or_warn(('kd-dir', kd), f'{kd} is not a directory.')
+        return
+    kmode = stat.S_IMODE(kst.st_mode)
+    if kst.st_uid != exp_uid:
+        fail_or_warn(
+            ('kd-uid', kd),
+            f'{kd} is owned by uid {kst.st_uid}, expected {owner_label}; '
+            f'fix with "sudo chown -R {owner_label} {kd}".',
+        )
+    elif kmode & 0o7077:
+        fail_or_warn(
+            ('kd-mode', kd),
+            f'{kd} has unsafe mode {kmode:04o} (expected 0700); '
+            f'fix with "sudo chmod 0700 {kd}".',
+        )
+    elif kst.st_gid != exp_gid:
+        msg = (
+            f'{kd} has group gid {kst.st_gid}, expected {owner_label}; '
+            f'fix with "sudo chown {owner_label} {kd}".'
+        )
+        if strict_group:
+            fail_or_warn(('kd-gid', kd), msg)
+        else:
+            _warn_once(sysobj, ('kd-gid', kd), msg)
+
+    # 3. Existing key and metadata files in KEY_DIR
+    for name, (label, is_private) in KEY_FILE_LABELS.items():
+        p = os.path.join(kd, name)
+        try:
+            fst = os.lstat(p)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            if warn_only and e.errno in (errno.EACCES, errno.EPERM):
+                continue
+            fail_or_warn(('f-stat', p), f'cannot inspect {label} {p}: {e.strerror}.')
+            continue
+        if stat.S_ISLNK(fst.st_mode):
+            fail_or_warn(('f-lnk', p), f'{label} {p} is a symlink.')
+            continue
+        if not stat.S_ISREG(fst.st_mode):
+            fail_or_warn(('f-reg', p), f'{label} {p} is not a regular file.')
+            continue
+        fmode = stat.S_IMODE(fst.st_mode)
+        if fst.st_uid != exp_uid:
+            fail_or_warn(
+                ('f-uid', p),
+                f'{label} {p} is owned by uid {fst.st_uid}, expected {owner_label}; '
+                f'fix with "sudo chown {owner_label} {p}".',
+            )
+            continue
+        bad_mask = 0o7177 if is_private else 0o7122
+        want_mode = '0600' if is_private else '0644'
+        if fmode & bad_mask:
+            fail_or_warn(
+                ('f-mode', p),
+                f'{label} {p} has unsafe mode {fmode:04o} (expected {want_mode}); '
+                f'fix with "sudo chmod {want_mode} {p}".',
+            )
+            continue
+        if fst.st_gid != exp_gid:
+            msg = (
+                f'{label} {p} has group gid {fst.st_gid}, expected {owner_label}; '
+                f'fix with "sudo chown {owner_label} {p}".'
+            )
+            if strict_group:
+                fail_or_warn(('f-gid', p), msg)
+            else:
+                _warn_once(sysobj, ('f-gid', p), msg)
+
+
 def ensure_key_dir(sysobj, kd):
+    if os.path.islink(kd):
+        raise Refusal(f'{kd} must not be a symlink.')
+    if os.path.lexists(kd) and not os.path.isdir(kd):
+        raise Refusal(f'{kd} is not a directory.')
+    parent = os.path.dirname(os.path.abspath(kd))
+    parent_existed = os.path.isdir(parent)
+    existed = os.path.isdir(kd)
     os.makedirs(kd, mode=0o700, exist_ok=True)
-    os.chmod(kd, 0o700)
-    restorecon(sysobj, os.path.dirname(kd))
+    if not parent_existed and os.path.basename(parent) == 'secboot':
+        os.chmod(parent, 0o700)
+    if not existed:
+        os.chmod(kd, 0o700)
+        restorecon(sysobj, os.path.dirname(kd))
 
 
 # First-boot disk encryption artifacts written by aurora-initrd-root / aurora-firstboot.
@@ -1082,6 +1299,7 @@ def cmd_keys_create(sysobj, cfg, args):
                       'set KEY_OWNER=owner or both in /etc/aurora/secboot.conf to make owner keys.')
     _harden_process_no_coredump()
     _check_firstboot_disk_key_retired(sysobj)
+    _check_key_dir_and_files(sysobj, cfg, strict_group=True, require_parent=True)
     kd = sysobj.key_dir(cfg)
     present = [f for k in UEFI_KEYS for f in (k + '.key', k + '.crt') if os.path.exists(os.path.join(kd, f))]
     if present and not args.force:
@@ -1201,6 +1419,8 @@ def cmd_keys_adopt(sysobj, cfg, args):
     kd = sysobj.key_dir(cfg)
     dst, dstpub = os.path.join(kd, 'stage2.key'), os.path.join(kd, 'stage2.pub')
     if not os.path.exists(key):
+        if os.path.lexists(kd):
+            _check_key_dir_and_files(sysobj, cfg, strict_group=False, require_parent=False)
         had_policy = sync_esp_policy(sysobj, cfg, handoff_dir)
         if os.path.exists(dst):
             print(f'nothing to adopt: {dst} is already in place')
@@ -1210,6 +1430,7 @@ def cmd_keys_adopt(sysobj, cfg, args):
             print(f'nothing to adopt: no {key}')
         return 0
     _harden_process_no_coredump()
+    _check_key_dir_and_files(sysobj, cfg, strict_group=False, require_parent=True)
     with open(key, 'rb') as f:
         seed = f.read()
     try:
@@ -1308,6 +1529,7 @@ def module_pkgbase(sysobj, kver):
 
 
 def cmd_uki_build(sysobj, cfg, args):
+    _check_key_dir_and_files(sysobj, cfg, strict_group=False, require_parent=False)
     kver = args.kver
     check_kver(kver)
     pkgbase = module_pkgbase(sysobj, kver)
@@ -1424,6 +1646,7 @@ def cmd_uki_remove(sysobj, cfg, args):
 
 
 def cmd_uki_verify(sysobj, cfg, args):
+    _check_key_dir_and_files(sysobj, cfg, strict_group=False, require_parent=False)
     cert = [c for c in trusted_certs(sysobj, cfg) if os.path.exists(c)]
     if not cert:
         raise Refusal(f'there is no {os.path.join(sysobj.key_dir(cfg), "db.crt")} to verify against' +
@@ -1445,6 +1668,7 @@ def cmd_uki_verify(sysobj, cfg, args):
 
 def install_loader(sysobj, cfg, uki=None, *, exclude=None):
     """Copy a verified UKI (default: the newest) to BOOTAA64.EFI, keeping the loader it replaces."""
+    _check_key_dir_and_files(sysobj, cfg, strict_group=False, require_parent=False)
     if cfg['KEY_OWNER'] == 'aurora':
         raise Refusal('KEY_OWNER=aurora: the secure path waits for Aurora-signed UKIs, '
                       'and this machine holds no key to sign its own.')
@@ -1649,6 +1873,7 @@ def owner_seed(sysobj, cfg):
 
 
 def cmd_seed(sysobj, cfg, args):
+    _check_key_dir_and_files(sysobj, cfg, strict_group=False, require_parent=False)
     out = args.output
     atomic_write(out, owner_seed(sysobj, cfg), 0o644)
     kd = sysobj.key_dir(cfg)
@@ -1804,7 +2029,9 @@ def trailer_key_id(data):
     return t[1][44:52].hex() if t and len(t[1]) >= 52 else None
 
 
-def stage2_key(sysobj, cfg):
+def stage2_key(sysobj, cfg, *, check_perms=True):
+    if check_perms:
+        _check_key_dir_and_files(sysobj, cfg, strict_group=False, require_parent=False)
     kd = sysobj.key_dir(cfg)
     key, pub = os.path.join(kd, 'stage2.key'), os.path.join(kd, 'stage2.pub')
     if os.path.lexists(key):
@@ -2124,20 +2351,20 @@ def sign_stage2_bytes(sysobj, cfg, args, data, key, secver):
     return out
 
 
-def stage2_signing(sysobj, cfg):
+def stage2_signing(sysobj, cfg, *, check_perms=True):
     """(key path, why) when Stage 2 updates should be signed, else (None, why)."""
     mode = cfg.get('STAGE2_SIGN', 'auto')
-    key, _ = stage2_key(sysobj, cfg)
     if mode == 'no':
         return None, 'STAGE2_SIGN=no'
-    if key is None:
-        if mode == 'yes':
-            raise Refusal(f'STAGE2_SIGN=yes but there is no {os.path.join(sysobj.key_dir(cfg), "stage2.key")}.')
-        return None, 'no Stage 2 key on this machine'
     if cfg['KEY_OWNER'] == 'aurora':
         if mode == 'yes':
             raise Refusal('STAGE2_SIGN=yes needs KEY_OWNER=owner or both.')
         return None, 'KEY_OWNER=aurora'
+    key, _ = stage2_key(sysobj, cfg, check_perms=check_perms)
+    if key is None:
+        if mode == 'yes':
+            raise Refusal(f'STAGE2_SIGN=yes but there is no {os.path.join(sysobj.key_dir(cfg), "stage2.key")}.')
+        return None, 'no Stage 2 key on this machine'
     return key, f'STAGE2_SIGN={mode}'
 
 
@@ -2690,7 +2917,7 @@ def collect_status(sysobj, cfg):
     st['stage2'] = None
     try:
         target = stage2_target(sysobj, cfg, argparse.Namespace(path=None))
-        _, pub = stage2_key(sysobj, cfg)
+        _, pub = stage2_key(sysobj, cfg, check_perms=False)
         v, kid, secver = stage2_verdict(sysobj, argparse.Namespace(aura_dir=None), target, pub)
         st['stage2'] = {'path': target, 'verdict': v, 'key_id': kid, 'security_version': secver}
         try:
@@ -2701,7 +2928,7 @@ def collect_status(sysobj, cfg):
     except Refusal:
         pass
     try:
-        st['stage2_signing'] = stage2_signing(sysobj, cfg)[1]
+        st['stage2_signing'] = stage2_signing(sysobj, cfg, check_perms=False)[1]
     except Refusal as e:
         st['stage2_signing'] = str(e)
     pol = read_esp_policy(os.path.join(esp, HANDOFF_DIR, 'policy'))
@@ -2740,6 +2967,7 @@ def first_gap(st):
 
 
 def cmd_status(sysobj, cfg, args):
+    _check_key_dir_and_files(sysobj, cfg, strict_group=False, warn_only=True, require_parent=True)
     st = collect_status(sysobj, cfg)
     if args.json:
         print(json.dumps(st, indent=2, sort_keys=True))
