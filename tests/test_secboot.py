@@ -270,6 +270,28 @@ class CmdlineTests(TempCase):
                 self.assertEqual(result.stdout, '')
                 self.assertIn('secure-path command line', result.stderr)
 
+    def test_single_quote_parser_disagreement_refuses_before_signing(self):
+        fx = self.fixture()
+        cmdline = fx.root / 'etc/kernel/cmdline'
+        for token in ("'systemd.debug_shell=1'", "systemd.'debug_shell'=1",
+                      "systemd.debug_shell='1'", "systemd.'unit'=rescue.target",
+                      "'rd.break'", "lsm='landlock,yama,bpf'",
+                      "'--'", "ordinary='a b'"):
+            with self.subTest(token=token):
+                cmdline.write_text(f'root=UUID=x ro {token}\n')
+                for args in ((), ('--lab',)):
+                    result = fx.run('cmdline', *args)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(result.stdout, '')
+                    self.assertIn('ambiguous parameter quoting', result.stderr)
+        # The literal apostrophe is protected by normal double quotes and is
+        # retained by both parsers; unrelated ordinary double quotes still work.
+        cmdline.write_text('root=UUID=x ro name="O\'Brien" foo="a b" lsm=landlock,yama,bpf\n')
+        result = fx.run('cmdline')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('name="O\'Brien" foo="a b" lsm=landlock,yama,bpf', result.stdout)
+        self.assertTrue(result.stdout.rstrip().endswith('lockdown=integrity' + SECURE))
+
     def test_quoted_values_stay_one_token(self):
         self.assertEqual(sb.split_cmdline('a foo="x y" b\n'), ['a', 'foo="x y"', 'b'])
 

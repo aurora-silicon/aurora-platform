@@ -488,6 +488,16 @@ def refused(token, lab):
     # A whole-token quote is removed by the kernel command-line parser.
     # Refuse ambiguous key quoting rather than guessing how kernel and
     # systemd will reconcile it; retain normal double-quoted values.
+    # Linux only recognizes double quotes here; systemd additionally removes
+    # single quotes (even in the middle of words). Refuse ambiguous spelling
+    # rather than authenticate one parser's interpretation and run another's.
+    # A literal apostrophe inside a double-quoted value is not a quote in either.
+    quoted = False
+    for ch in token:
+        if ch == '"':
+            quoted = not quoted
+        elif ch == "'" and not quoted:
+            return 'has ambiguous parameter quoting'
     original = token
     if token.startswith('"'):
         if not token.endswith('"') or token.count('"') != 2:
