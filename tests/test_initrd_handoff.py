@@ -115,9 +115,21 @@ class HandoffFixture:
         (self.dir / 'boot/omarchy/encrypt.state').write_text(
             f'format=1\nphase={phase}\npartition={partition}\nluks_uuid=\n')
 
-    def run(self):
+    def bash(self, script, **env):
         (self.dir / 'state.json').write_text(json.dumps(dict(devices=self.devices)))
-        result = subprocess.run(['bash', '-c', f'''
+        return subprocess.run(['bash', '-c', script], env=dict(
+            os.environ, PATH=f'{self.dir / "bin"}:{os.environ["PATH"]}',
+            FIXTURE=str(self.dir), FIXTURE_STATE=str(self.dir / 'state.json'),
+            FIXTURE_EVENTS=str(self.dir / 'events'),
+            AURORA_ESP_PROPERTY=str(self.property),
+            AURORA_KMSG=str(self.dir / 'kmsg'),
+            OMARCHY_MAC_ENCRYPT_CONSOLE=str(self.dir / 'console'),
+            OMARCHY_MAC_ENCRYPT_FAILED_FILE=str(self.dir / 'failed'),
+            OMARCHY_MAC_ENCRYPT_PROGRESS_FILE=str(self.dir / 'progress'),
+            **getattr(self, 'env', {}), **env), text=True, capture_output=True, timeout=30)
+
+    def run(self):
+        result = self.bash(f'''
             set -euo pipefail
             source "{ROOT}/vendor/omarchy-mac-encrypt"
             ROOT_PARTLABEL=AURORA_ROOT
@@ -131,16 +143,7 @@ class HandoffFixture:
             {ADAPTER}
             {STUBS}
             aurora_root_main
-            '''], env=dict(os.environ, PATH=f'{self.dir / "bin"}:{os.environ["PATH"]}',
-                           FIXTURE=str(self.dir), FIXTURE_STATE=str(self.dir / 'state.json'),
-                           FIXTURE_EVENTS=str(self.dir / 'events'),
-                           AURORA_ESP_PROPERTY=str(self.property),
-                           AURORA_KMSG=str(self.dir / 'kmsg'),
-                           OMARCHY_MAC_ENCRYPT_CONSOLE=str(self.dir / 'console'),
-                           OMARCHY_MAC_ENCRYPT_FAILED_FILE=str(self.dir / 'failed'),
-                           OMARCHY_MAC_ENCRYPT_PROGRESS_FILE=str(self.dir / 'progress'),
-                           **getattr(self, 'env', {})),
-            text=True, capture_output=True, timeout=30)
+            ''')
         log = self.dir / 'log'
         result.log = log.read_text().splitlines() if log.exists() else []
         result.failure = (self.dir / 'failed').read_text() if (self.dir / 'failed').exists() else ''
@@ -725,6 +728,184 @@ class PerInstallIDTests(unittest.TestCase):
                 self.assertNotIn('handoff main', ' '.join(result.log))
 
 
+
+
+class ExternalRootDiskTests(unittest.TestCase):
+    """install-ids may place Root on another disk than the handed-off ESP disk.
+
+    The install-ids root_partuuid is then the pin: Root is allowed on another
+    disk only when its partition UUID matches it. Boot stays on the handed-off
+    EFI disk, and a copied root on the external disk is refused there too.
+    """
+
+    def fixture(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        fixture = HandoffFixture(temporary.name)
+        fixture.handoff()
+        fixture.devices['/dev/fixture/root']['disk'] = 'sda'
+        return fixture
+
+    def check_root(self, fixture, partuuid=ROOT_PARTUUID):
+        result = fixture.bash(f'''
+            set -euo pipefail
+            source "{ROOT}/vendor/omarchy-mac-encrypt"
+            {ADAPTER}
+            ESP_DEVICE=/dev/disk/by-partuuid/{ESP_PARTUUID}
+            ROOT_DEV=/dev/fixture/root
+            AURORA_ROOT_UUID={ROOT_UUID}
+            AURORA_ROOT_PARTUUID={partuuid}
+            omarchy_mac_encrypt_check_root_device
+            ''')
+        failed = fixture.dir / 'failed'
+        return result, (failed.read_text() if failed.exists() else '')
+
+    def test_root_on_another_disk_is_allowed_with_its_install_ids_partuuid(self):
+        result, failure = self.check_root(self.fixture())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(failure, '')
+
+    def test_root_on_another_disk_is_refused_without_matching_install_ids(self):
+        for partuuid in ('', '77777777-7777-4888-9999-aaaaaaaaaaaa'):
+            with self.subTest(partuuid=partuuid or 'empty'):
+                result, failure = self.check_root(self.fixture(), partuuid)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('Root is not a partition on the handed-off EFI disk', failure)
+
+    def test_root_on_the_handed_off_disk_needs_no_install_ids_pin(self):
+        fixture = self.fixture()
+        fixture.devices['/dev/fixture/root']['disk'] = 'nvme0n1'
+        result, failure = self.check_root(fixture, '')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(failure, '')
+
+    def test_a_copied_root_on_the_external_disk_is_refused(self):
+        fixture = self.fixture()
+        fixture.devices['/dev/fixture/old-root'] = dict(
+            fixture.devices['/dev/fixture/root'], partuuid='77777777-7777-4888-9999-aaaaaaaaaaaa')
+        result, failure = self.check_root(fixture)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('Partitions on /dev/sda share this installation', failure)
+        self.assertIn(f'Root ID {ROOT_UUID}', failure)
+
+    def test_only_boot_stays_on_the_handed_off_disk(self):
+        fixture = self.fixture()
+        result = fixture.bash(f'''
+            set -euo pipefail
+            source "{ROOT}/vendor/omarchy-mac-encrypt"
+            {ADAPTER}
+            ESP_DEVICE=/dev/disk/by-partuuid/{ESP_PARTUUID}
+            aurora_partition_on_esp_disk /dev/fixture/boot
+            ! aurora_partition_on_esp_disk /dev/fixture/root
+            ''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_root_is_waited_for_before_its_partition_uuid_is_resolved(self):
+        fixture = self.fixture()
+        result = fixture.bash(f'''
+            set -euo pipefail
+            source "{ROOT}/vendor/omarchy-mac-encrypt"
+            {ADAPTER}
+            udevadm() {{ echo "udevadm $*" >> "$FIXTURE/events"; touch "$FIXTURE/root-present"; }}
+            aurora_partuuid_device() {{
+                [[ -e "$FIXTURE/root-present" && $1 == {ROOT_PARTUUID} ]] || return 1
+                echo /dev/fixture/root
+            }}
+            AURORA_ROOT_PARTUUID={ROOT_PARTUUID}
+            omarchy_mac_encrypt_resolve_root
+            printf '%s\\n' "$ROOT_DEV"
+            ''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip(), '/dev/fixture/root')
+        events = (fixture.dir / 'events').read_text()
+        self.assertIn(f'udevadm wait --timeout=60 /dev/disk/by-partuuid/{ROOT_PARTUUID}', events)
+
+    def test_a_missing_external_root_names_its_partition_uuid(self):
+        fixture = self.fixture()
+        result = fixture.bash(f'''
+            set -euo pipefail
+            source "{ROOT}/vendor/omarchy-mac-encrypt"
+            {ADAPTER}
+            udevadm() {{ :; }}
+            aurora_partuuid_device() {{ return 1; }}
+            AURORA_ROOT_PARTUUID={ROOT_PARTUUID}
+            omarchy_mac_encrypt_resolve_root
+            ''')
+        failure = (fixture.dir / 'failed').read_text()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"root partition {ROOT_PARTUUID} is missing", failure)
+
+    def test_a_root_copy_on_another_disk_cannot_replace_the_one_on_the_handed_off_disk(self):
+        fixture = self.fixture()
+        fixture.devices['/dev/fixture/root']['disk'] = 'nvme0n1'
+        fixture.devices['/dev/fixture/usb-root'] = dict(
+            fixture.devices['/dev/fixture/root'], disk='sda')
+        result = fixture.bash(f'''
+            set -euo pipefail
+            source "{ROOT}/vendor/omarchy-mac-encrypt"
+            {ADAPTER}
+            ESP_DEVICE=/dev/disk/by-partuuid/{ESP_PARTUUID}
+            udevadm() {{ :; }}
+            aurora_partuuid_devices() {{ printf '%s\\n' /dev/fixture/usb-root /dev/fixture/root; }}
+            AURORA_ROOT_PARTUUID={ROOT_PARTUUID}
+            omarchy_mac_encrypt_resolve_root
+            printf '%s\\n' "$ROOT_DEV"
+            ''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip(), '/dev/fixture/root')
+
+    def test_root_copies_on_several_other_disks_are_refused(self):
+        fixture = self.fixture()
+        fixture.devices['/dev/fixture/usb2-root'] = dict(
+            fixture.devices['/dev/fixture/root'], disk='sdb')
+        result = fixture.bash(f'''
+            set -euo pipefail
+            source "{ROOT}/vendor/omarchy-mac-encrypt"
+            {ADAPTER}
+            ESP_DEVICE=/dev/disk/by-partuuid/{ESP_PARTUUID}
+            udevadm() {{ :; }}
+            aurora_partuuid_devices() {{ printf '%s\\n' /dev/fixture/root /dev/fixture/usb2-root; }}
+            AURORA_ROOT_PARTUUID={ROOT_PARTUUID}
+            omarchy_mac_encrypt_resolve_root
+            ''')
+        failure = (fixture.dir / 'failed').read_text()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('several partitions have this installation', failure)
+
+    def test_aurora_ids_partition_root_prefers_the_handed_off_disk(self):
+        fixture = self.fixture()
+        fixture.devices['/dev/fixture/root']['disk'] = 'nvme0n1'
+        fixture.devices['/dev/fixture/usb-root'] = dict(
+            fixture.devices['/dev/fixture/root'], disk='sda')
+        fixture.devices['/dev/fixture/usb2-root'] = dict(
+            fixture.devices['/dev/fixture/root'], disk='sdb')
+        cases = (
+            ('handed-off over copy', '"/dev/fixture/usb-root" "/dev/fixture/root"', 0,
+             '/dev/fixture/root', ''),
+            ('sole copy on another disk', '"/dev/fixture/usb-root"', 0,
+             '/dev/fixture/usb-root', ''),
+            ('copies on two other disks', '"/dev/fixture/usb-root" "/dev/fixture/usb2-root"', 1,
+             '', 'several partitions have the Root partition UUID'),
+            ('missing', '', 1, '', f'the Root partition {ROOT_PARTUUID} is missing'),
+        )
+        for name, devices, code, output, error in cases:
+            with self.subTest(case=name):
+                (fixture.dir / 'failed').unlink(missing_ok=True)
+                result = fixture.bash(f'''
+                    set -euo pipefail
+                    source "{ROOT}/vendor/omarchy-mac-encrypt"
+                    {ADAPTER}
+                    ESP_DEVICE=/dev/disk/by-partuuid/{ESP_PARTUUID}
+                    udevadm() {{ :; }}
+                    readlink() {{ printf '%s\\n' "${{@: -1}}"; }}
+                    aurora_partuuid_devices() {{ for d in {devices}; do printf '%s\\n' "$d"; done; }}
+                    aurora_ids_partition {ROOT_PARTUUID} Root
+                    ''')
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                if code == 0:
+                    self.assertEqual(result.stdout.strip(), output)
+                else:
+                    self.assertIn(error, (fixture.dir / 'failed').read_text())
 
 
 class ReencryptResumeTests(unittest.TestCase):

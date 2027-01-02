@@ -27,6 +27,9 @@ cleanup() {
     if cryptsetup status root >/dev/null 2>&1; then timeout --kill-after=2s 5s cryptsetup close root; fi
     timeout --kill-after=2s 5s losetup -d "$loop"
   }
+  for extra in "${loop_extboot:-}" "${loop_extroot:-}"; do
+    [[ -z $extra ]] || timeout --kill-after=2s 5s losetup -d "$extra"
+  done
 }
 trap cleanup EXIT
 truncate -s 1900M "$scratch/disk.raw"
@@ -83,6 +86,9 @@ EOF
 printf 'options root=UUID=%s rw rootflags=subvol=root\n' "$image_root" > "$scratch/mnt/loader/entries/aurora.conf"
 touch "$scratch/mnt/grub2/aurora-boot-$image_boot" "$scratch/mnt/grub/aurora-boot-$image_boot"
 umount "$scratch/mnt"
+# A pristine copy of the image for the external-root case at the end.
+dd if="${boot[A]}" of="$scratch/image-boot.raw" bs=4M status=none
+dd if="${root[A]}" of="$scratch/image-root.raw" bs=4M status=none
 # The installer writes the same image to B.
 dd if="${boot[A]}" of="${boot[B]}" bs=4M conv=fsync status=none
 dd if="${root[A]}" of="${root[B]}" bs=4M conv=fsync status=none
@@ -301,3 +307,76 @@ cryptsetup close root
 ids=$(for p in "${esp[@]}" "${boot[@]}"; do blkid -c /dev/null -s UUID -o value "$p"; done; printf '%s\n%s\n' "${new_root[A]}" "${new_root[B]}")
 [[ $(sort -u <<< "$ids" | wc -l) == 6 ]]
 echo 'PASS the same image installed twice: each first boot gave its own Boot and Root new UUIDs (Btrfs fsid by a metadata UUID change, or by finishing an interrupted full rewrite), rewrote only its own fstab, image layout, command lines and GRUB/Limine configuration, encrypted only its own root with its own key, finished after an interrupted first boot, and later boots opened each installation'"'"'s own root'
+# Root on a disk other than the handed-off EFI disk: install-ids root_partuuid
+# is the pin. ESP and Boot stay on their disk; a fresh external-root image
+# takes the same first-boot ID rewrite and encryption, and later boots open it.
+truncate -s 256M "$scratch/extboot.raw"
+printf 'label: gpt\nsize=64M,type=U\nsize=128M,type=L\n' | sfdisk "$scratch/extboot.raw"
+truncate -s 736M "$scratch/extroot.raw"
+printf 'label: gpt\nsize=720M,type=L\n' | sfdisk "$scratch/extroot.raw"
+loop_extboot=$(losetup --find --show --partscan "$scratch/extboot.raw")
+loop_extroot=$(losetup --find --show --partscan "$scratch/extroot.raw")
+udevadm settle
+ext_esp=${loop_extboot}p1 ext_boot=${loop_extboot}p2 ext_root=${loop_extroot}p1
+dd if="$scratch/image-boot.raw" of="$ext_boot" bs=4M conv=fsync status=none
+dd if="$scratch/image-root.raw" of="$ext_root" bs=4M conv=fsync status=none
+udevadm settle
+mkfs.vfat -F32 -i "$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')" "$ext_esp" >/dev/null
+esp_partuuid[ext]=$(blkid -s PARTUUID -o value "$ext_esp")
+ext_boot_uuid=$(cat /proc/sys/kernel/random/uuid)
+ext_root_uuid=$(cat /proc/sys/kernel/random/uuid)
+mount "$ext_esp" "$scratch/mnt"
+mkdir -p "$scratch/mnt/omarchy" "$scratch/mnt/aurora" "$scratch/mnt/EFI/BOOT"
+printf 'format=1\nencrypt=1\nlane=edge\n' > "$scratch/mnt/omarchy/install.conf"
+cat > "$scratch/mnt/aurora/install-ids" <<EOF
+format=1
+image_esp_serial=$image_esp
+esp_serial=$(blkid -s UUID -o value "$ext_esp")
+image_boot_uuid=$image_boot
+image_root_uuid=$image_root
+boot_partuuid=$(blkid -s PARTUUID -o value "$ext_boot")
+root_partuuid=$(blkid -s PARTUUID -o value "$ext_root")
+boot_uuid=$ext_boot_uuid
+root_uuid=$ext_root_uuid
+EOF
+python3 -B - "$repo/images/harden-grub.py" "$image_boot" > "$scratch/mnt/EFI/BOOT/grub.cfg" <<'PYTHON'
+import runpy, sys
+print(runpy.run_path(sys.argv[1])['arch_stub'](sys.argv[2], '/grub'))
+PYTHON
+printf '/Aurora\n    protocol: linux\n    cmdline: root=UUID=%s rw rootflags=subvol=root\n' "$image_root" > "$scratch/mnt/limine.conf"
+umount "$scratch/mnt"
+printf 'format=1\nroot_uuid=%s\nboot_uuid=%s\nroot_subvolume=root\n' "$image_root" "$image_boot" > "$scratch/layout"
+printf 'root=UUID=%s rootflags=subvol=root rootfstype=btrfs\n' "$image_root" > "$scratch/cmdline"
+rm -f "$scratch/udev-rules/61-aurora-image-root.rules"
+first_boot ext
+[[ ! -e $scratch/failure ]]
+[[ $(blkid -c /dev/null -s UUID -o value "$ext_boot") == "$ext_boot_uuid" ]]
+cryptsetup isLuks "$ext_root"
+[[ -b /dev/mapper/root ]]
+[[ $(blkid -c /dev/null -s UUID -o value /dev/mapper/root) == "$ext_root_uuid" ]]
+mount -o subvol=root /dev/mapper/root "$scratch/mnt"
+grep -q "^UUID=${ext_root_uuid} / btrfs" "$scratch/mnt/etc/fstab"
+grep -q "^UUID=${ext_boot_uuid} /boot ext4" "$scratch/mnt/etc/fstab"
+refute grep -rqiF -e "$image_root" -e "$image_boot" -e "$image_esp" "$scratch/mnt/etc"
+umount "$scratch/mnt"
+mount "${ext_boot}" "$scratch/mnt"
+grep -qx "partition=$(blkid -c /dev/null -s PARTUUID -o value "$ext_root")" "$scratch/mnt/omarchy/encrypt.state"
+key=$scratch/mnt/omarchy/luks-key
+[[ $(stat -c %s "$key") == 64 ]]
+grep -q "root=UUID=${ext_root_uuid} " "$scratch/mnt/loader/entries/aurora.conf"
+cryptsetup open --test-passphrase --key-file "$key" "$ext_root"
+umount "$scratch/mnt"
+cryptsetup close root
+# An initramfs rebuilt with the external installation's IDs boots it directly.
+printf 'format=1\nroot_uuid=%s\nboot_uuid=%s\nroot_subvolume=root\n' "$ext_root_uuid" "$ext_boot_uuid" > "$scratch/layout"
+printf 'root=UUID=%s rootflags=subvol=root rootfstype=btrfs\n' "$ext_root_uuid" > "$scratch/cmdline"
+rm -f "$scratch/udev-rules/61-aurora-image-root.rules"
+first_boot ext
+[[ ! -e $scratch/failure ]]
+[[ -b /dev/mapper/root ]]
+[[ $(blkid -c /dev/null -s UUID -o value /dev/mapper/root) == "$ext_root_uuid" ]]
+cryptsetup close root
+# The ESP and Boot of the external-root installation stayed on their own disk.
+[[ $(lsblk -ndo PKNAME "$ext_boot") == "$(lsblk -ndo PKNAME "$ext_esp")" ]]
+[[ $(lsblk -ndo PKNAME "$ext_root") != "$(lsblk -ndo PKNAME "$ext_esp")" ]]
+echo 'PASS an external root on another disk: install-ids booted it on first boot and later, rewrote its IDs, encrypted only its root, and left ESP and Boot on the handed-off disk'

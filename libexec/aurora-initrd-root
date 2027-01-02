@@ -262,13 +262,58 @@ omarchy_mac_encrypt_mount_boot() {
   BOOT_MOUNTED=1
 }
 
+# Whether $1 is a partition on the disk this Mac started from: the disk that
+# carries the handed-off EFI partition.
+aurora_partition_on_esp_disk() {
+  local parent
+  parent=$(lsblk -ndo PKNAME "$1")
+  [[ -n $parent && $parent == "$(lsblk -ndo PKNAME "$ESP_DEVICE")" ]]
+}
+
+# Every block device with this PARTUUID, one per line. A clone that kept the
+# partition UUIDs is listed beside the original.
+aurora_partuuid_devices() {
+  local device
+  while IFS= read -r device; do
+    [[ -n $device && -b $device ]] && printf '%s\n' "$device"
+  done < <(blkid -c /dev/null -o device -t "PARTUUID=$1" 2>/dev/null || true)
+}
+
+# The partition with PARTUUID $1 to use. A partition on the handed-off EFI
+# disk wins, so a copy elsewhere cannot replace it. Another disk is accepted
+# only when exactly one partition in the whole system has this PARTUUID.
+# Returns 1 when no partition has it, 2 when several do and none is on the
+# handed-off EFI disk.
+aurora_partuuid_device() {
+  local partuuid=$1 device on_esp='' sole='' count=0
+  while IFS= read -r device; do
+    count=$((count + 1))
+    sole=$device
+    if aurora_partition_on_esp_disk "$device"; then
+      on_esp=$device
+    fi
+  done < <(aurora_partuuid_devices "$partuuid")
+  (( count > 0 )) || return 1
+  [[ -n $on_esp ]] || (( count == 1 )) || return 2
+  printf '%s\n' "${on_esp:-$sole}"
+}
+
+# The resolved root must be a partition on the handed-off EFI disk, unless
+# this installation's install-ids names its partition UUID: an installer may
+# place Root on another disk, such as an external SSD, and then the partition
+# UUID in install-ids is the pin. Boot always stays on the handed-off disk.
 omarchy_mac_encrypt_check_root_device() {
-  local type parent esp_parent uuid
+  local type parent uuid
   type=$(lsblk -ndo TYPE "$ROOT_DEV")
   parent=$(lsblk -ndo PKNAME "$ROOT_DEV")
-  esp_parent=$(lsblk -ndo PKNAME "$ESP_DEVICE")
-  [[ $type == part && -n $parent && $parent == "$esp_parent" ]] ||
+  [[ $type == part && -n $parent ]] ||
     omarchy_mac_encrypt_fail 'Root is not a partition on the handed-off EFI disk'
+  if ! aurora_partition_on_esp_disk "$ROOT_DEV"; then
+    uuid=$(omarchy_mac_encrypt_partuuid "$ROOT_DEV")
+    [[ -n $AURORA_ROOT_PARTUUID && $uuid == "$AURORA_ROOT_PARTUUID" ]] ||
+      omarchy_mac_encrypt_fail 'Root is not a partition on the handed-off EFI disk'
+    aurora_refuse_shared_ids "$parent"
+  fi
   if [[ $(omarchy_mac_encrypt_fstype "$ROOT_DEV") == btrfs ]]; then
     uuid=$(blkid -c /dev/null -s UUID -o value "$ROOT_DEV")
     [[ $uuid == "$AURORA_ROOT_UUID" ]] || omarchy_mac_encrypt_fail 'Root UUID differs from this image'
@@ -636,15 +681,27 @@ aurora_read_install_ids() {
   AURORA_IDS_ROOT_UUID=$root
 }
 
-# The partition with this UUID, on the disk this Mac started from.
+# The partition with this UUID. Boot must be on the disk this Mac started
+# from. Root may be on another disk (for example an external SSD) when
+# install-ids names its partition UUID: a copy on the handed-off disk wins,
+# and another disk is accepted only when exactly one partition has the UUID.
 aurora_ids_partition() {
-  local partuuid=$1 what=$2 device=/dev/disk/by-partuuid/$1 parent
-  udevadm wait --timeout=60 "$device" 2>/dev/null || true
-  [[ -b $device ]] || aurora_ids_fail "the $what partition $partuuid is missing"
-  device=$(readlink -f "$device")
-  parent=$(lsblk -ndo PKNAME "$device")
-  [[ -n $parent && $parent == "$(lsblk -ndo PKNAME "$ESP_DEVICE")" ]] ||
-    aurora_ids_fail "the $what partition $partuuid is not on the disk this Mac started from"
+  local partuuid=$1 what=$2 device rc=0
+  udevadm wait --timeout=60 "/dev/disk/by-partuuid/$partuuid" 2>/dev/null || true
+  if [[ $what == Boot ]]; then
+    device=$(readlink -f "/dev/disk/by-partuuid/$partuuid") || device=''
+    [[ -n $device && -b $device ]] || aurora_ids_fail "the $what partition $partuuid is missing"
+    aurora_partition_on_esp_disk "$device" ||
+      aurora_ids_fail "the $what partition $partuuid is not on the disk this Mac started from"
+  else
+    device=$(aurora_partuuid_device "$partuuid") || rc=$?
+    if (( rc == 2 )); then
+      aurora_ids_fail "several partitions have the $what partition UUID $partuuid and none is on the disk this Mac started from"
+    fi
+    [[ $rc == 0 && -n $device ]] || aurora_ids_fail "the $what partition $partuuid is missing"
+    device=$(readlink -f "$device") || device=''
+    [[ -n $device ]] || aurora_ids_fail "the $what partition $partuuid is missing"
+  fi
   printf '%s\n' "$device"
 }
 
@@ -1005,8 +1062,17 @@ aurora_install_ids() {
 eval "$(declare -f omarchy_mac_encrypt_resolve_root | sed '1s/^omarchy_mac_encrypt_resolve_root/aurora_vendor_resolve_root/')"
 omarchy_mac_encrypt_resolve_root() {
   if [[ -n $AURORA_ROOT_PARTUUID ]]; then
-    ROOT_DEV=$(omarchy_mac_encrypt_find_by_partuuid "$AURORA_ROOT_PARTUUID") ||
+    local device rc=0
+    # Root may be on an external disk that udev enumerates after this unit starts.
+    udevadm wait --timeout=60 "/dev/disk/by-partuuid/$AURORA_ROOT_PARTUUID" 2>/dev/null || true
+    device=$(aurora_partuuid_device "$AURORA_ROOT_PARTUUID") || rc=$?
+    if (( rc == 2 )); then
+      omarchy_mac_encrypt_fail "several partitions have this installation's root partition UUID $AURORA_ROOT_PARTUUID and none is on the handed-off EFI disk"
+    fi
+    if (( rc != 0 )) || [[ -z $device ]]; then
       omarchy_mac_encrypt_fail "this installation's root partition $AURORA_ROOT_PARTUUID is missing"
+    fi
+    ROOT_DEV=$device
     return 0
   fi
   aurora_vendor_resolve_root
