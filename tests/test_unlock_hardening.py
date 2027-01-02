@@ -385,6 +385,42 @@ class KeyboardTests(unittest.TestCase):
                 for name in ('ordinary', 'alternate'):
                     self.assertFalse((root / name).exists())
 
+    def test_mkinitcpio_needs_room_to_replace_boot_images(self):
+        # A 16 KiB image needs strictly more than 20 KiB free, otherwise
+        # mkinitcpio writes in place. Allow for earlier presets growing too.
+        stubs = r"""
+            command() { [[ ${2:-} != dracut && ${2:-} != lsinitcpio ]] && builtin command "$@"; }
+            stat() {
+                if [[ $1 == -f ]]; then
+                    [[ $available != unknown ]] || return 1
+                    echo "$available 4096"
+                elif [[ $fallback == separate && ${!#} == *fallback* ]]; then
+                    echo '0 8192'
+                else
+                    builtin command stat "$@"
+                fi
+            }
+            mkinitcpio() { echo built; }
+        """
+        cases = [('none', 5, False), ('none', 6, True), ('none', 'unknown', False),
+                 ('same', 6, False), ('same', 7, True), ('separate', 6, True)]
+        for fallback, available, ok in cases:
+            with self.subTest(fallback=fallback, available=available), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                boot = root / 'boot'
+                boot.mkdir()
+                (boot / 'initramfs-test.img').write_bytes(bytes(16384))
+                if fallback != 'none':
+                    (boot / 'initramfs-test-fallback.img').write_bytes(bytes(8192))
+                for name in ('initramfs-rescue.img', 'initrd.img-kdump'):
+                    (boot / name).write_bytes(bytes(65536))
+                action = f'fallback={fallback}; available={available}; rebuild_initrds'
+                result = self.run_keyboard(root, action, extra=stubs)
+                self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
+                self.assertEqual(result.stdout.strip(), 'built' if ok else '')
+                if not ok:
+                    self.assertIn('boot image', (root / 'log').read_text())
+
     def test_mkinitcpio_also_needs_room_for_depmod(self):
         stubs = r"""
             command() { [[ ${2:-} != dracut ]] && builtin command "$@"; }

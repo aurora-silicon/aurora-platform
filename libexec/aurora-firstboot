@@ -1172,6 +1172,27 @@ initrd_workspace_fits() {
   done
 }
 
+# mkinitcpio 42.2 writes in place unless free space exceeds the current
+# image size by more than a quarter. A larger keymap can then leave a
+# truncated image. On each filesystem allow one temporary replacement
+# and budget the growth of earlier presets, in either build order.
+initrd_boot_space_fits() {
+  local image device size free block current needed
+  local -A largest=() growth=()
+  for image in "$initrd_dir"/initramfs-*.img "$initrd_dir"/initrd.img-*; do
+    [[ -f $image && $image != *rescue* && $image != *kdump* ]] || continue
+    read -r device size < <(stat -Lc '%d %s' -- "$image") || return 1
+    read -r free block < <(stat -f -c '%a %S' -- "$image") || return 1
+    (( block > 0 )) || return 1
+    current=$(( (size + block - 1) / block ))
+    needed=$(( (size + size / 4) / block + 1 ))
+    if (( current > ${largest[$device]:-0} )); then largest[$device]=$current; fi
+    growth[$device]=$(( ${growth[$device]:-0} + needed - current ))
+    (( free >= ${largest[$device]:-0} + growth[$device] )) || return 1
+  done
+  return 0
+}
+
 rebuild_initrds() {
   if command -v dracut >/dev/null 2>&1; then
     # --regenerate-all writes each kernel's image under dracut's configured
@@ -1185,6 +1206,8 @@ rebuild_initrds() {
       initrd_workspace_fits "$dir" ||
         { warn 'cannot stage the current initrds in temporary storage'; return 1; }
     fi
+    initrd_boot_space_fits ||
+      { warn 'cannot confirm room for a temporary boot image'; return 1; }
     TMPDIR="$dir" mkinitcpio -P
   else
     return 1
