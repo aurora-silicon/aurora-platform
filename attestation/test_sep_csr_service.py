@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
 import reference as ref
+import sep_csr_service as svc_mod
 from sep_csr_service import SepCsrVerifierService, parse_args
 from sep_stage1 import test_verifier as tv
 from sep_stage1 import verifier as v
@@ -63,7 +64,7 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
 
         self.golden_items = [
             (1, 0, "stage1-info", self.official_bundle["coih"]),
-            (2, 0, "secboot-policy", b"stage=stage2;policy=enforce;state=enforcing;flavour=secure"),
+            (2, 0, "secboot-policy", b"stage=stage2;policy=enforce;state=verified;flavour=secure"),
             (4, 0, "dtb", b"apple-silicon-dtb-v1"),
             (5, 0, "kernel", b"vmlinuz-7.3.0-aurora-signed"),
             (7, 6, "cmdline", b"lockdown=integrity module.sig_enforce=1"),
@@ -186,7 +187,7 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
         # exact-set check must still refuse a log that adds a cmdline event or drops one.
         items = [
             (1, 0, "stage1-info", self.official_bundle["coih"]),
-            (2, 0, "secboot-policy", b"stage=stage2;policy=enforce;state=enforcing;flavour=secure"),
+            (2, 0, "secboot-policy", b"stage=stage2;policy=enforce;state=verified;flavour=secure"),
             (4, 0, "dtb", b"apple-silicon-dtb-v1"),
             (5, 0, "kernel", b"u-boot-payload"),
             (6, 0, "prev-stage-0", b"stage1-handoff"),
@@ -246,7 +247,7 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
         # Build a genuine default-on measured-boot (ENFORCE=off, verdict=6) machine evidence set.
         measured_items = [
             (1, 6, "stage1-info", self.official_bundle["coih"]),
-            (2, 6, "secboot-policy", b"stage=stage2;policy=audit;state=measured;flavour=standard"),
+            (2, 6, "secboot-policy", b"stage=stage2;policy=audit;state=unverified;flavour=dev"),
             (4, 6, "dtb", b"apple-silicon-dtb-v1"),
             (5, 6, "kernel", b"vmlinuz-7.3.0-aurora-signed"),
             (7, 6, "cmdline", b"lockdown=integrity module.sig_enforce=1"),
@@ -260,7 +261,7 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
         self.assertEqual(st, 403)
         self.assertEqual(resp["decision"], "REJECT")
 
-        # 2. A measured-boot verifier pinned to the ENFORCE=off CoRIM accepts it and rejects kernel tamper.
+        # 2. Default strict verifier refuses to load a measured-only (ENFORCE=off) CoRIM.
         pub_pem = self.pub_key.public_key().public_bytes(
             serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
         )
@@ -279,17 +280,32 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
         (m_dir / "stage1.macho").write_bytes(self.official_stage1)
         (m_dir / "stage1_pins.json").write_text(json.dumps({"expected_ecid": self.ecid}))
 
+        with self.assertRaisesRegex(ValueError, "enforcing"):
+            SepCsrVerifierService(
+                m_dir,
+                trust_anchors=self.trust_anchors,
+                require_sealed_hashes_bound=False,
+                allow_expired_oic_leaf=True,
+                now=self.now,
+            )
+
+        # Explicitly opting into measured-only appraisal returns MEASURED_ONLY (never ACCEPT)
+        # and still rejects kernel tamper.
         m_svc = SepCsrVerifierService(
             m_dir,
             trust_anchors=self.trust_anchors,
             require_sealed_hashes_bound=False,
+            allow_measured_only=True,
             allow_expired_oic_leaf=True,
             now=self.now,
         )
         m_ch = m_svc.issue_challenge()
         st, resp = m_svc.appraise(self._make_submission(m_ch["challenge"], measured_items))
         self.assertEqual(st, 200, resp)
-        self.assertEqual(resp["decision"], "ACCEPT")
+        self.assertEqual(resp["decision"], "MEASURED_ONLY")
+        self.assertNotIn("ACCEPT", resp["decision"])
+        self.assertFalse(resp["enforcing_policy_verified"])
+        self.assertEqual(resp["boot_policy"], "measured_only")
 
         # Tampered kernel rejected even on measured-boot tier
         m_ch2 = m_svc.issue_challenge()
@@ -372,7 +388,7 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
         initrd_data = b"cpio-initramfs-image-v1"
         full_items = list(self.golden_items) + [
             (2, 0, "prev-stage-0", prev_data),
-            (6, 6, "initramfs", initrd_data),
+            (6, 0, "initramfs", initrd_data),
         ]
         ex_dir = self.root / "release-with-extras"
         ex_dir.mkdir()
@@ -382,7 +398,7 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
             "expected_ecid": self.ecid,
             "extra_components": {
                 "prev-stage-0": {"sha384": hashlib.sha384(prev_data).hexdigest(), "verdict": 0},
-                "initramfs": {"sha384": hashlib.sha384(initrd_data).hexdigest(), "verdict": 6},
+                "initramfs": {"sha384": hashlib.sha384(initrd_data).hexdigest(), "verdict": 0},
             },
         }))
         ex_svc = SepCsrVerifierService(
@@ -547,7 +563,7 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
             (6, 5, "esp-initramfs", b"initramfs-esp-direct"),
             (2, 6, "prev-stage-0", b"stage1;audit;next-stage;measured;0123456789abcdef;1;" + b"b" * 64),
             (1, 6, "stage1-info", self.official_bundle["coih"]),
-            (8, 6, "secboot-policy", b"stage=stage2;policy=audit;state=measured"),
+            (8, 6, "secboot-policy", b"stage=stage2;policy=audit;state=unverified;flavour=dev"),
             (7, 6, "cmdline", b"root=UUID=1234 quiet"),
         ]
         pub_pem = self.pub_key.public_key().public_bytes(
@@ -569,10 +585,20 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
         (esp_dir / "stage1.macho").write_bytes(self.official_stage1)
         (esp_dir / "stage1_pins.json").write_text(json.dumps({"expected_ecid": self.ecid}))
 
+        with self.assertRaisesRegex(ValueError, "enforcing"):
+            SepCsrVerifierService(
+                esp_dir,
+                trust_anchors=self.trust_anchors,
+                require_sealed_hashes_bound=False,
+                allow_expired_oic_leaf=True,
+                now=self.now,
+            )
+
         svc = SepCsrVerifierService(
             esp_dir,
             trust_anchors=self.trust_anchors,
             require_sealed_hashes_bound=False,
+            allow_measured_only=True,
             allow_expired_oic_leaf=True,
             now=self.now,
         )
@@ -588,7 +614,9 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
             sub = self._make_submission(ch["challenge"], esp_items, flags=0x06, rko=0x2000000000000000)
             st, resp = _http_post(f"{base}/sep-csr-attest", sub)
             self.assertEqual(st, 200, resp)
-            self.assertEqual(resp["decision"], "ACCEPT")
+            self.assertEqual(resp["decision"], "MEASURED_ONLY")
+            self.assertNotIn("ACCEPT", resp["decision"])
+            self.assertFalse(resp["enforcing_policy_verified"])
 
             # Replay rejected
             st, resp = _http_post(f"{base}/sep-csr-attest", sub)
@@ -758,6 +786,328 @@ class SepCsrHttpServiceTests(tv._OskaDakFixtureMixin, unittest.TestCase):
         ch_subca = subca_expired_svc.issue_challenge()
         st, resp = subca_expired_svc.appraise(self._make_submission(ch_subca["challenge"], self.golden_items))
         self.assertEqual(st, 403, resp)
+
+    def _write_release(self, name: str, items, *, pins: dict | None = None) -> Path:
+        pub_pem = self.pub_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        manifest = {
+            "release": f"aurora-policy-{name}",
+            "expires": int(time.time()) + 3600,
+            "values": {n: hashlib.sha384(d).hexdigest() for _, _, n, d in items},
+            "verdicts": {n: vd for _, vd, n, _ in items},
+        }
+        corim = ref.assemble(manifest, pub_pem, _sign_es256(self.pub_key, ref.signing_input(manifest, pub_pem)))
+        rel = self.root / f"release-policy-{name}"
+        rel.mkdir()
+        (rel / "manifest.json").write_text(json.dumps(manifest))
+        (rel / "publisher.pem").write_bytes(pub_pem)
+        (rel / "release.cbor").write_bytes(corim)
+        (rel / "stage1.macho").write_bytes(self.official_stage1)
+        pin_obj = {"expected_ecid": self.ecid}
+        if pins:
+            pin_obj.update(pins)
+        (rel / "stage1_pins.json").write_text(json.dumps(pin_obj))
+        return rel
+
+    def test_enforcing_boot_policy_required_for_accept(self):
+        # 1. Real Stage 2 canonical enforcing policy strings (flavour=secure and flavour=dev) ACCEPT.
+        for label, pol in (
+            ("verified-secure", b"stage=stage2;policy=enforce;state=verified;flavour=secure"),
+            ("verified-dev", b"stage=stage2;policy=enforce;state=verified;flavour=dev"),
+        ):
+            with self.subTest(canonical=label):
+                items = [
+                    (8 if n == "secboot-policy" else k, vd, n, pol if n == "secboot-policy" else d)
+                    for k, vd, n, d in self.golden_items
+                ]
+                rel = self._write_release(label, items)
+                svc = SepCsrVerifierService(
+                    rel,
+                    trust_anchors=self.trust_anchors,
+                    require_sealed_hashes_bound=True,
+                    allow_expired_oic_leaf=True,
+                    now=self.now,
+                )
+                ch = svc.issue_challenge()
+                st, resp = svc.appraise(self._make_submission(ch["challenge"], items))
+                self.assertEqual(st, 200, resp)
+                self.assertEqual(resp["decision"], "ACCEPT")
+                self.assertTrue(resp["enforcing_policy_verified"])
+                self.assertEqual(resp["boot_policy"], "enforcing")
+                self.assertEqual(resp["secboot_policy"]["policy"], "enforce")
+                self.assertEqual(resp["secboot_policy"]["state"], "verified")
+
+        # 2. Non-enforcing policies or non-verified boot components MUST be refused by default
+        #    and MUST NOT return ACCEPT even under allow_measured_only=True.
+        non_enforcing_cases = [
+            (
+                "audit-string-with-zero-verdict",
+                [(8 if n == "secboot-policy" else k, vd, n,
+                  b"stage=stage2;policy=audit;state=unverified;flavour=secure" if n == "secboot-policy" else d)
+                 for k, vd, n, d in self.golden_items],
+            ),
+            (
+                "partial-state-with-zero-verdict",
+                [(8 if n == "secboot-policy" else k, vd, n,
+                  b"stage=stage2;policy=enforce;state=partial;flavour=secure" if n == "secboot-policy" else d)
+                 for k, vd, n, d in self.golden_items],
+            ),
+            (
+                "policy-off-with-zero-verdict",
+                [(8 if n == "secboot-policy" else k, vd, n,
+                  b"stage=stage2;policy=off;state=unverified;flavour=dev" if n == "secboot-policy" else d)
+                 for k, vd, n, d in self.golden_items],
+            ),
+            (
+                "unverified-stage1-info",
+                [(k, 6 if n == "stage1-info" else vd, n, d) for k, vd, n, d in self.golden_items],
+            ),
+            (
+                "unverified-initramfs",
+                list(self.golden_items) + [(6, 6, "initramfs", b"initrd-measured-only")],
+            ),
+            (
+                "test-key-kernel",
+                [(k, 7 if n == "kernel" else vd, n, d) for k, vd, n, d in self.golden_items],
+            ),
+            (
+                "unsigned-cmdline",
+                [(k, 5 if n == "cmdline" else vd, n, d) for k, vd, n, d in self.golden_items],
+            ),
+            (
+                "unverified-prev-stage",
+                list(self.golden_items) + [(2, 6, "prev-stage-0", b"stage1;audit;next-stage;measured;0123456789abcdef;1;" + b"a" * 64)],
+            ),
+        ]
+        for label, items in non_enforcing_cases:
+            with self.subTest(rejected=label):
+                rel = self._write_release(label, items)
+                with self.assertRaisesRegex(ValueError, "enforcing"):
+                    SepCsrVerifierService(
+                        rel,
+                        trust_anchors=self.trust_anchors,
+                        require_sealed_hashes_bound=True,
+                        allow_expired_oic_leaf=True,
+                        now=self.now,
+                    )
+                m_svc = SepCsrVerifierService(
+                    rel,
+                    trust_anchors=self.trust_anchors,
+                    require_sealed_hashes_bound=True,
+                    allow_measured_only=True,
+                    allow_expired_oic_leaf=True,
+                    now=self.now,
+                )
+                ch = m_svc.issue_challenge()
+                st, resp = m_svc.appraise(self._make_submission(ch["challenge"], items))
+                self.assertEqual(st, 200, resp)
+                self.assertEqual(resp["decision"], "MEASURED_ONLY")
+                self.assertNotIn("ACCEPT", resp["decision"])
+                self.assertFalse(resp["enforcing_policy_verified"])
+
+        # 3. Extra unverified event in AURMBL01 under require_exact_components=False MUST still be
+        #    rejected by the enforcing policy gate at appraisal time (hardware-quoted log check).
+        subset_svc = SepCsrVerifierService(
+            self.rel_dir,
+            trust_anchors=self.trust_anchors,
+            require_sealed_hashes_bound=True,
+            require_exact_components=False,
+            allow_expired_oic_leaf=True,
+            now=self.now,
+        )
+        ch_sub = subset_svc.issue_challenge()
+        extra_unverified = list(self.golden_items) + [(6, 6, "initramfs", b"extra-unverified-initrd")]
+        st, resp = subset_svc.appraise(self._make_submission(ch_sub["challenge"], extra_unverified))
+        self.assertEqual(st, 403, resp)
+        self.assertEqual(resp["decision"], "REJECT")
+        self.assertIn("enforcing", resp["reason"])
+
+        # 4. Extended enforcing policy string pinned via stage1_pins.json (and optional evidence check).
+        ext_pol = "stage=stage2;policy=enforce;state=verified;flavour=secure;pq=1"
+        ext_items = [
+            (8 if n == "secboot-policy" else k, vd, n, ext_pol.encode("ascii") if n == "secboot-policy" else d)
+            for k, vd, n, d in self.golden_items
+        ]
+        # Without pin, unrecognized policy digest fails closed at load.
+        rel_unpinned = self._write_release("ext-unpinned", ext_items)
+        with self.assertRaisesRegex(ValueError, "enforcing"):
+            SepCsrVerifierService(rel_unpinned, trust_anchors=self.trust_anchors, now=self.now)
+        # Mismatched secboot_policy pin fails closed at load.
+        rel_bad_pin = self._write_release("ext-badpin", ext_items, pins={"secboot_policy": "stage=stage2;policy=enforce;state=verified;flavour=secure"})
+        with self.assertRaisesRegex(ValueError, "secboot_policy"):
+            SepCsrVerifierService(rel_bad_pin, trust_anchors=self.trust_anchors, now=self.now)
+        # Non-enforcing secboot_policy pin fails closed at load.
+        audit_pol = "stage=stage2;policy=audit;state=unverified;flavour=secure"
+        audit_pin_items = [
+            (8 if n == "secboot-policy" else k, vd, n, audit_pol.encode("ascii") if n == "secboot-policy" else d)
+            for k, vd, n, d in self.golden_items
+        ]
+        rel_audit_pin = self._write_release("audit-pin", audit_pin_items, pins={"secboot_policy": audit_pol})
+        with self.assertRaisesRegex(ValueError, "enforcing"):
+            SepCsrVerifierService(rel_audit_pin, trust_anchors=self.trust_anchors, now=self.now)
+        # Matching enforcing secboot_policy pin ACCEPTS, and tampered client secboot_policy_evidence REJECTS.
+        rel_pinned = self._write_release("ext-pinned", ext_items, pins={"secboot_policy": ext_pol})
+        ext_svc = SepCsrVerifierService(
+            rel_pinned,
+            trust_anchors=self.trust_anchors,
+            require_sealed_hashes_bound=True,
+            allow_expired_oic_leaf=True,
+            now=self.now,
+        )
+        ch_ok = ext_svc.issue_challenge()
+        sub_ok = self._make_submission(ch_ok["challenge"], ext_items)
+        sub_ok["secboot_policy_evidence"] = ext_pol
+        st, resp = ext_svc.appraise(sub_ok)
+        self.assertEqual(st, 200, resp)
+        self.assertEqual(resp["decision"], "ACCEPT")
+        self.assertEqual(resp["secboot_policy"]["pq"], "1")
+
+        ch_bad = ext_svc.issue_challenge()
+        sub_bad = self._make_submission(ch_bad["challenge"], ext_items)
+        sub_bad["secboot_policy_evidence"] = "stage=stage2;policy=enforce;state=verified;flavour=secure"
+        st, resp = ext_svc.appraise(sub_bad)
+        self.assertEqual(st, 403, resp)
+        self.assertEqual(resp["decision"], "REJECT")
+
+        # 5. CLI flag defaults to enforcing-only and supports explicit --allow-measured-only opt-in.
+        cli_default = parse_args([str(self.rel_dir), "--trust-anchors", "/tmp/anchors.json"])
+        self.assertFalse(cli_default.allow_measured_only)
+        cli_opt = parse_args([str(self.rel_dir), "--trust-anchors", "/tmp/anchors.json", "--allow-measured-only"])
+        self.assertTrue(cli_opt.allow_measured_only)
+
+    def test_secboot_policy_matches_aura_secboot_format(self):
+        # Derive every Stage 2 secboot-policy string directly from the format and
+        # vocabularies in aura/src/secboot.c:
+        #   secboot_export_fdt():
+        #     snprintf(pol, sizeof(pol), "stage=%s;policy=%s;state=%s;flavour=%s",
+        #              stage_name, policy_name(), state, flavour_name)
+        #   stage_name   = "stage2" (under ESP_STAGE2)
+        #   policy_name  = "enforce" | "audit" | "off"
+        #   state        = "verified" (mine && prev_verified)
+        #                | "partial" (mine && !prev_verified)
+        #                | "unverified" (!mine)
+        #   flavour_name = "secure" | "dev"
+        aura_fmt = "stage={stage};policy={policy};state={state};flavour={flavour}"
+        valid_policies = ("enforce", "audit", "off")
+        valid_states = ("verified", "partial", "unverified")
+        valid_flavours = ("secure", "dev")
+        all_aura_strings = {
+            aura_fmt.format(stage="stage2", policy=p, state=s, flavour=f)
+            for p in valid_policies
+            for s in valid_states
+            for f in valid_flavours
+        }
+        expected_enforcing = {
+            aura_fmt.format(stage="stage2", policy="enforce", state="verified", flavour=f)
+            for f in valid_flavours
+        }
+
+        self.assertEqual(set(svc_mod._CANONICAL_ENFORCING_POLICIES.values()), expected_enforcing)
+
+        # Across the entire aura/src/secboot.c Cartesian product, only policy=enforce
+        # + state=verified (flavour=secure or dev) satisfies the enforcing requirement,
+        # even if verdicts were forged to 0/verified or supplied via secboot_policy_evidence.
+        base_verdicts = {
+            "stage1-info": 0,
+            "secboot-policy": 0,
+            "dtb": 0,
+            "kernel": 0,
+            "cmdline": 6,
+        }
+        for pol in sorted(all_aura_strings):
+            comps = {
+                "stage1-info": hashlib.sha384(b"coih").digest(),
+                "secboot-policy": hashlib.sha384(pol.encode("ascii")).digest(),
+                "dtb": hashlib.sha384(b"dtb").digest(),
+                "kernel": hashlib.sha384(b"kernel").digest(),
+                "cmdline": hashlib.sha384(b"cmdline").digest(),
+            }
+            want_ok = pol in expected_enforcing
+            for ev in (None, pol):
+                with self.subTest(policy=pol, evidence=ev is not None):
+                    ok, _, reason = svc_mod._evaluate_boot_policy(
+                        comps, base_verdicts, secboot_policy_evidence=ev
+                    )
+                    self.assertEqual(ok, want_ok, f"{pol} (ev={ev is not None}): {reason}")
+
+        # Non-aura invented states/flavours (such as state=enforcing or state=measured)
+        # must never be accepted, even if explicitly pinned in stage1_pins.json.
+        for bogus in (
+            "stage=stage2;policy=enforce;state=enforcing;flavour=secure",
+            "stage=stage2;policy=enforce;state=enforcing;flavour=dev",
+            "stage=stage2;policy=enforce;state=verified;flavour=standard",
+            "stage=stage2;policy=audit;state=measured;flavour=standard",
+        ):
+            with self.subTest(bogus=bogus):
+                bogus_items = [
+                    (8 if n == "secboot-policy" else k, vd, n, bogus.encode("ascii") if n == "secboot-policy" else d)
+                    for k, vd, n, d in self.golden_items
+                ]
+                rel_bogus = self._write_release(
+                    f"bogus-{hashlib.sha256(bogus.encode()).hexdigest()[:8]}",
+                    bogus_items,
+                    pins={"secboot_policy": bogus},
+                )
+                with self.assertRaisesRegex(ValueError, "enforcing"):
+                    SepCsrVerifierService(
+                        rel_bogus,
+                        trust_anchors=self.trust_anchors,
+                        allow_expired_oic_leaf=True,
+                        now=self.now,
+                    )
+
+        # Guard sep_csr_vector.json against fixture drift: every secboot-policy payload
+        # in the shared vector must belong to the aura/src/secboot.c vocabulary and match
+        # the expected enforcing vs measured-only service decision.
+        vec = json.loads((Path(__file__).parent / "sep_csr_vector.json").read_text())
+        for tier_name, tier in vec["tiers"].items():
+            pol_entries = [e for e in tier["entries"] if e["name"] == "secboot-policy"]
+            self.assertEqual(len(pol_entries), 1, tier_name)
+            pol_ascii = pol_entries[0]["payload_ascii"]
+            self.assertIn(pol_ascii, all_aura_strings, f"{tier_name} drifted from aura/src/secboot.c: {pol_ascii!r}")
+            vec_items = [
+                (
+                    e["kind"],
+                    e["verdict"],
+                    e["name"],
+                    self.official_bundle["coih"] if e["name"] == "stage1-info" else e["payload_ascii"].encode("ascii"),
+                )
+                for e in tier["entries"]
+            ]
+            rel_vec = self._write_release(f"vec-{tier_name}", vec_items)
+            if tier_name == "enforcing":
+                self.assertIn(pol_ascii, expected_enforcing)
+                svc_vec = SepCsrVerifierService(
+                    rel_vec,
+                    trust_anchors=self.trust_anchors,
+                    allow_expired_oic_leaf=True,
+                    now=self.now,
+                )
+                ch = svc_vec.issue_challenge()
+                st, resp = svc_vec.appraise(self._make_submission(ch["challenge"], vec_items))
+                self.assertEqual(st, 200, resp)
+                self.assertEqual(resp["decision"], "ACCEPT")
+            else:
+                self.assertNotIn(pol_ascii, expected_enforcing)
+                with self.assertRaisesRegex(ValueError, "enforcing"):
+                    SepCsrVerifierService(
+                        rel_vec,
+                        trust_anchors=self.trust_anchors,
+                        allow_expired_oic_leaf=True,
+                        now=self.now,
+                    )
+                svc_vec = SepCsrVerifierService(
+                    rel_vec,
+                    trust_anchors=self.trust_anchors,
+                    allow_measured_only=True,
+                    allow_expired_oic_leaf=True,
+                    now=self.now,
+                )
+                ch = svc_vec.issue_challenge()
+                st, resp = svc_vec.appraise(self._make_submission(ch["challenge"], vec_items))
+                self.assertEqual(st, 200, resp)
+                self.assertEqual(resp["decision"], "MEASURED_ONLY")
 
 
 if __name__ == "__main__":

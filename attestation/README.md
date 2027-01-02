@@ -277,6 +277,16 @@ Pass `--allow-expired-oic-leaf` when verifying installed Macs whose
 (Sub CA validity is still enforced), and `--allow-expired-leaf` only when
 explicitly permitting expired persisted device leaf certificates.
 
+By default, `sep_csr_service.py` requires an enforcing, verified boot policy
+in the hardware-quoted `AURMBL01` log (`secboot-policy` and `stage1-info` and
+all boot components except `cmdline` at verdict `0` / `verified`, no unsigned
+direct-ESP components, and a `secboot-policy` SHA-384 matching a recognized
+enforcing Stage 2 policy string or a hash-matched `secboot_policy` pin in
+`stage1_pins.json`) before returning `ACCEPT`. Non-enforcing or audit-only
+releases fail closed at load unless `--allow-measured-only` is passed, in which
+case valid measured-only evidence returns `MEASURED_ONLY` (`enforcing_policy_verified: false`)
+rather than `ACCEPT`.
+
 `sep_csr_vector.json` provides a shared `sep-csr/1` test vector covering the
 five core components and all eight `enum secboot_verdict` codes (`0..7`).
 Install `sep_csr_service.py` via the opt-in `install-attestation-stage1`

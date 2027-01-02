@@ -13,6 +13,8 @@ over a minimal single-use challenge/response WSGI API:
 """
 import argparse
 import base64
+import hashlib
+import hmac
 import json
 import secrets
 import threading
@@ -27,6 +29,102 @@ from sep_stage1 import verifier as sep_verifier
 MAX_BODY = 2 << 20
 CHALLENGE_TTL = 120
 MAX_PENDING_CHALLENGES = 1024
+SECBOOT_VERIFIED = 0
+SECBOOT_MEASURED = 6
+_UNSIGNED_ESP_COMPONENTS = frozenset({"esp-dtb", "esp-kernel", "esp-initramfs"})
+_MEASURED_OK_IN_ENFORCING = frozenset({"cmdline"})
+# Format and vocabulary emitted by aura/src/secboot.c (secboot_export_fdt,
+# policy_name, flavour_name):
+#   snprintf(pol, sizeof(pol), "stage=%s;policy=%s;state=%s;flavour=%s",
+#            stage_name, policy_name(), state, flavour_name)
+# Only state=verified proves both that Stage 1 enforced and verified Stage 2
+# (prev_verified) and that Stage 2 enforced and verified every handed-off payload
+# (mine); state=partial means an earlier stage did not verify Stage 2.
+SECBOOT_POLICY_FORMAT = "stage={stage};policy={policy};state={state};flavour={flavour}"
+SECBOOT_VALID_FLAVOURS = ("secure", "dev")
+_CANONICAL_ENFORCING_POLICIES: dict[bytes, str] = {
+    hashlib.sha384(policy.encode("ascii")).digest(): policy
+    for policy in (
+        SECBOOT_POLICY_FORMAT.format(stage="stage2", policy="enforce", state="verified", flavour=flavour)
+        for flavour in SECBOOT_VALID_FLAVOURS
+    )
+}
+
+
+def parse_secboot_policy(raw: str) -> dict[str, str]:
+    """Parse a semicolon-separated Stage 2 secboot-policy string."""
+    require(isinstance(raw, str) and bool(raw), "secboot_policy must be a non-empty string")
+    require(raw.isascii() and all(32 < ord(ch) < 127 for ch in raw), "secboot_policy must be printable ASCII")
+    fields: dict[str, str] = {}
+    for item in raw.split(";"):
+        key, sep, val = item.partition("=")
+        require(bool(sep) and bool(key) and bool(val), f"malformed secboot_policy entry {item!r}")
+        require(key not in fields, f"duplicate secboot_policy key {key!r}")
+        fields[key] = val
+    for req_key in ("stage", "policy", "state", "flavour"):
+        require(req_key in fields, f"secboot_policy missing required key {req_key!r}")
+    return fields
+
+
+def _evaluate_boot_policy(
+    components: dict[str, bytes],
+    verdicts: dict[str, int],
+    *,
+    secboot_policy_evidence: str | None = None,
+) -> tuple[bool, dict[str, str] | None, str]:
+    """Check whether hardware-quoted AURMBL01 components and verdicts prove an enforcing verified boot."""
+    policy_digest = components.get("secboot-policy")
+    if policy_digest is None or "secboot-policy" not in verdicts:
+        return False, None, "missing secboot-policy measurement"
+    if "stage1-info" not in components or "stage1-info" not in verdicts:
+        return False, None, "missing stage1-info measurement"
+
+    policy_fields: dict[str, str] | None = None
+    if secboot_policy_evidence is not None:
+        policy_fields = parse_secboot_policy(secboot_policy_evidence)
+        ev_digest = hashlib.sha384(secboot_policy_evidence.encode("ascii")).digest()
+        require(
+            hmac.compare_digest(ev_digest, policy_digest),
+            "secboot_policy evidence does not match quoted secboot-policy SHA-384",
+        )
+    elif policy_digest in _CANONICAL_ENFORCING_POLICIES:
+        policy_fields = parse_secboot_policy(_CANONICAL_ENFORCING_POLICIES[policy_digest])
+
+    if verdicts["secboot-policy"] != SECBOOT_VERIFIED:
+        return False, policy_fields, f"secboot-policy verdict is {verdicts['secboot-policy']} (require 0/verified)"
+    if verdicts["stage1-info"] != SECBOOT_VERIFIED:
+        return False, policy_fields, f"stage1-info verdict is {verdicts['stage1-info']} (require 0/verified)"
+    if policy_fields is None:
+        return (
+            False,
+            None,
+            "secboot-policy digest does not match a recognized enforcing verified policy",
+        )
+    if (
+        policy_fields.get("stage") != "stage2"
+        or policy_fields.get("policy") != "enforce"
+        or policy_fields.get("state") != "verified"
+        or policy_fields.get("flavour") not in SECBOOT_VALID_FLAVOURS
+    ):
+        return (
+            False,
+            policy_fields,
+            f"secboot-policy is not enforcing+verified "
+            f"(stage={policy_fields.get('stage')!r}, policy={policy_fields.get('policy')!r}, "
+            f"state={policy_fields.get('state')!r}, flavour={policy_fields.get('flavour')!r})",
+        )
+
+    for name in sorted(verdicts):
+        verdict = verdicts[name]
+        if name in _UNSIGNED_ESP_COMPONENTS:
+            return False, policy_fields, f"unsigned direct-ESP component {name!r} is not enforcing"
+        if name in _MEASURED_OK_IN_ENFORCING:
+            if verdict not in (SECBOOT_VERIFIED, SECBOOT_MEASURED):
+                return False, policy_fields, f"{name!r} verdict is {verdict} (require 0/verified or 6/measured)"
+        elif verdict != SECBOOT_VERIFIED:
+            return False, policy_fields, f"component {name!r} verdict is {verdict} (require 0/verified)"
+
+    return True, policy_fields, "enforcing"
 
 
 def _json_object(raw: bytes) -> dict:
@@ -53,6 +151,7 @@ class SepCsrVerifierService:
         require_exact_components: bool = True,
         allow_expired_leaf: bool = False,
         allow_expired_oic_leaf: bool = False,
+        allow_measured_only: bool = False,
         now=None,
         challenge_ttl: int = CHALLENGE_TTL,
     ):
@@ -73,6 +172,8 @@ class SepCsrVerifierService:
         self.require_exact_components = require_exact_components
         self.allow_expired_leaf = allow_expired_leaf
         self.allow_expired_oic_leaf = allow_expired_oic_leaf
+        require(type(allow_measured_only) is bool, "allow_measured_only must be bool")
+        self.allow_measured_only = allow_measured_only
         self.now = now
         require(type(challenge_ttl) is int and challenge_ttl > 0, "invalid challenge TTL")
         self.challenge_ttl = challenge_ttl
@@ -90,6 +191,7 @@ class SepCsrVerifierService:
             "expected_event_log_digest",
             "allowed_aon_security_values",
             "extra_components",
+            "secboot_policy",
         }
         unknown_keys = set(raw_pins) - allowed_pin_keys
         require(not unknown_keys, f"unknown stage1_pins keys: {sorted(unknown_keys)}")
@@ -140,6 +242,30 @@ class SepCsrVerifierService:
             )
             self.components[comp_name] = bytes.fromhex(digest_hex)
             self.verdicts[comp_name] = verdict_val
+
+        self.pinned_secboot_policy: str | None = None
+        if "secboot_policy" in raw_pins:
+            raw_pol = raw_pins["secboot_policy"]
+            parse_secboot_policy(raw_pol)
+            require(
+                hmac.compare_digest(
+                    hashlib.sha384(raw_pol.encode("ascii")).digest(),
+                    self.components["secboot-policy"],
+                ),
+                "secboot_policy pin does not match CoRIM secboot-policy SHA-384",
+            )
+            self.pinned_secboot_policy = raw_pol
+
+        self.enforcing_policy, self.secboot_policy, self.policy_reason = _evaluate_boot_policy(
+            self.components,
+            self.verdicts,
+            secboot_policy_evidence=self.pinned_secboot_policy,
+        )
+        if not self.enforcing_policy and not self.allow_measured_only:
+            raise ValueError(
+                f"release CoRIM does not satisfy enforcing verified boot policy: {self.policy_reason}"
+            )
+
         stage1_path = self.release_dir / "stage1.macho"
         self.approved_stage1_macho = stage1_path.read_bytes() if stage1_path.exists() else None
 
@@ -211,10 +337,16 @@ class SepCsrVerifierService:
                 attest_der = b64_from(csr_obj, "oska_dak_b64")
                 local_policy = b64_from(csr_obj, "booted_local_policy_b64")
                 mbl_bytes = b64_from(csr_obj, "measured_boot_log_b64")
+                submitted_policy_ev = body.get("secboot_policy_evidence")
+                if submitted_policy_ev is None:
+                    submitted_policy_ev = csr_obj.get("secboot_policy_evidence")
             else:
                 attest_der = b64_from(body, "attestation")
                 local_policy = b64_from(body, "local_policy")
                 mbl_bytes = b64_from(body, "measured_boot_log")
+                submitted_policy_ev = body.get("secboot_policy_evidence")
+            if submitted_policy_ev is not None:
+                require(isinstance(submitted_policy_ev, str), "secboot_policy_evidence must be string")
             fuos_im4m = b64_from(body, "fuos_im4m") if body.get("fuos_im4m") is not None else None
             im4p_prefix = b64_from(body, "im4p_prefix") if body.get("im4p_prefix") is not None else None
             im4p_payp = b64_from(body, "im4p_payp") if body.get("im4p_payp") is not None else b""
@@ -222,6 +354,7 @@ class SepCsrVerifierService:
             return 400, {"decision": "REJECT", "reason": f"malformed evidence: {exc}"}
 
         # Closed component-set check before invoking full cryptographic appraisal.
+        parsed_mbl = None
         if self.require_exact_components:
             try:
                 parsed_mbl = sep_verifier.parse_measured_boot_log(mbl_bytes)
@@ -264,13 +397,54 @@ class SepCsrVerifierService:
             and res.gates.get("measured_boot") is True
             and not res.errors
         ):
-            return 200, {
-                "decision": "ACCEPT",
+            if parsed_mbl is None:
+                parsed_mbl = sep_verifier.parse_measured_boot_log(mbl_bytes)
+            log_components = {e.component: e.component_sha384 for e in parsed_mbl.entries}
+            log_verdicts = {e.component: e.verdict for e in parsed_mbl.entries}
+            policy_ev = submitted_policy_ev if submitted_policy_ev is not None else self.pinned_secboot_policy
+            try:
+                enforcing_ok, policy_fields, policy_reason = _evaluate_boot_policy(
+                    log_components,
+                    log_verdicts,
+                    secboot_policy_evidence=policy_ev,
+                )
+            except ValueError as exc:
+                return 403, {
+                    "decision": "REJECT",
+                    "release": self.release,
+                    "reason": str(exc),
+                }
+            if enforcing_ok:
+                return 200, {
+                    "decision": "ACCEPT",
+                    "enforcing_policy_verified": True,
+                    "boot_policy": "enforcing",
+                    "secboot_policy": policy_fields,
+                    "release": self.release,
+                    "profile": ref.SEP_CSR_PROFILE,
+                    "checked_components": sorted(self.components),
+                    "sealed_hashes_bound_required": self.require_sealed_hashes_bound,
+                    "measured_boot": res.details.get("measured_boot", {}),
+                }
+            if self.allow_measured_only:
+                resp_payload = {
+                    "decision": "MEASURED_ONLY",
+                    "enforcing_policy_verified": False,
+                    "boot_policy": "measured_only",
+                    "policy_detail": policy_reason,
+                    "release": self.release,
+                    "profile": ref.SEP_CSR_PROFILE,
+                    "checked_components": sorted(self.components),
+                    "sealed_hashes_bound_required": self.require_sealed_hashes_bound,
+                    "measured_boot": res.details.get("measured_boot", {}),
+                }
+                if policy_fields is not None:
+                    resp_payload["secboot_policy"] = policy_fields
+                return 200, resp_payload
+            return 403, {
+                "decision": "REJECT",
                 "release": self.release,
-                "profile": ref.SEP_CSR_PROFILE,
-                "checked_components": sorted(self.components),
-                "sealed_hashes_bound_required": self.require_sealed_hashes_bound,
-                "measured_boot": res.details.get("measured_boot", {}),
+                "reason": f"non-enforcing boot policy: {policy_reason}",
             }
         return 403, {
             "decision": "REJECT",
@@ -291,6 +465,8 @@ class SepCsrVerifierService:
                 "release": self.release,
                 "profile": ref.SEP_CSR_PROFILE,
                 "expires": self.expires,
+                "boot_policy": "enforcing" if self.enforcing_policy else "measured_only",
+                "enforcing_policy_required": not self.allow_measured_only,
             }
         elif method == "POST" and path == "/challenge":
             try:
@@ -341,6 +517,11 @@ def parse_args(argv=None):
         action="store_true",
         help="Allow expired LocalPolicy OIC leaf certificate (Sub CA validity still enforced)",
     )
+    p.add_argument(
+        "--allow-measured-only",
+        action="store_true",
+        help="Allow non-enforcing measured-only releases (returns MEASURED_ONLY, never ACCEPT)",
+    )
     return p.parse_args(argv)
 
 
@@ -352,6 +533,7 @@ def main(argv=None):
         require_sealed_hashes_bound=args.require_sealed_hashes_bound,
         allow_expired_leaf=args.allow_expired_leaf,
         allow_expired_oic_leaf=args.allow_expired_oic_leaf,
+        allow_measured_only=args.allow_measured_only,
     )
     with make_server(args.host, args.port, svc.app) as httpd:
         httpd.serve_forever()
