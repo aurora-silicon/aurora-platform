@@ -363,6 +363,7 @@ int pager_read_self_mem(const struct pager_paths *paths,
 bool pager_crypto_has_alg(const struct pager_paths *paths, const char *alg);
 
 /* tuning.c */
+bool pager_read_ptmon_full(int fd, ssize_t (*read_fn)(int, void *, size_t));
 int pager_apply_tuning(const struct pager_paths *paths,
 		       const struct pager_config *cfg,
 		       const struct pager_metrics *metrics,

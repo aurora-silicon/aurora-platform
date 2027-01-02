@@ -214,25 +214,46 @@ class MemoryPagerTests(unittest.TestCase):
                 ('swappiness', '60\n'),
             ):
                 (mock / 'proc' / 'sys' / 'vm' / knob).write_text(val)
-            (mock / 'sys' / 'kernel' / 'mm' / 'lru_gen' / 'enabled').write_text('0x0000\n')
-            (mock / 'sys' / 'kernel' / 'mm' / 'lru_gen' / 'min_ttl_ms').write_text('1000\n')
+            lru = mock / 'sys' / 'kernel' / 'mm' / 'lru_gen'
+            mode_path = mock / 'sys' / 'kernel' / 'apple_gl2_ptmon' / 'mode'
 
-            res = subprocess.run(
-                [str(binary), 'apply-tuning', '--root', str(mock),
-                 '--config', str(PAGER_DIR / 'pager.conf')],
-                capture_output=True, text=True, check=True,
-            )
-            self.assertEqual(res.stderr, '')
-            self.assertIn('mglru=yes', res.stdout)
-            self.assertIn('min_ttl_ms=0', res.stdout)
-            self.assertEqual(
-                (mock / 'sys' / 'kernel' / 'mm' / 'lru_gen' / 'enabled').read_text().strip(),
-                'y',
-            )
-            self.assertEqual(
-                (mock / 'sys' / 'kernel' / 'mm' / 'lru_gen' / 'min_ttl_ms').read_text().strip(),
-                '0',
-            )
+            def check_tuning(expected):
+                (lru / 'enabled').write_text('0x0000\n')
+                (lru / 'min_ttl_ms').write_text('1000\n')
+                res = subprocess.run(
+                    [str(binary), 'apply-tuning', '--root', str(mock),
+                     '--config', str(PAGER_DIR / 'pager.conf')],
+                    capture_output=True, text=True, check=True, timeout=5,
+                )
+                self.assertEqual(res.stderr, '')
+                self.assertIn('mglru=yes', res.stdout)
+                self.assertIn('min_ttl_ms=0', res.stdout)
+                self.assertEqual((lru / 'enabled').read_text().strip(), expected)
+                self.assertEqual((lru / 'min_ttl_ms').read_text().strip(), '0')
+
+            check_tuning('y')  # No PTMon driver.
+            mode_path.parent.mkdir()
+            for mode, expected in [('off\n', 'y'), ('regs\n', 'y'), ('full\n', '1'),
+                                   ('full', '1'), ('fuller\n', 'y'), ('', 'y'),
+                                   ('full'.ljust(31), '1'), ('full'.ljust(32), 'y'),
+                                   ('full'.ljust(32) + 'other\n', 'y')]:
+                with self.subTest(mode=mode):
+                    mode_path.write_text(mode)
+                    check_tuning(expected)
+
+            mode_path.unlink()
+            target = tdir / 'other-mode'
+            target.write_text('full\n')
+            mode_path.symlink_to(target)
+            with self.subTest(mode='symlink'):
+                check_tuning('y')
+            mode_path.unlink()
+            os.mkfifo(mode_path)
+            with self.subTest(mode='fifo'):
+                check_tuning('y')
+            mode_path.unlink()
+            mode_path.mkdir()  # The attribute exists but read() fails.
+            check_tuning('y')
 
     def test_live_daemon_mock_root_pressure_transitions_and_rss(self):
         cc = _find_cc()
