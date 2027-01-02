@@ -2,37 +2,50 @@
 # SPDX-License-Identifier: MIT
 # Aurora image adapter for the captured Btrfs conversion state machine.
 set -euo pipefail
-# For initramfs builders: print the device units that root= can name for this
-# image (its Btrfs UUID and label), one per line.
+# Builders need the same layout that this service will read at boot.
 if [[ ${1:-} == --root-device-units ]]; then
-  uuid=$(sed -n 's/^root_uuid=//p' "${2:?image layout required}")
-  [[ $uuid =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || { echo 'Aurora image layout has no root UUID' >&2; exit 1; }
-  systemd-escape --path --suffix=device "/dev/disk/by-uuid/$uuid"
-  systemd-escape --path --suffix=device /dev/disk/by-label/AURORA_ROOT
-  exit 0
+  layout=${2:?image layout required}
+else
+  layout=${AURORA_IMAGE_LAYOUT:-/etc/aurora/image-layout}
+  [[ -e $layout ]] || exit 0
 fi
-library=${AURORA_ENCRYPT_LIBRARY:-/usr/lib/aurora/vendor/omarchy-mac-encrypt}
-layout=${AURORA_IMAGE_LAYOUT:-/etc/aurora/image-layout}
-[[ -e $layout ]] || exit 0
 [[ -f $layout && ! -L $layout ]] || { echo 'Aurora image layout is not a regular file' >&2; exit 1; }
-source "$library"
+if [[ ${1:-} != --root-device-units ]]; then
+  source "${AURORA_ENCRYPT_LIBRARY:-/usr/lib/aurora/vendor/omarchy-mac-encrypt}"
+fi
+
+layout_error() {
+  echo "Aurora image layout: $1" >&2
+  exit 1
+}
+
 ROOT_PARTLABEL=AURORA_ROOT
 PROVISIONING_DIR=/var/lib/aurora/firstboot
 ROOT_SUBVOLUME=root
 AURORA_ROOT_UUID=""
 BOOT_UUID=""
 format=""
+uuid_pattern='^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'
 while IFS='=' read -r key value; do
   case $key in
-    format) [[ -z $format && $value == 1 ]] || exit 1; format=$value ;;
-    root_uuid) [[ -z $AURORA_ROOT_UUID && $value =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || exit 1; AURORA_ROOT_UUID=$value ;;
-    boot_uuid) [[ -z $BOOT_UUID && $value =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || exit 1; BOOT_UUID=$value ;;
-    root_subvolume) [[ $value == root ]] || exit 1 ;;
+    format) [[ -z $format && $value == 1 ]] || layout_error 'invalid or duplicate format'; format=$value ;;
+    root_uuid) [[ -z $AURORA_ROOT_UUID && $value =~ $uuid_pattern ]] || layout_error 'invalid or duplicate root_uuid'; AURORA_ROOT_UUID=$value ;;
+    boot_uuid) [[ -z $BOOT_UUID && $value =~ $uuid_pattern ]] || layout_error 'invalid or duplicate boot_uuid'; BOOT_UUID=$value ;;
+    root_subvolume) [[ $value == root ]] || layout_error 'invalid root_subvolume' ;;
     '') ;;
     *) echo 'Unsupported Aurora image layout field' >&2; exit 1 ;;
   esac
 done < "$layout"
-[[ $format == 1 && -n $BOOT_UUID && -n $AURORA_ROOT_UUID ]] || exit 1
+[[ $format == 1 ]] || layout_error 'missing format'
+[[ -n $BOOT_UUID ]] || layout_error 'missing boot_uuid'
+[[ -n $AURORA_ROOT_UUID ]] || layout_error 'missing root_uuid'
+
+if [[ ${1:-} == --root-device-units ]]; then
+  systemd-escape --path --suffix=device "/dev/disk/by-uuid/$AURORA_ROOT_UUID"
+  systemd-escape --path --suffix=device /dev/disk/by-label/AURORA_ROOT
+  exit 0
+fi
+
 ESP_PARTUUID=""
 ESP_DEVICE=""
 AURORA_HANDOFF_PROBLEM=""
