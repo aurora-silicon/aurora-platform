@@ -17,7 +17,13 @@ own key. Use Aurora-managed, or a newer release.
 1. Start Linux once. At first boot your key moves from the startup partition into the encrypted system.
    Check it with `sudo aurora-secboot status`: it shows `key owner: owner` (or `both`) and your
    Stage 2 key id.
-2. Make your kernel keys, sign the kernel, use it, and sign the startup software:
+   The installer writes `stage2.key` unencrypted on the startup partition, and overwriting or deleting
+   files on flash storage does not guarantee prior copies are removed. If you want a fresh Stage 2
+   key, replace it before step 2 (see
+   [Replacing the installer's Stage 2 key](#replacing-the-installers-stage-2-key)).
+2. Finish first-boot setup (including setting your disk encryption password so the temporary
+   first-boot disk key is retired), then make your kernel keys, sign the kernel, use it, and sign
+   the startup software:
 
    ```
    sudo aurora-secboot keys create
@@ -31,6 +37,42 @@ own key. Use Aurora-managed, or a newer release.
    UKI should say `verified`.
 
 So far everything is checked and recorded, but nothing is refused.
+
+## Replacing the installer's Stage 2 key
+
+You can only replace the installer-staged Stage 2 key before creating UEFI keys (`keys create`) and
+before enrolling an enforcing Stage 1. If UEFI keys already exist or Stage 1 is already enforcing,
+replacing the Stage 2 key is not supported yet.
+
+While your Mac is still on a check-only (`audit`) Stage 1, first-boot disk encryption is finished,
+and no UEFI keys exist yet, run these steps in order:
+
+1. Remove the adopted Stage 2 key pair:
+
+   ```
+   sudo rm /var/lib/aurora/secboot/keys/stage2.key /var/lib/aurora/secboot/keys/stage2.pub
+   ```
+
+2. Create fresh UEFI keys and a fresh Stage 2 key pair, build and enable your UKI, sign Stage 2, and
+   build a new check-only Stage 1:
+
+   ```
+   sudo aurora-secboot keys create
+   sudo aurora-secboot uki build "$(uname -r)"
+   sudo aurora-secboot enable
+   sudo aurora-secboot stage2 sign
+   sudo aurora-secboot stage1 build --audit
+   ```
+
+3. Check that Stage 2 verifies with the new key:
+
+   ```
+   sudo aurora-secboot stage2 verify
+   ```
+
+4. Enrol the new `stage1-audit.macho` from macOS Recovery using the command in
+   `aurora/stage1/ENROLL-audit.txt` on the startup partition, then restart and check
+   `sudo aurora-secboot status`.
 
 ## Refusing anything you didn't sign
 

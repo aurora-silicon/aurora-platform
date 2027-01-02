@@ -38,7 +38,10 @@ Short guide for owners who chose their own keys at install: [own-keys.md](own-ke
 
 ## Keys
 
-`KEY_DIR` is root-only (0700). Private files are 0600, public ones 0644.
+`KEY_DIR` is root-only (`0700 root:root`). Private key files are `0600` (or `0400`), and public or metadata files are `0644`
+(never group- or world-writable). `aurora-secboot` checks file type, ownership and permissions before using keys: symlinks,
+non-root ownership, or overly permissive modes are refused with a `chown`/`chmod` fix command, while benign parent-directory
+or group differences during updates print a warning and fix command.
 
 | file | what |
 |---|---|
@@ -52,10 +55,11 @@ A private key on the machine means root can sign with it. `status` says so whene
 keys.
 
 When the owner chose their own keys at install, the installer writes `aurora/secboot/stage2.key`, `stage2.pub` and `owner`
-(`KEY_OWNER=owner` or `both`) on the ESP. The ESP is not encrypted, so at first boot `aurora-secboot-adopt.service` runs
+(`KEY_OWNER=owner` or `both`) unencrypted on the ESP. At first boot `aurora-secboot-adopt.service` runs
 `aurora-secboot keys adopt`: it checks that the public key belongs to the seed, moves the key into `KEY_DIR` on the encrypted
-root, records `KEY_OWNER`, and overwrites and unlinks the ESP copies. Until that first boot, anyone who can read the ESP can
-read the Stage 2 key. Overwriting is best effort on flash storage.
+root, records `KEY_OWNER`, overwrites and unlinks the ESP copies, and warns that deletion on flash storage does not guarantee
+prior copies are removed. To replace that key before creating UEFI keys or enforcing Stage 1, follow [own-keys.md](own-keys.md);
+replacing it once UEFI keys exist or Stage 1 is enforcing is not supported yet.
 
 Measured boot and SEP attestation are always on with no opt-out: they only record and attest the boot chain and never block
 booting. Enforcing secure boot is opt-in. The installer may write `aurora/secboot/policy` (`ENFORCE=off|on`) on the ESP.
@@ -76,11 +80,14 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   `EFI/BOOT/BOOTAA64.EFI` with its verdict against `db.crt` (`verified`, `unsigned` or `other-key`), and the first gap in the
   chain.
 - `keys create [--force]`: make the UEFI PK, KEK and db keys, `owner.guid`, and the Stage 2 key if there is none. Refused under
-  `KEY_OWNER=aurora`, and when UEFI keys exist unless `--force` is given. An existing Stage 2 key is never replaced: Stage 1
-  trusts its public half.
+  `KEY_OWNER=aurora`, while first-boot disk encryption is unfinished (finish setup so the temporary disk key is retired first),
+  when `stage2.key` exists without `stage2.pub` (even with `--force`; restore the matching `stage2.pub` from backup or remove
+  the unverified `stage2.key` first), and when UEFI keys exist unless `--force` is given. An existing Stage 2 key pair or an
+  offline `stage2.pub` is never replaced: Stage 1 trusts its public half.
 - `keys adopt [--from PATH]`: see above. `PATH` is the directory or the `stage2.key` file; the default is
-  `ESP/aurora/secboot/stage2.key`. Running it again does nothing. A key that does not match its public half, or that differs
-  from the one already in `KEY_DIR`, is refused and left where it is.
+  `ESP/aurora/secboot/stage2.key`. Running it again does nothing (or finishes an interrupted first adoption if the matching
+  ESP pair is still present). A key that does not match its public half, a `stage2.key` in `KEY_DIR` missing `stage2.pub`
+  without a matching ESP pair, or a key that differs from the one already in `KEY_DIR` is refused and left where it is.
 - `cmdline [--lab]`: the secure-path command line. It starts from `/etc/kernel/cmdline`; when that file is absent
   (Arch/ALARM, Omarchy, Debian, Ubuntu), it derives the installed command line from `/etc/fstab` (`/`) and
   `/etc/default/grub` + `/etc/default/grub.d/*.cfg`, falling back to `/proc/cmdline` (without `BOOT_IMAGE=` and

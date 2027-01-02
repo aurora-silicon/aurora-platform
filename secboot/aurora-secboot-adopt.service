@@ -13,6 +13,7 @@ Before=systemd-user-sessions.service
 Type=oneshot
 ExecStart=/usr/bin/aurora-secboot keys adopt
 UMask=0077
+LimitCORE=0
 PrivateNetwork=yes
 
 [Install]

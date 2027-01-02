@@ -9,6 +9,7 @@ See secboot/README.md.
 """
 import argparse
 import base64
+import ctypes
 import errno
 import fcntl
 import glob
@@ -17,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import resource
 import shutil
 import stat
 import struct
@@ -107,6 +109,69 @@ class Refusal(Exception):
 
 def warn(msg):
     print(f'aurora-secboot: {msg}', file=sys.stderr)
+
+
+_PR_GET_DUMPABLE = 3
+_PR_SET_DUMPABLE = 4
+_COREDUMP_FILTER_PATH = '/proc/self/coredump_filter'
+
+
+def _harden_process_no_coredump():
+    """Disable core dumps and process dumpability before handling any private key.
+
+    Sets three layers in order:
+      1. /proc/self/coredump_filter = 0x0 (written before PR_SET_DUMPABLE=0, which
+         makes /proc/self/* root-owned): inherited across fork() and execve(), so
+         vma_dump_size() omits all anonymous, stack, heap, and file-backed VMAs
+         even for exec'd child tools (openssl, sbsign) under custom pipe handlers.
+         If /proc/self/coredump_filter is absent (no /proc) it is skipped; if it
+         is unwritable (read-only /proc or an unprivileged process that already has
+         PR_SET_DUMPABLE=0) we warn instead of blocking updates, because layers 2
+         and 3 below still disable core dumps.
+      2. RLIMIT_CORE = (0, 0): inherited across execve(), stopping file core dumps
+         in kernel and instructing systemd-coredump (%c=0) not to store a core.
+      3. prctl(PR_SET_DUMPABLE, 0): aborts all core dumps in kernel (coredump_skip())
+         and blocks non-root ptrace /proc/<pid>/mem access for aurora-secboot itself
+         (including all in-process stage2.key operations).
+    """
+    try:
+        with open(_COREDUMP_FILTER_PATH, 'r', encoding='ascii') as f:
+            cur_filter = int(f.read().strip(), 16)
+    except FileNotFoundError:
+        cur_filter = 0
+    except (OSError, ValueError) as e:
+        warn(f'could not read {_COREDUMP_FILTER_PATH} ({e}); relying on RLIMIT_CORE=0 and PR_SET_DUMPABLE=0')
+        cur_filter = 0
+    if cur_filter != 0:
+        try:
+            with open(_COREDUMP_FILTER_PATH, 'w', encoding='ascii') as f:
+                f.write('0x0\n')
+        except OSError as e:
+            warn(f'could not clear {_COREDUMP_FILTER_PATH} ({e}); relying on RLIMIT_CORE=0 and '
+                 'PR_SET_DUMPABLE=0 (run "echo 0x0 > /proc/self/coredump_filter" in a writable /proc '
+                 'environment if using a custom core_pattern pipe handler)')
+
+    try:
+        if resource.getrlimit(resource.RLIMIT_CORE) != (0, 0):
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (OSError, ValueError) as e:
+        raise Refusal(f'cannot set RLIMIT_CORE=0 before handling private keys: {e}.') from e
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        libc.prctl.restype = ctypes.c_int
+        cur_dump = libc.prctl(_PR_GET_DUMPABLE, 0, 0, 0, 0)
+        if cur_dump != 0:
+            if libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err))
+            if libc.prctl(_PR_GET_DUMPABLE, 0, 0, 0, 0) != 0:
+                raise Refusal('PR_SET_DUMPABLE=0 did not take effect.')
+    except Refusal:
+        raise
+    except (OSError, AttributeError) as e:
+        raise Refusal(f'cannot set PR_SET_DUMPABLE=0 before handling private keys: {e}.') from e
 
 
 # --- paths and configuration ----------------------------------------------------------------------
@@ -309,7 +374,11 @@ def fsync_dir(d):
 
 
 def wipe(path):
-    """Overwrite a file with zeros, then unlink it (best effort on flash and FAT)."""
+    """Overwrite a file with zeros, then unlink it.
+
+    On flash storage and FAT filesystems, overwriting and unlinking does not
+    guarantee that earlier copies are removed from wear-leveled blocks.
+    """
     try:
         size = os.path.getsize(path)
         with open(path, 'r+b') as f:
@@ -942,22 +1011,402 @@ def pem_certs(text):
             for b in re.findall(r'-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----', text, re.S)]
 
 
+KEY_FILE_LABELS = {
+    'PK.key': ('UEFI PK private key', True),
+    'KEK.key': ('UEFI KEK private key', True),
+    'db.key': ('UEFI db private key', True),
+    'stage2.key': ('Stage 2 private key', True),
+    'PK.crt': ('UEFI PK certificate', False),
+    'KEK.crt': ('UEFI KEK certificate', False),
+    'db.crt': ('UEFI db certificate', False),
+    'stage2.pub': ('Stage 2 public key', False),
+    'owner.guid': ('owner GUID file', False),
+    VENDORFW_PIN: ('vendor firmware pin', False),
+}
+
+
+def _expected_owner(sysobj):
+    """Expected (uid, gid, label) for KEY_DIR and key files.
+
+    When running as root, or on a live default system (--root unset and default
+    /etc/aurora/secboot.conf), require root:root (0:0). Under --root or a custom
+    --config as an unprivileged user (hermetic tests, NixOS checks, image builds),
+    require the invoking euid:egid.
+    """
+    if os.geteuid() == 0 or (not sysobj.root and sysobj.config_name == CONFIG):
+        return 0, 0, 'root:root'
+    uid, gid = os.geteuid(), os.getegid()
+    return uid, gid, f'{uid}:{gid}'
+
+
+def _warn_once(sysobj, key, msg):
+    seen = getattr(sysobj, '_warned_key_perms', None)
+    if seen is None:
+        seen = set()
+        sysobj._warned_key_perms = seen
+    if key not in seen:
+        seen.add(key)
+        warn(msg)
+
+
+def _is_dedicated_secboot_parent(cfg, parent):
+    """True when KEY_DIR lives under the dedicated /var/lib/aurora/secboot state directory."""
+    norm_kd = os.path.normpath(cfg['KEY_DIR'])
+    return norm_kd == DEFAULTS['KEY_DIR'] or os.path.basename(parent) == 'secboot'
+
+
+def _check_key_dir_and_files(sysobj, cfg, *, strict_group=True, warn_only=False, require_parent=True):
+    """Validate ownership, group, file type, and permissions of KEY_DIR, its parent, and existing key files.
+
+    Hard refusals (unless warn_only=True for read-only status):
+      - symlink or non-directory for parent state dir or KEY_DIR; symlink or non-regular for key/metadata files
+      - wrong owner uid on parent state dir, KEY_DIR, or any existing key/metadata file
+      - group/world write or setuid/setgid on parent dir (plus sticky on dedicated /var/lib/aurora/secboot)
+      - any group/other/special bits on KEY_DIR (mode & 0o7077; expected 0700)
+      - any group/other/exec/special bits on private keys (mode & 0o7177; expected 0600 or 0400)
+      - group/world write, exec, or special bits on public files (mode & 0o7122; allows 0644/0640/0600/0444/0400)
+      - non-expected gid on KEY_DIR or key files when strict_group=True (keys create)
+
+    Harmless differences on existing distro installs (warning + fix command, never fails updates):
+      - /var/lib/aurora/secboot mode 0755/0750 (Debian/Ubuntu dh_fixperms and NixOS systemd-tmpfiles)
+      - vendorfw.sha256 mode 0600 (NixOS aurora-secboot-install) vs 0644 (accepted silently)
+      - non-expected gid when group permission bits grant no private-key or write access and strict_group=False
+    """
+    kd = sysobj.key_dir(cfg)
+    parent = os.path.dirname(os.path.abspath(kd))
+    dedicated_parent = _is_dedicated_secboot_parent(cfg, parent)
+    exp_uid, exp_gid, owner_label = _expected_owner(sysobj)
+
+    def fail_or_warn(tag, msg):
+        if warn_only:
+            _warn_once(sysobj, tag, msg)
+        else:
+            raise Refusal(msg)
+
+    # 1. Parent directory (/var/lib/aurora/secboot, or parent of a custom KEY_DIR)
+    parent_warnings = []
+    try:
+        pst = os.lstat(parent)
+    except FileNotFoundError:
+        pst = None
+    except OSError as e:
+        if warn_only and e.errno in (errno.EACCES, errno.EPERM):
+            return
+        fail_or_warn(('parent-stat', parent), f'cannot inspect {parent}: {e.strerror}.')
+        return
+    if pst is not None:
+        if stat.S_ISLNK(pst.st_mode):
+            fail_or_warn(('parent-lnk', parent), f'{parent} must not be a symlink.')
+        elif not stat.S_ISDIR(pst.st_mode):
+            fail_or_warn(('parent-dir', parent), f'{parent} is not a directory.')
+        else:
+            pmode = stat.S_IMODE(pst.st_mode)
+            bad_parent_mask = 0o7022 if dedicated_parent else 0o6022
+            if pst.st_uid != exp_uid:
+                fail_or_warn(
+                    ('parent-uid', parent),
+                    f'{parent} is owned by uid {pst.st_uid}, expected {owner_label}; '
+                    f'fix with "sudo chown {owner_label} {parent}".',
+                )
+            elif pmode & bad_parent_mask:
+                fix = f'sudo chmod 0700 {parent}' if dedicated_parent else f'sudo chmod go-w,ug-s {parent}'
+                want = 'expected 0700' if dedicated_parent else 'must not be group/world-writable or setuid/setgid'
+                fail_or_warn(
+                    ('parent-wmode', parent),
+                    f'{parent} has unsafe mode {pmode:04o} ({want}); fix with "{fix}".',
+                )
+            elif dedicated_parent:
+                if pmode & 0o0055:
+                    parent_warnings.append((
+                        ('parent-rmode', parent),
+                        f'{parent} has mode {pmode:04o} (expected 0700); fix with "sudo chmod 0700 {parent}"',
+                    ))
+                if pst.st_gid != exp_gid:
+                    parent_warnings.append((
+                        ('parent-gid', parent),
+                        f'{parent} has group gid {pst.st_gid} (expected {owner_label}); '
+                        f'fix with "sudo chown {owner_label} {parent}"',
+                    ))
+
+    # 2. KEY_DIR (/var/lib/aurora/secboot/keys)
+    try:
+        kst = os.lstat(kd)
+    except FileNotFoundError:
+        if require_parent:
+            for tag, msg in parent_warnings:
+                _warn_once(sysobj, tag, msg)
+        return
+    except OSError as e:
+        if warn_only and e.errno in (errno.EACCES, errno.EPERM):
+            return
+        fail_or_warn(('kd-stat', kd), f'cannot inspect {kd}: {e.strerror}.')
+        return
+    for tag, msg in parent_warnings:
+        _warn_once(sysobj, tag, msg)
+    if stat.S_ISLNK(kst.st_mode):
+        fail_or_warn(('kd-lnk', kd), f'{kd} must not be a symlink.')
+        return
+    if not stat.S_ISDIR(kst.st_mode):
+        fail_or_warn(('kd-dir', kd), f'{kd} is not a directory.')
+        return
+    kmode = stat.S_IMODE(kst.st_mode)
+    if kst.st_uid != exp_uid:
+        fail_or_warn(
+            ('kd-uid', kd),
+            f'{kd} is owned by uid {kst.st_uid}, expected {owner_label}; '
+            f'fix with "sudo chown -R {owner_label} {kd}".',
+        )
+    elif kmode & 0o7077:
+        fail_or_warn(
+            ('kd-mode', kd),
+            f'{kd} has unsafe mode {kmode:04o} (expected 0700); '
+            f'fix with "sudo chmod 0700 {kd}".',
+        )
+    elif kst.st_gid != exp_gid:
+        msg = (
+            f'{kd} has group gid {kst.st_gid}, expected {owner_label}; '
+            f'fix with "sudo chown {owner_label} {kd}".'
+        )
+        if strict_group:
+            fail_or_warn(('kd-gid', kd), msg)
+        else:
+            _warn_once(sysobj, ('kd-gid', kd), msg)
+
+    # 3. Existing key and metadata files in KEY_DIR
+    for name, (label, is_private) in KEY_FILE_LABELS.items():
+        p = os.path.join(kd, name)
+        try:
+            fst = os.lstat(p)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            if warn_only and e.errno in (errno.EACCES, errno.EPERM):
+                continue
+            fail_or_warn(('f-stat', p), f'cannot inspect {label} {p}: {e.strerror}.')
+            continue
+        if stat.S_ISLNK(fst.st_mode):
+            fail_or_warn(('f-lnk', p), f'{label} {p} is a symlink.')
+            continue
+        if not stat.S_ISREG(fst.st_mode):
+            fail_or_warn(('f-reg', p), f'{label} {p} is not a regular file.')
+            continue
+        fmode = stat.S_IMODE(fst.st_mode)
+        if fst.st_uid != exp_uid:
+            fail_or_warn(
+                ('f-uid', p),
+                f'{label} {p} is owned by uid {fst.st_uid}, expected {owner_label}; '
+                f'fix with "sudo chown {owner_label} {p}".',
+            )
+            continue
+        bad_mask = 0o7177 if is_private else 0o7122
+        want_mode = '0600' if is_private else '0644'
+        if fmode & bad_mask:
+            fail_or_warn(
+                ('f-mode', p),
+                f'{label} {p} has unsafe mode {fmode:04o} (expected {want_mode}); '
+                f'fix with "sudo chmod {want_mode} {p}".',
+            )
+            continue
+        if fst.st_gid != exp_gid:
+            msg = (
+                f'{label} {p} has group gid {fst.st_gid}, expected {owner_label}; '
+                f'fix with "sudo chown {owner_label} {p}".'
+            )
+            if strict_group:
+                fail_or_warn(('f-gid', p), msg)
+            else:
+                _warn_once(sysobj, ('f-gid', p), msg)
+
+
 def ensure_key_dir(sysobj, kd):
+    if os.path.islink(kd):
+        raise Refusal(f'{kd} must not be a symlink.')
+    if os.path.lexists(kd) and not os.path.isdir(kd):
+        raise Refusal(f'{kd} is not a directory.')
+    parent = os.path.dirname(os.path.abspath(kd))
+    parent_existed = os.path.isdir(parent)
+    existed = os.path.isdir(kd)
     os.makedirs(kd, mode=0o700, exist_ok=True)
-    os.chmod(kd, 0o700)
-    restorecon(sysobj, os.path.dirname(kd))
+    if not parent_existed and os.path.basename(parent) == 'secboot':
+        os.chmod(parent, 0o700)
+    if not existed:
+        os.chmod(kd, 0o700)
+        restorecon(sysobj, os.path.dirname(kd))
+
+
+# First-boot disk encryption artifacts written by aurora-initrd-root / aurora-firstboot.
+# Until the temporary LUKS keyslot is retired and first-boot rekey finishes, creating
+# private signing keys on this machine would place them on a volume unlocked by a
+# plaintext key file on /boot (or mid-conversion state).
+FIRSTBOOT_DISK_KEY_PATHS = (
+    '/boot/omarchy/luks-key',
+    '/var/lib/aurora/firstboot/luks-key',
+    '/boot/omarchy/luks-header-before-recovery.bin',
+    '/var/lib/aurora/firstboot/rekey-in-progress',
+)
+FIRSTBOOT_ENCRYPT_STATE_PATH = '/boot/omarchy/encrypt.state'
+FIRSTBOOT_ENCRYPT_DONE_PHASES = ('declined', 'finished')
+
+
+def _check_firstboot_disk_key_retired(sysobj):
+    """Refuse private key creation while first-boot disk encryption or its temporary key is active.
+
+    Unencrypted installs (no encrypt.state or phase=declined) and finished encrypted installs
+    (phase=finished with no temporary key, header backup, or rekey-in-progress marker) pass.
+    """
+    present = []
+    for rel in FIRSTBOOT_DISK_KEY_PATHS:
+        p = sysobj.path(rel)
+        if os.path.lexists(p):
+            present.append(rel)
+    state_p = sysobj.path(FIRSTBOOT_ENCRYPT_STATE_PATH)
+    unfinished_phase = None
+    if os.path.lexists(state_p):
+        f = open_regular(state_p, 'first-boot encryption journal')
+        if f is None:
+            unfinished_phase = 'unreadable'
+        else:
+            try:
+                with f:
+                    text = f.read().decode('utf-8', errors='replace')
+            except OSError as e:
+                raise Refusal(f'cannot read first-boot encryption journal {state_p}: {e.strerror}.') from e
+            phase = None
+            for raw in text.splitlines():
+                line = raw.strip()
+                if not line or line.startswith('#'):
+                    continue
+                if '=' in line:
+                    k, v = line.split('=', 1)
+                    if k.strip() == 'phase':
+                        phase = v.strip()
+            if phase not in FIRSTBOOT_ENCRYPT_DONE_PHASES:
+                unfinished_phase = phase or 'missing'
+    if present or unfinished_phase is not None:
+        details = list(present)
+        if unfinished_phase is not None:
+            details.append(f'{FIRSTBOOT_ENCRYPT_STATE_PATH} (phase={unfinished_phase})')
+        raise Refusal(
+            f'refusing to create private signing keys while first-boot disk encryption is unfinished '
+            f'({", ".join(details)}). Finish first-boot setup to set your disk password and retire '
+            'the temporary LUKS key before running "aurora-secboot keys create".'
+        )
+
+
+def _wipe_keys_in_dir(path):
+    """Best-effort wipe of regular *.key files inside a private staging directory."""
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith('.key'):
+            continue
+        p = os.path.join(path, name)
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            try:
+                wipe(p)
+            except OSError:
+                pass
+
+
+def _cleanup_stale_key_staging(sysobj, cfg):
+    """Remove stale .new-* staging directories and .*.tmp files left by interrupted key writes."""
+    kd = sysobj.key_dir(cfg)
+    try:
+        kst = os.lstat(kd)
+    except OSError:
+        return
+    if not stat.S_ISDIR(kst.st_mode):
+        return
+    cleaned = False
+    try:
+        names = os.listdir(kd)
+    except OSError:
+        return
+    for name in names:
+        p = os.path.join(kd, name)
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if name.startswith('.new-') and stat.S_ISDIR(st.st_mode):
+            _wipe_keys_in_dir(p)
+            shutil.rmtree(p, ignore_errors=True)
+            cleaned = True
+        elif name.startswith('.') and name.endswith('.tmp') and stat.S_ISREG(st.st_mode):
+            try:
+                if '.key.' in name:
+                    wipe(p)
+                else:
+                    os.unlink(p)
+                cleaned = True
+            except OSError:
+                pass
+    if cleaned:
+        fsync_dir(kd)
+
+
+def _refuse_orphan_stage2_key(s2_key_p, kd):
+    """Refuse a stage2.key that has no matching stage2.pub.
+
+    Without an external trust anchor, aurora-secboot cannot tell an interrupted
+    key creation from a planted private key, so it must never silently derive
+    stage2.pub or accept the key.
+    """
+    pub_p = os.path.join(kd, 'stage2.pub')
+    f = open_regular(s2_key_p, 'Stage 2 private key')
+    if f is None:
+        raise Refusal(f'{s2_key_p} disappeared while inspecting it.')
+    with f:
+        seed = f.read()
+    if len(seed) != 32:
+        raise Refusal(
+            f'{s2_key_p} exists without {pub_p} and is not a valid 32-byte Ed25519 seed. '
+            f'Back up or remove it ("sudo rm {s2_key_p}") before recreating Stage 2 keys.'
+        )
+    kid = stage2_key_id(ed25519_public(seed))
+    raise Refusal(
+        f'{s2_key_p} (key id {kid}) exists without {pub_p}: cannot distinguish an interrupted '
+        'key creation from a planted private key without an external trust anchor, so refusing '
+        'to derive stage2.pub or accept this key. If your enrolled Stage 1 trusts this key id, '
+        f'restore matching {pub_p} (0644 root:root) from backup; otherwise back up or remove '
+        f'{s2_key_p} ("sudo rm {s2_key_p}") and re-run "sudo aurora-secboot keys create".'
+    )
 
 
 def cmd_keys_create(sysobj, cfg, args):
     if cfg['KEY_OWNER'] == 'aurora':
         raise Refusal('KEY_OWNER=aurora keeps no private key on this machine; '
                       'set KEY_OWNER=owner or both in /etc/aurora/secboot.conf to make owner keys.')
+    _harden_process_no_coredump()
+    _check_firstboot_disk_key_retired(sysobj)
+    _check_key_dir_and_files(sysobj, cfg, strict_group=True, require_parent=True)
     kd = sysobj.key_dir(cfg)
-    present = [f for k in UEFI_KEYS for f in (k + '.key', k + '.crt') if os.path.exists(os.path.join(kd, f))]
+    s2 = os.path.join(kd, 'stage2.key')
+    s2pub = os.path.join(kd, 'stage2.pub')
+    s2_exists = os.path.lexists(s2)
+    s2pub_exists = os.path.lexists(s2pub)
+    if s2_exists and not s2pub_exists:
+        _refuse_orphan_stage2_key(s2, kd)
+    elif s2_exists and s2pub_exists:
+        stage2_key(sysobj, cfg, check_perms=False)
+    elif s2pub_exists:
+        fp = open_regular(s2pub, 'Stage 2 public key')
+        with fp:
+            pubb = fp.read()
+        if len(pubb) != 32:
+            raise Refusal(f'{s2pub} is not a raw 32-byte Ed25519 public key.')
+    present = [f for k in UEFI_KEYS for f in (k + '.key', k + '.crt') if os.path.lexists(os.path.join(kd, f))]
     if present and not args.force:
         raise Refusal(f'{kd} already holds {", ".join(present)}; use --force to replace the UEFI keys.')
     openssl = tool('openssl', 'openssl')
     ensure_key_dir(sysobj, kd)
+    _cleanup_stale_key_staging(sysobj, cfg)
     host = (sysobj.read('/etc/hostname') or '').strip() or 'aurora'
     stamp = time.strftime('%Y%m%d')
     work = tempfile.mkdtemp(prefix='.new-', dir=kd)
@@ -973,18 +1422,21 @@ def cmd_keys_create(sysobj, cfg, args):
                 os.replace(src, os.path.join(kd, k + ext))
             print(f'made {os.path.join(kd, k)}.key, {k}.crt')
     finally:
+        _wipe_keys_in_dir(work)
         shutil.rmtree(work, ignore_errors=True)
     guid = os.path.join(kd, 'owner.guid')
     if args.force or not os.path.exists(guid):
         atomic_write(guid, (str(uuid.uuid4()) + '\n').encode(), 0o644)
-    s2 = os.path.join(kd, 'stage2.key')
-    if os.path.exists(s2):
+    if s2_exists:
         print(f'kept {s2}: the Stage 1 key block trusts its public half')
+    elif s2pub_exists:
+        print(f'kept {s2pub}: Stage 2 private key is offline; refusing to replace its public half')
     else:
         seed = os.urandom(32)
+        pub = ed25519_public(seed)
         atomic_write(s2, seed, 0o600)
-        atomic_write(os.path.join(kd, 'stage2.pub'), ed25519_public(seed), 0o644)
-        print(f'made {s2}, stage2.pub (key id {stage2_key_id(ed25519_public(seed))})')
+        atomic_write(s2pub, pub, 0o644)
+        print(f'made {s2}, stage2.pub (key id {stage2_key_id(pub)})')
     fsync_dir(kd)
     print('The private keys are on this machine: root can sign with them.')
     return 0
@@ -1070,7 +1522,24 @@ def cmd_keys_adopt(sysobj, cfg, args):
     owner = os.path.join(handoff_dir, 'owner')
     kd = sysobj.key_dir(cfg)
     dst, dstpub = os.path.join(kd, 'stage2.key'), os.path.join(kd, 'stage2.pub')
-    if not os.path.exists(key):
+    if not os.path.lexists(key):
+        if os.path.lexists(kd):
+            _check_key_dir_and_files(sysobj, cfg, strict_group=False, require_parent=False)
+        if os.path.lexists(dst) and not os.path.lexists(dstpub):
+            _harden_process_no_coredump()
+            _refuse_orphan_stage2_key(dst, kd)
+        if os.path.lexists(dst) and os.path.lexists(dstpub):
+            stage2_key(sysobj, cfg, check_perms=False)
+            if os.path.lexists(pubf):
+                fep = open_regular(pubf, 'ESP Stage 2 public key')
+                if fep is not None:
+                    with fep:
+                        esp_pub = fep.read()
+                    fdp = open_regular(dstpub, 'Stage 2 public key')
+                    with fdp:
+                        dst_pub = fdp.read()
+                    if esp_pub == dst_pub:
+                        wipe(pubf)
         had_policy = sync_esp_policy(sysobj, cfg, handoff_dir)
         if os.path.exists(dst):
             print(f'nothing to adopt: {dst} is already in place')
@@ -1079,20 +1548,45 @@ def cmd_keys_adopt(sysobj, cfg, args):
         else:
             print(f'nothing to adopt: no {key}')
         return 0
-    with open(key, 'rb') as f:
-        seed = f.read()
-    try:
-        with open(pubf, 'rb') as f:
-            pub = f.read()
-    except OSError:
+    _harden_process_no_coredump()
+    _check_key_dir_and_files(sysobj, cfg, strict_group=False, require_parent=True)
+    fk = open_regular(key, 'ESP Stage 2 private key')
+    if fk is None:
+        raise Refusal(f'{key} disappeared while reading it.')
+    with fk:
+        seed = fk.read()
+    fp = open_regular(pubf, 'ESP Stage 2 public key')
+    if fp is None:
         raise Refusal(f'{pubf} is missing, so the Stage 2 key cannot be checked; it was left in place.')
+    with fp:
+        pub = fp.read()
     if len(seed) != 32 or len(pub) != 32 or ed25519_public(seed) != pub:
         raise Refusal(f'{key} does not match {pubf}; nothing was adopted and both were left in place.')
-    if os.path.exists(dst):
-        with open(dst, 'rb') as f:
-            if f.read() != seed:
-                raise Refusal(f'{dst} already holds a different Stage 2 key; the ESP copy was left in place.')
+    _cleanup_stale_key_staging(sysobj, cfg)
+    if os.path.lexists(dst):
+        fdk = open_regular(dst, 'Stage 2 private key')
+        with fdk:
+            existing_seed = fdk.read()
+        if existing_seed != seed:
+            raise Refusal(f'{dst} already holds a different Stage 2 key; the ESP copy was left in place.')
+        if os.path.lexists(dstpub):
+            fdp = open_regular(dstpub, 'Stage 2 public key')
+            with fdp:
+                existing_pub = fdp.read()
+            if existing_pub != pub:
+                raise Refusal(f'{dstpub} already holds a different Stage 2 public key; the ESP copy was left in place.')
+        else:
+            # Legitimate resume after a crash during first adoption between writing
+            # stage2.key and stage2.pub: the ESP still carries the matching pair.
+            atomic_write(dstpub, pub, 0o644)
+            print(f'completed Stage 2 key adoption into {dstpub} (key id {stage2_key_id(pub)})')
     else:
+        if os.path.lexists(dstpub):
+            fdp = open_regular(dstpub, 'Stage 2 public key')
+            with fdp:
+                existing_pub = fdp.read()
+            if existing_pub != pub:
+                raise Refusal(f'{dstpub} already holds a different Stage 2 public key; the ESP copy was left in place.')
         ensure_key_dir(sysobj, kd)
         atomic_write(dst, seed, 0o600)
         atomic_write(dstpub, pub, 0o644)
@@ -1113,7 +1607,14 @@ def cmd_keys_adopt(sysobj, cfg, args):
     for f in (key, pubf):
         if os.path.exists(f):
             wipe(f)
-    print(f'wiped the ESP copies under {os.path.dirname(key)}')
+    warn(
+        f'{key} was staged unencrypted on the startup partition, and overwriting or deleting '
+        'files on flash storage does not guarantee prior copies are removed. '
+        'Before creating UEFI keys or enforcing Stage 1, see '
+        '/usr/share/doc/aurora-secboot/own-keys.md to replace it.'
+    )
+    print(f'overwrote and unlinked the ESP copies under {os.path.dirname(key)} '
+          '(flash erasure is not guaranteed)')
     return 0
 
 
@@ -1170,6 +1671,7 @@ def module_pkgbase(sysobj, kver):
 
 
 def cmd_uki_build(sysobj, cfg, args):
+    _check_key_dir_and_files(sysobj, cfg, strict_group=False, require_parent=False)
     kver = args.kver
     check_kver(kver)
     pkgbase = module_pkgbase(sysobj, kver)
@@ -1224,6 +1726,8 @@ def cmd_uki_build(sysobj, cfg, args):
     if not sign and not args.no_sign:
         warn(f'no db.key in {kd}: the UKI is left unsigned' +
              (' (KEY_OWNER=aurora: Aurora signs what it ships)' if cfg['KEY_OWNER'] == 'aurora' else ''))
+    if sign:
+        _harden_process_no_coredump()
     ukify = tool('ukify', 'systemd-ukify')
     sbsign = tool('sbsign', 'sbsigntools') if sign else None
     base = '.' + os.path.basename(out)
@@ -1284,6 +1788,7 @@ def cmd_uki_remove(sysobj, cfg, args):
 
 
 def cmd_uki_verify(sysobj, cfg, args):
+    _check_key_dir_and_files(sysobj, cfg, strict_group=False, require_parent=False)
     cert = [c for c in trusted_certs(sysobj, cfg) if os.path.exists(c)]
     if not cert:
         raise Refusal(f'there is no {os.path.join(sysobj.key_dir(cfg), "db.crt")} to verify against' +
@@ -1305,6 +1810,7 @@ def cmd_uki_verify(sysobj, cfg, args):
 
 def install_loader(sysobj, cfg, uki=None, *, exclude=None):
     """Copy a verified UKI (default: the newest) to BOOTAA64.EFI, keeping the loader it replaces."""
+    _check_key_dir_and_files(sysobj, cfg, strict_group=False, require_parent=False)
     if cfg['KEY_OWNER'] == 'aurora':
         raise Refusal('KEY_OWNER=aurora: the secure path waits for Aurora-signed UKIs, '
                       'and this machine holds no key to sign its own.')
@@ -1509,6 +2015,7 @@ def owner_seed(sysobj, cfg):
 
 
 def cmd_seed(sysobj, cfg, args):
+    _check_key_dir_and_files(sysobj, cfg, strict_group=False, require_parent=False)
     out = args.output
     atomic_write(out, owner_seed(sysobj, cfg), 0o644)
     kd = sysobj.key_dir(cfg)
@@ -1664,14 +2171,30 @@ def trailer_key_id(data):
     return t[1][44:52].hex() if t and len(t[1]) >= 52 else None
 
 
-def stage2_key(sysobj, cfg):
+def stage2_key(sysobj, cfg, *, check_perms=True):
+    if check_perms:
+        _check_key_dir_and_files(sysobj, cfg, strict_group=False, require_parent=False)
     kd = sysobj.key_dir(cfg)
     key, pub = os.path.join(kd, 'stage2.key'), os.path.join(kd, 'stage2.pub')
-    seed = open(key, 'rb').read() if os.path.exists(key) else None
-    pubb = open(pub, 'rb').read() if os.path.exists(pub) else None
+    if os.path.lexists(key):
+        _harden_process_no_coredump()
+    fk = open_regular(key, 'Stage 2 private key')
+    if fk is not None:
+        with fk:
+            seed = fk.read()
+    else:
+        seed = None
+    fp = open_regular(pub, 'Stage 2 public key')
+    if fp is not None:
+        with fp:
+            pubb = fp.read()
+    else:
+        pubb = None
+    if seed is not None and pubb is None:
+        _refuse_orphan_stage2_key(key, kd)
     if pubb is not None and len(pubb) != 32:
         raise Refusal(f'{pub} is not a raw 32-byte Ed25519 public key.')
-    if seed is not None and (len(seed) != 32 or (pubb is not None and ed25519_public(seed) != pubb)):
+    if seed is not None and (len(seed) != 32 or ed25519_public(seed) != pubb):
         raise Refusal(f'{key} does not match {pub}.')
     return (key if seed is not None else None), (pub if pubb is not None else None)
 
@@ -1931,6 +2454,7 @@ def aura_signer(sysobj, args):
 
 def sign_stage2_bytes(sysobj, cfg, args, data, key, secver):
     """data with its aura image trailer replaced by one from key (aura's sign-image format)."""
+    _harden_process_no_coredump()
     strict = getattr(args, 'require_payloads', False)
     t = read_trailer(data)
     if strict:
@@ -1981,20 +2505,20 @@ def sign_stage2_bytes(sysobj, cfg, args, data, key, secver):
     return out
 
 
-def stage2_signing(sysobj, cfg):
+def stage2_signing(sysobj, cfg, *, check_perms=True):
     """(key path, why) when Stage 2 updates should be signed, else (None, why)."""
     mode = cfg.get('STAGE2_SIGN', 'auto')
-    key, _ = stage2_key(sysobj, cfg)
     if mode == 'no':
         return None, 'STAGE2_SIGN=no'
-    if key is None:
-        if mode == 'yes':
-            raise Refusal(f'STAGE2_SIGN=yes but there is no {os.path.join(sysobj.key_dir(cfg), "stage2.key")}.')
-        return None, 'no Stage 2 key on this machine'
     if cfg['KEY_OWNER'] == 'aurora':
         if mode == 'yes':
             raise Refusal('STAGE2_SIGN=yes needs KEY_OWNER=owner or both.')
         return None, 'KEY_OWNER=aurora'
+    key, _ = stage2_key(sysobj, cfg, check_perms=check_perms)
+    if key is None:
+        if mode == 'yes':
+            raise Refusal(f'STAGE2_SIGN=yes but there is no {os.path.join(sysobj.key_dir(cfg), "stage2.key")}.')
+        return None, 'no Stage 2 key on this machine'
     return key, f'STAGE2_SIGN={mode}'
 
 
@@ -2547,7 +3071,7 @@ def collect_status(sysobj, cfg):
     st['stage2'] = None
     try:
         target = stage2_target(sysobj, cfg, argparse.Namespace(path=None))
-        _, pub = stage2_key(sysobj, cfg)
+        _, pub = stage2_key(sysobj, cfg, check_perms=False)
         v, kid, secver = stage2_verdict(sysobj, argparse.Namespace(aura_dir=None), target, pub)
         st['stage2'] = {'path': target, 'verdict': v, 'key_id': kid, 'security_version': secver}
         try:
@@ -2558,7 +3082,7 @@ def collect_status(sysobj, cfg):
     except Refusal:
         pass
     try:
-        st['stage2_signing'] = stage2_signing(sysobj, cfg)[1]
+        st['stage2_signing'] = stage2_signing(sysobj, cfg, check_perms=False)[1]
     except Refusal as e:
         st['stage2_signing'] = str(e)
     pol = read_esp_policy(os.path.join(esp, HANDOFF_DIR, 'policy'))
@@ -2597,6 +3121,7 @@ def first_gap(st):
 
 
 def cmd_status(sysobj, cfg, args):
+    _check_key_dir_and_files(sysobj, cfg, strict_group=False, warn_only=True, require_parent=True)
     st = collect_status(sysobj, cfg)
     if args.json:
         print(json.dumps(st, indent=2, sort_keys=True))

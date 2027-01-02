@@ -466,9 +466,16 @@ class KeyTests(TempCase):
         self.assertEqual(sorted(p.name for p in d.iterdir()), [])
         self.assertIn('KEY_OWNER=owner', fx.conf())
         self.assertIn('# aurora (default)', fx.conf())
+        self.assertIn('staged unencrypted', r.stderr)
+        self.assertIn('does not guarantee prior copies are removed', r.stderr)
+        self.assertIn('/usr/share/doc/aurora-secboot/own-keys.md', r.stderr)
+        self.assertNotIn('legacy', r.stderr.lower())
+        self.assertIn('flash erasure is not guaranteed', r.stdout)
+        self.assertNotIn('wiped the ESP copies', r.stdout)
         again = fx.run('keys', 'adopt')
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertIn('nothing to adopt', again.stdout)
+        self.assertNotIn('staged unencrypted', again.stderr)
 
     def test_adopt_mismatch_is_refused_and_left(self):
         fx = self.fixture()
@@ -482,8 +489,10 @@ class KeyTests(TempCase):
 
     def test_adopt_refuses_a_different_key_already_adopted(self):
         fx = self.fixture()
-        fx.keys.mkdir(parents=True)
+        fx.keys.mkdir(parents=True, mode=0o700)
+        fx.keys.chmod(0o700)
         (fx.keys / 'stage2.key').write_bytes(os.urandom(32))
+        (fx.keys / 'stage2.key').chmod(0o600)
         self.handoff(fx, os.urandom(32), owner=None)
         r = fx.run('keys', 'adopt')
         self.assertEqual(r.returncode, 1)
@@ -607,6 +616,454 @@ class KeyTests(TempCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn('system configuration', r.stderr)
         self.assertTrue((d / 'policy').exists())
+
+
+class CustodyHardeningTests(TempCase):
+    def handoff(self, fx, seed, pub=None, owner='KEY_OWNER=owner\n'):
+        d = fx.esp / 'aurora/secboot'
+        d.mkdir(parents=True, exist_ok=True)
+        (d / 'stage2.key').write_bytes(seed)
+        (d / 'stage2.pub').write_bytes(pub if pub is not None else sb.ed25519_public(seed))
+        if owner:
+            (d / 'owner').write_text(owner)
+        return d
+
+    def test_keys_create_refuses_unfinished_firstboot_encryption_and_allows_done_states(self):
+        for rel, content in (
+            ('boot/omarchy/luks-key', b'k' * 64),
+            ('var/lib/aurora/firstboot/luks-key', b'k' * 64),
+            ('boot/omarchy/luks-header-before-recovery.bin', b'LUKS'),
+            ('var/lib/aurora/firstboot/rekey-in-progress', b'1\n'),
+            ('boot/omarchy/encrypt.state', b'format=1\nphase=configured\n'),
+            ('boot/omarchy/encrypt.state', b'format=1\nphase=reencrypting\n'),
+            ('boot/omarchy/encrypt.state', b'format=1\n'),
+        ):
+            with self.subTest(artifact=rel, content=content):
+                fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+                p = fx.root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(content)
+                r = fx.run('keys', 'create')
+                self.assertEqual(r.returncode, 1)
+                self.assertIn('first-boot disk encryption is unfinished', r.stderr)
+                self.assertFalse(fx.keys.exists(), 'refusal must not create KEY_DIR')
+
+        # Symlinked encrypt.state also fails closed.
+        fx_sym = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        (fx_sym.root / 'boot/omarchy').mkdir(parents=True, exist_ok=True)
+        (fx_sym.root / 'tmp_state').write_text('format=1\nphase=finished\n')
+        os.symlink(str(fx_sym.root / 'tmp_state'), fx_sym.root / 'boot/omarchy/encrypt.state')
+        r_sym = fx_sym.run('keys', 'create')
+        self.assertEqual(r_sym.returncode, 1)
+        self.assertIn('symlink', r_sym.stderr)
+        self.assertFalse(fx_sym.keys.exists())
+
+        # Unencrypted (absent or phase=declined) and finished installs succeed.
+        for state_text in (None, 'format=1\nphase=declined\n', 'format=1\nphase=finished\n'):
+            with self.subTest(state=state_text):
+                fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+                if state_text is not None:
+                    st = fx.root / 'boot/omarchy/encrypt.state'
+                    st.parent.mkdir(parents=True, exist_ok=True)
+                    st.write_text(state_text)
+                r = fx.run('keys', 'create')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue((fx.keys / 'db.key').exists())
+
+    def test_coredump_hardening_in_parent_before_key_read_and_in_key_children(self):
+        fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        seed = os.urandom(32)
+        self.handoff(fx, seed)
+
+        # 1) Prove aurora-secboot sets RLIMIT_CORE=(0,0), PR_SET_DUMPABLE=0, and
+        #    /proc/self/coredump_filter=0 BEFORE opening/reading stage2.key.
+        probe_out = fx.base / 'parent_probe.json'
+        probe_code = f'''
+import builtins, ctypes, importlib.machinery, importlib.util, json, os, resource, sys
+loader = importlib.machinery.SourceFileLoader('aurora_secboot', {str(CLI)!r})
+spec = importlib.util.spec_from_loader('aurora_secboot', loader)
+sb = importlib.util.module_from_spec(spec)
+loader.exec_module(sb)
+orig_open = builtins.open
+orig_os_open = os.open
+seen = []
+def record(path):
+    if isinstance(path, (str, bytes)) and str(path).endswith('.key'):
+        libc = ctypes.CDLL(None, use_errno=True)
+        with orig_open('/proc/self/coredump_filter') as cf:
+            filt = int(cf.read().strip(), 16)
+        seen.append({{
+            'path': str(path),
+            'rlimit_core': list(resource.getrlimit(resource.RLIMIT_CORE)),
+            'dumpable': libc.prctl(3, 0, 0, 0, 0),
+            'coredump_filter': filt,
+        }})
+def wrapped_open(path, *a, **kw):
+    record(path)
+    return orig_open(path, *a, **kw)
+def wrapped_os_open(path, *a, **kw):
+    record(path)
+    return orig_os_open(path, *a, **kw)
+builtins.open = wrapped_open
+os.open = wrapped_os_open
+rc = sb.main(['--root', {str(fx.root)!r}, 'keys', 'adopt'])
+with orig_open({str(probe_out)!r}, 'w') as out:
+    out.write(json.dumps({{'rc': rc, 'seen': seen}}))
+sys.exit(rc)
+'''
+        r_probe = subprocess.run([sys.executable, '-c', probe_code], env=fx.env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(r_probe.returncode, 0, r_probe.stderr)
+        data = json.loads(probe_out.read_text())
+        self.assertTrue(data['seen'], 'expected stage2.key open to be intercepted')
+        for entry in data['seen']:
+            self.assertEqual(entry['rlimit_core'], [0, 0])
+            self.assertEqual(entry['dumpable'], 0)
+            self.assertEqual(entry['coredump_filter'], 0)
+
+        # 2) Prove child processes that handle private keys (openssl, sbsign) inherit
+        #    RLIMIT_CORE=(0, 0) and /proc/self/coredump_filter=0 across execve().
+        child_log = fx.base / 'child_hardening.jsonl'
+        for tool_name in ('openssl', 'sbsign'):
+            tool_path = fx.bin / tool_name
+            orig_body = tool_path.read_text()
+            inject = (
+                "import json as _j, resource as _r\n"
+                f"open({str(child_log)!r}, 'a').write(_j.dumps({{"
+                f"'tool': {tool_name!r}, "
+                "'rlimit_core': list(_r.getrlimit(_r.RLIMIT_CORE)), "
+                "'coredump_filter': int(open('/proc/self/coredump_filter').read().strip(), 16)"
+                "}) + '\\n')\n"
+            )
+            first_nl = orig_body.index('\n') + 1
+            tool_path.write_text(orig_body[:first_nl] + inject + orig_body[first_nl:])
+            tool_path.chmod(0o755)
+
+        self.assertEqual(fx.run('keys', 'create').returncode, 0)
+        self.assertEqual(fx.run('uki', 'build', KVER).returncode, 0)
+        records = [json.loads(line) for line in child_log.read_text().splitlines() if line.strip()]
+        tools_seen = {rec['tool'] for rec in records}
+        self.assertEqual(tools_seen, {'openssl', 'sbsign'})
+        for rec in records:
+            self.assertEqual(rec['rlimit_core'], [0, 0], rec)
+            self.assertEqual(rec['coredump_filter'], 0, rec)
+
+    def test_coredump_filter_unwritable_warns_and_still_hardens_rlimit_and_dumpable(self):
+        # In containers or read-only /proc (or when PR_SET_DUMPABLE=0 was already set
+        # by a non-root caller), failing to write /proc/self/coredump_filter must warn
+        # rather than fail an update, while still enforcing RLIMIT_CORE=0 and PR_SET_DUMPABLE=0.
+        probe_code = f'''
+import builtins, ctypes, errno, importlib.machinery, importlib.util, io, json, resource, sys
+loader = importlib.machinery.SourceFileLoader('aurora_secboot', {str(CLI)!r})
+spec = importlib.util.spec_from_loader('aurora_secboot', loader)
+sb = importlib.util.module_from_spec(spec)
+loader.exec_module(sb)
+orig_open = builtins.open
+def fake_open(path, mode='r', *a, **kw):
+    if path == sb._COREDUMP_FILTER_PATH:
+        if 'w' in mode:
+            raise PermissionError(errno.EACCES, 'Permission denied', path)
+        return io.StringIO('00000033\\n')
+    return orig_open(path, mode, *a, **kw)
+builtins.open = fake_open
+sb._harden_process_no_coredump()
+libc = ctypes.CDLL(None, use_errno=True)
+print(json.dumps({{
+    'rlimit_core': list(resource.getrlimit(resource.RLIMIT_CORE)),
+    'dumpable': libc.prctl(3, 0, 0, 0, 0),
+}}))
+'''
+        r = subprocess.run([sys.executable, '-c', probe_code],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('could not clear /proc/self/coredump_filter', r.stderr)
+        res = json.loads(r.stdout)
+        self.assertEqual(res['rlimit_core'], [0, 0])
+        self.assertEqual(res['dumpable'], 0)
+
+    def test_key_dir_and_file_ownership_group_and_mode_checks(self):
+        # 1) Unsafe KEY_DIR mode (0755, 0750, 0770) is refused with exact chmod fix command.
+        for bad_mode in (0o755, 0o750, 0o770):
+            with self.subTest(kd_mode=oct(bad_mode)):
+                fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+                fx.run('keys', 'create').check_returncode()
+                fx.keys.chmod(bad_mode)
+                r = fx.run('uki', 'build', KVER)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn('unsafe mode', r.stderr)
+                self.assertIn('chmod 0700', r.stderr)
+
+        # 2) Unsafe private key mode (0644, 0640, 0660, 0700) is refused with exact chmod fix command.
+        for bad_mode in (0o644, 0o640, 0o660, 0o700):
+            with self.subTest(key_mode=oct(bad_mode)):
+                fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+                fx.run('keys', 'create').check_returncode()
+                (fx.keys / 'db.key').chmod(bad_mode)
+                r = fx.run('uki', 'build', KVER)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn('unsafe mode', r.stderr)
+                self.assertIn('chmod 0600', r.stderr)
+
+        # 3) Symlinked KEY_DIR or private key is refused before touching keys.
+        fx_sym = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        real_dir = fx_sym.root / 'var/lib/aurora/secboot/real-keys'
+        real_dir.mkdir(parents=True, mode=0o700)
+        os.symlink(str(real_dir), fx_sym.keys)
+        r_sym = fx_sym.run('keys', 'create')
+        self.assertEqual(r_sym.returncode, 1)
+        self.assertIn('symlink', r_sym.stderr)
+
+        fx_ksym = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        fx_ksym.run('keys', 'create').check_returncode()
+        (fx_ksym.keys / 'stage2.key').unlink()
+        (fx_ksym.root / 'other.key').write_bytes(os.urandom(32))
+        (fx_ksym.root / 'other.key').chmod(0o600)
+        os.symlink(str(fx_ksym.root / 'other.key'), fx_ksym.keys / 'stage2.key')
+        r_ksym = fx_ksym.run('uki', 'build', KVER)
+        self.assertEqual(r_ksym.returncode, 1)
+        self.assertIn('symlink', r_ksym.stderr)
+
+        # 4) Harmless existing-distro differences (Debian/Ubuntu dh_fixperms and NixOS
+        #    systemd-tmpfiles 0755 /var/lib/aurora/secboot, NixOS 0600 vendorfw.sha256)
+        #    warn with a fix command and do NOT fail boot updates.
+        fx_compat = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        fx_compat.run('keys', 'create').check_returncode()
+        fx_compat.keys.parent.chmod(0o755)
+        (fx_compat.keys / 'vendorfw.sha256').write_text('none\n')
+        (fx_compat.keys / 'vendorfw.sha256').chmod(0o600)
+        r_ok = fx_compat.run('hook', 'add', KVER)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertIn('chmod 0700', r_ok.stderr)
+        self.assertTrue(fx_compat.uki().exists())
+
+        # Group/world-writable parent state dir (0775) IS refused.
+        fx_compat.keys.parent.chmod(0o775)
+        r_bad_parent = fx_compat.run('uki', 'build', KVER)
+        self.assertEqual(r_bad_parent.returncode, 1)
+        self.assertIn('unsafe mode 0775', r_bad_parent.stderr)
+
+        # 5) Custom non-secboot KEY_DIR parent (such as NixOS aurora.secureBoot.keyDir under
+        #    a 0755 directory or NixOS checks/secure-boot.nix using --config without --root):
+        #    does not falsely suggest "chmod 0700" on the parent and passes unprivileged --config.
+        fx_custom = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        custom_parent = fx_custom.base / 'custom_parent'
+        custom_parent.mkdir(mode=0o755)
+        custom_parent.chmod(0o755)
+        custom_conf = fx_custom.base / 'custom.conf'
+        custom_conf.write_text(
+            f'KEY_OWNER=owner\nKEY_DIR={custom_parent / "keys"}\nESP={fx_custom.esp}\n'
+        )
+        r_custom = subprocess.run(
+            [sys.executable, str(CLI), '--config', str(custom_conf), 'keys', 'create'],
+            env=fx_custom.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(r_custom.returncode, 0, r_custom.stderr)
+        self.assertNotIn('chmod 0700', r_custom.stderr)
+
+        # 6) Wrong st_uid always refuses; harmless wrong st_gid (on 0700/0600) refuses on
+        #    strict key management (keys create) but warns without failing on boot updates.
+        fx_own = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        fx_own.run('keys', 'create').check_returncode()
+        so = sb.System(str(fx_own.root))
+        cfg = so.config()
+        real_lstat = os.lstat
+
+        def fake_lstat_uid(path):
+            st = real_lstat(path)
+            if os.path.abspath(path) == os.path.abspath(str(fx_own.keys / 'db.key')):
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+                                       st.st_uid + 1, st.st_gid, st.st_size,
+                                       st.st_atime, st.st_mtime, st.st_ctime))
+            return st
+
+        with mock.patch('os.lstat', side_effect=fake_lstat_uid):
+            with self.assertRaises(sb.Refusal) as ctx:
+                sb._check_key_dir_and_files(so, cfg, strict_group=False)
+            self.assertIn('owned by uid', str(ctx.exception))
+            self.assertIn('chown', str(ctx.exception))
+
+        def fake_lstat_gid(path):
+            st = real_lstat(path)
+            if os.path.abspath(path) == os.path.abspath(str(fx_own.keys)):
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+                                       st.st_uid, st.st_gid + 1, st.st_size,
+                                       st.st_atime, st.st_mtime, st.st_ctime))
+            return st
+
+        with mock.patch('os.lstat', side_effect=fake_lstat_gid):
+            with self.assertRaises(sb.Refusal) as ctx:
+                sb._check_key_dir_and_files(so, cfg, strict_group=True)
+            self.assertIn('group gid', str(ctx.exception))
+            self.assertIn('chown', str(ctx.exception))
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                sb._check_key_dir_and_files(so, cfg, strict_group=False)
+            self.assertIn('group gid', err_buf.getvalue())
+            self.assertIn('chown', err_buf.getvalue())
+
+    def test_orphan_or_planted_stage2_key_without_pub_is_refused(self):
+        # 1) Ownership, file type, and mode checks run BEFORE inspecting orphan stage2.key.
+        fx_mode = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        fx_mode.keys.parent.mkdir(parents=True, mode=0o700)
+        fx_mode.keys.parent.chmod(0o700)
+        fx_mode.keys.mkdir(mode=0o700)
+        fx_mode.keys.chmod(0o700)
+        (fx_mode.keys / 'stage2.key').write_bytes(os.urandom(32))
+        (fx_mode.keys / 'stage2.key').chmod(0o644)
+        r_mode = fx_mode.run('keys', 'create')
+        self.assertEqual(r_mode.returncode, 1)
+        self.assertIn('unsafe mode 0644', r_mode.stderr)
+        self.assertFalse((fx_mode.keys / 'stage2.pub').exists())
+
+        # 2) Valid-mode orphan stage2.key without stage2.pub is refused on keys create,
+        #    keys create --force, keys adopt (no ESP pair), stage2 sign, stage2 verify,
+        #    and stage1 build, without creating UEFI keys or deriving stage2.pub.
+        fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        fx.keys.parent.mkdir(parents=True, mode=0o700)
+        fx.keys.parent.chmod(0o700)
+        fx.keys.mkdir(mode=0o700)
+        fx.keys.chmod(0o700)
+        seed = os.urandom(32)
+        kid = sb.stage2_key_id(sb.ed25519_public(seed))
+        (fx.keys / 'stage2.key').write_bytes(seed)
+        (fx.keys / 'stage2.key').chmod(0o600)
+
+        for argv in (
+            ('keys', 'create'),
+            ('keys', 'create', '--force'),
+            ('keys', 'adopt'),
+            ('stage2', 'sign'),
+            ('stage2', 'verify'),
+            ('stage1', 'build', '--audit'),
+        ):
+            with self.subTest(argv=argv):
+                r = fx.run(*argv)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn('cannot distinguish an interrupted key creation from a planted private key', r.stderr)
+                self.assertIn(kid, r.stderr)
+                self.assertFalse((fx.keys / 'stage2.pub').exists())
+                self.assertFalse((fx.keys / 'PK.key').exists())
+
+        # status still succeeds (never crashes) and reports the refusal under stage2_signing.
+        st = json.loads(fx.run('status', '--json').stdout)
+        self.assertIn('cannot distinguish an interrupted key creation', st['stage2_signing'])
+
+    def test_keys_adopt_resumes_interrupted_first_adopt_and_cleans_stale_esp_pub(self):
+        # Simulate crash during first keys adopt right after writing KEY_DIR/stage2.key
+        # and before writing KEY_DIR/stage2.pub: ESP still holds matching (stage2.key, stage2.pub).
+        fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        seed = os.urandom(32)
+        pub = sb.ed25519_public(seed)
+        d = self.handoff(fx, seed, pub=pub)
+        fx.keys.parent.mkdir(parents=True, mode=0o700)
+        fx.keys.parent.chmod(0o700)
+        fx.keys.mkdir(mode=0o700)
+        fx.keys.chmod(0o700)
+        (fx.keys / 'stage2.key').write_bytes(seed)
+        (fx.keys / 'stage2.key').chmod(0o600)
+
+        r = fx.run('keys', 'adopt')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('completed Stage 2 key adoption', r.stdout)
+        self.assertEqual((fx.keys / 'stage2.pub').read_bytes(), pub)
+        self.assertFalse((d / 'stage2.key').exists())
+        self.assertFalse((d / 'stage2.pub').exists())
+
+        # Simulate crash between wipe(ESP/stage2.key) and wipe(ESP/stage2.pub):
+        # second keys adopt cleans stale matching ESP stage2.pub without plaintext warning.
+        (d / 'stage2.pub').write_bytes(pub)
+        r2 = fx.run('keys', 'adopt')
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertFalse((d / 'stage2.pub').exists())
+        self.assertNotIn('staged unencrypted', r2.stderr)
+
+        # ESP symlink stage2.key is refused.
+        fx_sym = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        d_sym = fx_sym.esp / 'aurora/secboot'
+        d_sym.mkdir(parents=True)
+        real_k = fx_sym.root / 'outside.key'
+        real_k.write_bytes(seed)
+        os.symlink(str(real_k), d_sym / 'stage2.key')
+        (d_sym / 'stage2.pub').write_bytes(pub)
+        r_sym = fx_sym.run('keys', 'adopt')
+        self.assertEqual(r_sym.returncode, 1)
+        self.assertIn('symlink', r_sym.stderr)
+
+    def test_keys_create_keeps_offline_stage2_pub_and_cleans_stale_staging(self):
+        fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        fx.keys.parent.mkdir(parents=True, mode=0o700)
+        fx.keys.parent.chmod(0o700)
+        fx.keys.mkdir(mode=0o700)
+        fx.keys.chmod(0o700)
+        pub = sb.ed25519_public(os.urandom(32))
+        (fx.keys / 'stage2.pub').write_bytes(pub)
+        (fx.keys / 'stage2.pub').chmod(0o644)
+        # Plant stale interrupted-run staging artifacts + live .vendorfw.lock (must survive).
+        stale_dir = fx.keys / '.new-stale123'
+        stale_dir.mkdir(mode=0o700)
+        (stale_dir / 'db.key').write_bytes(b'partial-key')
+        (fx.keys / '.stage2.key.abc.tmp').write_bytes(b'partial-seed')
+        (fx.keys / '.vendorfw.lock').write_bytes(b'')
+
+        r = fx.run('keys', 'create')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('Stage 2 private key is offline', r.stdout)
+        self.assertEqual((fx.keys / 'stage2.pub').read_bytes(), pub)
+        self.assertFalse((fx.keys / 'stage2.key').exists())
+        self.assertFalse(stale_dir.exists())
+        self.assertFalse((fx.keys / '.stage2.key.abc.tmp').exists())
+        self.assertTrue((fx.keys / '.vendorfw.lock').exists())
+
+    def test_keys_create_crash_at_each_replace_step_leaves_no_silent_orphan(self):
+        # Fault-inject a crash at every os.replace() step in cmd_keys_create:
+        # - before stage2.key is published: re-run keys create (--force if UEFI keys exist)
+        #   cleans stale temp files and succeeds cleanly.
+        # - right after stage2.key is published (before stage2.pub): re-run refuses the
+        #   unproven orphan stage2.key rather than silently accepting or overwriting it.
+        saw_orphan_branch = False
+        for fail_at in range(1, 10):
+            with self.subTest(fail_at=fail_at):
+                fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+                so = sb.System(str(fx.root))
+                cfg = so.config()
+                real_replace = os.replace
+                calls = [0]
+
+                def flaky_replace(src, dst):
+                    calls[0] += 1
+                    if calls[0] == fail_at:
+                        raise RuntimeError(f'simulated crash at replace #{fail_at}')
+                    return real_replace(src, dst)
+
+                args = sb.argparse.Namespace(force=False)
+                with mock.patch.dict(os.environ, fx.env), \
+                        mock.patch.object(sb, '_harden_process_no_coredump'), \
+                        mock.patch('os.replace', side_effect=flaky_replace), \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        sb.cmd_keys_create(so, cfg, args)
+                    except RuntimeError:
+                        pass
+
+                s2_exists = (fx.keys / 'stage2.key').exists()
+                s2pub_exists = (fx.keys / 'stage2.pub').exists()
+                if s2_exists and not s2pub_exists:
+                    saw_orphan_branch = True
+                    # Crashed right between stage2.key and stage2.pub: MUST refuse cleanly.
+                    r = fx.run('keys', 'create', '--force')
+                    self.assertEqual(r.returncode, 1)
+                    self.assertIn('cannot distinguish an interrupted key creation', r.stderr)
+                    self.assertFalse((fx.keys / 'stage2.pub').exists())
+                else:
+                    # Crashed before stage2.key or after stage2.pub: retry succeeds and leaves no stale tmp.
+                    r = fx.run('keys', 'create', '--force')
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertTrue((fx.keys / 'stage2.key').exists())
+                    self.assertTrue((fx.keys / 'stage2.pub').exists())
+                    stale = [n for n in os.listdir(fx.keys) if n.startswith('.new-') or n.endswith('.tmp')]
+                    self.assertEqual(stale, [])
+        self.assertTrue(saw_orphan_branch, 'expected fault injection to hit window between stage2.key and stage2.pub')
 
 
 class UkiTests(TempCase):
@@ -2056,8 +2513,10 @@ class Stage1Tests(TempCase):
         (aura / 'stage1/aura-secure-raw.bin').write_bytes(raw_stage1(flavour))
         (aura / 'stage1/aura-raw.bin').write_bytes(raw_stage1(None, keys=False))
         if owner != 'aurora':
-            fx.keys.mkdir(parents=True)
+            fx.keys.mkdir(parents=True, mode=0o700)
+            fx.keys.chmod(0o700)
             (fx.keys / 'stage2.key').write_bytes(SEED)
+            (fx.keys / 'stage2.key').chmod(0o600)
             (fx.keys / 'stage2.pub').write_bytes(sb.ed25519_public(SEED))
         if stage2:
             name = 'boot-ctxr.bin' if sb.uses_execute_window(int(chip[1:], 16)) else 'boot.bin'
@@ -2108,6 +2567,77 @@ class Stage1Tests(TempCase):
         self.assertEqual((m['object_md5'], m['esp_partuuid'], m['stage2_path'], m['padded']),
                          (md5, ESP_UUID, 'm1n1/boot.bin', False))
         self.assertEqual(stat.S_IMODE(manifests[0].stat().st_mode), 0o600)
+
+    def test_replace_esp_staged_stage2_key_before_uefi_keys_and_enforcing(self):
+        # Follows secboot/own-keys.md "Replacing the installer's Stage 2 key" in order,
+        # starting from an audit Stage 1 boot and an ESP-staged Stage 2 key with no UEFI keys yet.
+        fx = self.ready(owner='aurora')
+        old_seed = SEED
+        old_pub = sb.ed25519_public(old_seed)
+        old_kid = sb.stage2_key_id(old_pub)
+        self.record(fx, policy='audit', key_id=hashlib.sha256(old_pub).digest()[:8])
+        boot = fx.esp / 'm1n1/boot.bin'
+        old_pub_tmp = fx.root / 'installer-stage2.pub'
+        old_pub_tmp.write_bytes(old_pub)
+        # First boot adopts the installer's plaintext ESP key.
+        handoff = fx.esp / 'aurora/secboot'
+        handoff.mkdir(parents=True, exist_ok=True)
+        (handoff / 'stage2.key').write_bytes(old_seed)
+        (handoff / 'stage2.pub').write_bytes(old_pub)
+        (handoff / 'owner').write_text('KEY_OWNER=owner\n')
+        r = fx.run('keys', 'adopt')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('/usr/share/doc/aurora-secboot/own-keys.md', r.stderr)
+        self.assertNotIn('legacy', r.stderr.lower())
+        self.assertEqual((fx.keys / 'stage2.pub').read_bytes(), old_pub)
+        self.assertFalse((fx.keys / 'db.key').exists())
+        # Pre-sign Stage 2 with the adopted installer key to prove replacement re-signs over it.
+        pre = fx.run('stage2', 'sign')
+        self.assertEqual(pre.returncode, 0, pre.stderr)
+        self.assertEqual(sb.trailer_key_id(boot.read_bytes()), old_kid)
+
+        # Step 1: remove the adopted Stage 2 key pair.
+        (fx.keys / 'stage2.key').unlink()
+        (fx.keys / 'stage2.pub').unlink()
+
+        # Step 2: keys create, uki build, enable, stage2 sign, stage1 build --audit.
+        for argv in (
+            ('keys', 'create'),
+            ('uki', 'build', KVER),
+            ('enable',),
+            ('stage2', 'sign'),
+            ('stage1', 'build', '--audit', '--volume', 'Fedora'),
+        ):
+            step = fx.run(*argv)
+            self.assertEqual(step.returncode, 0, f'{argv}: {step.stderr}')
+
+        new_pub = (fx.keys / 'stage2.pub').read_bytes()
+        new_kid = sb.stage2_key_id(new_pub)
+        self.assertNotEqual(new_pub, old_pub)
+        self.assertNotEqual(new_kid, old_kid)
+        self.assertEqual(stat.S_IMODE((fx.keys / 'stage2.key').stat().st_mode), 0o600)
+
+        # New Stage 1 embeds the new public key and writes ENROLL-audit.txt.
+        out = self.objects(fx)
+        obj = (out / 'stage1-audit.macho').read_bytes()
+        self.assertEqual(key_block(obj), (1, 1, 0, new_pub))
+        self.assertTrue((out / 'ENROLL-audit.txt').exists())
+
+        # Step 3: stage2 verify passes with the new key and owner U-Boot seed, and old key no longer verifies.
+        v = fx.run('stage2', 'verify')
+        self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
+        self.assertIn(': verified', v.stdout)
+        self.assertIn(f'key id {new_kid}', v.stdout)
+        self.assertIn('U-Boot Secure Boot seed: owner keys', v.stdout)
+        self.assertEqual(sb.trailer_key_id(boot.read_bytes()), new_kid)
+        chk_new = subprocess.run([sys.executable, str(Path(AURA) / 'tools/secboot_sign.py'), 'verify',
+                                  '--pub', str(fx.keys / 'stage2.pub'), str(boot)],
+                                 capture_output=True, text=True)
+        self.assertEqual(chk_new.returncode, 0, chk_new.stdout + chk_new.stderr)
+        chk_old = subprocess.run([sys.executable, str(Path(AURA) / 'tools/secboot_sign.py'), 'verify',
+                                  '--pub', str(old_pub_tmp), str(boot)],
+                                 capture_output=True, text=True)
+        self.assertNotEqual(chk_old.returncode, 0)
 
     def test_esp_from_the_legacy_property(self):
         # LEGACY-ASAHI(2027-02-28): aura builds before the rename write only asahi,efi-system-partition.
@@ -2806,6 +3336,7 @@ class InstallTests(unittest.TestCase):
     def test_adopt_unit(self):
         unit = (ROOT / 'secboot/aurora-secboot-adopt.service').read_text()
         self.assertIn('ConditionPathExists=|/boot/efi/aurora/secboot/stage2.key', unit)
+        self.assertIn('LimitCORE=0', unit)
         self.assertIn('ExecStart=/usr/bin/aurora-secboot keys adopt', unit)
         self.assertIn('Type=oneshot', unit)
 
