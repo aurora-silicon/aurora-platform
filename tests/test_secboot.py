@@ -203,10 +203,17 @@ class CmdlineTests(TempCase):
                    'systemd.run=/bad', 'rd.systemd.run_success_action=exit',
                    'systemd.setenv=X=Y', 'rd.systemd.mask=x.service', 'systemd.wants=x.service',
                    '"iommu.strict=0"', 'iommu.strict="off"', '"init=/bad"',
-                   'systemd."run"=/bad', 'systemd.verity="off"']
+                   'systemd."run"=/bad', 'systemd.verity="off"',
+                   'rd.emergency', 'rd.rescue', '"rd.emergency"',
+                   'systemd.break', 'systemd.break=', 'systemd.break=pre-udev', 'systemd.break="pre-udev"',
+                   '"systemd.break=pre-udev"', 'rd.systemd.break', 'rd.systemd.break=pre-mount',
+                   'break', 'break=', 'break=y', 'break=premount', 'break=postmount', 'rd.cmdline=ask',
+                   'systemd.crash_shell', 'systemd.crash-shell=1', 'rd.systemd.crash_shell=1',
+                   'systemd.set_credential=a:b', 'systemd.set-credential=a:b',
+                   'rd.systemd.set_credential=a:b', 'systemd.set_credential_binary=a:Yg==']
         kept = ['root=UUID=x', 'sysctl.kernel.panic_on_oops=1', 'ro', 'rhgb', 'quiet', 'rootflags=subvol=root', 'rd.luks.uuid=y',
                 'systemd.show_status=auto', 'initrd_extra=1', 'singleuser=0', 'apple_dcp.show_notch=1',
-                'foo="a b"', 'panicky=1', 'selinux=1', 'enforcing=1', 'apparmor=1',
+                'foo="a b"', 'breakfast=1', 'usb.break=1', 'rd.emergency_note=1', 'rd.luks=1', 'panicky=1', 'selinux=1', 'enforcing=1', 'apparmor=1',
                 'security=selinux', 'security=apparmor', 'mitigations=auto,nosmt',
                 'lsm=landlock,yama,bpf', 'lsm=landlock,yama,apparmor,bpf']
         for token in refused:
@@ -234,6 +241,29 @@ class CmdlineTests(TempCase):
             self.assertEqual(r.stdout, 'root=UUID=x ro quiet security=apparmor '
                                       'foo="a b" aurora.vendorfw=none lockdown=integrity' + SECURE + '\n')
             self.assertGreaterEqual(r.stderr.count('removed'), 8)
+
+    def test_early_shell_options_never_reach_a_signed_line(self):
+        fx = self.fixture()
+        cmdline = fx.root / 'etc/kernel/cmdline'
+        want = 'root=UUID=x ro quiet aurora.vendorfw=none lockdown=integrity' + SECURE + '\n'
+        for text in ('systemd.break=pre-udev root=UUID=x ro quiet',
+                     'root=UUID=x ro quiet systemd.break=pre-mount',
+                     'root=UUID=x systemd.break systemd.break=pre-udev ro rd.systemd.break= quiet',
+                     'root=UUID=x ro "systemd.break=pre-udev" quiet "rd.emergency"',
+                     'break root=UUID=x ro break=premount quiet break=y rd.rescue',
+                     'root=UUID=x ro rd.cmdline=ask quiet systemd.set_credential=a:b'):
+            cmdline.write_text(text + '\n')
+            for args in ((), ('--lab',)):
+                with self.subTest(text=text, args=args):
+                    r = fx.run('cmdline', *args)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(r.stdout, want)
+                    self.assertIn('removed', r.stderr)
+            # uki build --cmdline-file, which the distributions' generators use.
+            with self.subTest(text=text, source='file'):
+                line, _ = sb.secure_cmdline(sb.System(str(fx.root)), {'LOCKDOWN': 'integrity'},
+                                            source=str(cmdline), vendorfw='none')
+                self.assertEqual(line + '\n', want)
 
     def test_verity_cannot_be_switched_off_or_weakened(self):
         for token in ('systemd.verity=0', 'systemd.verity=no', 'rd.systemd.verity=false', 'systemd.verity=off', 'systemd.verity=f', 'systemd.verity=F',

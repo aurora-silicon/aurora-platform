@@ -91,8 +91,18 @@ SECURE_TOKENS = ('module.sig_enforce=1', 'sysctl.kernel.kexec_load_disabled=1',
                  'iommu.passthrough=0', 'iommu.strict=1')
 SET_BY_SECURE_PATH = ('lockdown', 'module.sig_enforce', 'efi',
                       'sysctl.kernel.kexec_load_disabled', 'iommu.passthrough', 'iommu.strict')
-# Bare words that systemd reads as rescue.target or emergency.target.
-REFUSED_WORD = ('single', 'emergency', 'rescue', 's', 'S', '1', '-s', '-b')
+# Bare words that systemd reads as rescue.target or emergency.target. The rd. forms
+# apply in the initramfs.
+REFUSED_WORD = ('single', 'emergency', 'rescue', 's', 'S', '1', '-s', '-b',
+                'rd.emergency', 'rd.rescue')
+# These stop at a shell in the initramfs: systemd.break= (systemd 258 and later),
+# break= (mkinitcpio without systemd) and rd.cmdline=ask (dracut, which also takes more
+# options there). systemd.crash_shell starts one when PID 1 crashes. Credentials can
+# carry whole units. systemd reads these names with or without rd. in front.
+SHELL_KEY = ('systemd.break', 'rd.systemd.break', 'break', 'rd.cmdline',
+             'systemd.crash_shell', 'rd.systemd.crash_shell',
+             'systemd.set_credential', 'rd.systemd.set_credential',
+             'systemd.set_credential_binary', 'rd.systemd.set_credential_binary')
 LAB_KEYS = ('panic', 'systemd.watchdog_sec')
 # dm-verity: a hash on the signed command line (usrhash=, roothash=) only protects when
 # verification stays on and refuses corrupted blocks. Drop the switches that turn it off and
@@ -541,6 +551,8 @@ def refused(token, lab):
     for p in REFUSED_PREFIX:
         if key == p or key.startswith(p):
             return 'opens a shell'
+    if key in SHELL_KEY:
+        return 'can open a shell or add units'
     if key in REFUSED_KEY:
         if key in ('iommu', 'resume', 'resume_offset', 'nokaslr'):
             return 'can weaken the verified boot policy'
